@@ -1,6 +1,7 @@
 import { beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { buildApp } from '../../src/app';
+import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
+import { createApp } from '../../src/app';
 
 let app: FastifyInstance;
 
@@ -9,8 +10,8 @@ export function getApp(): FastifyInstance {
 }
 
 beforeAll(async () => {
-  process.env['DATABASE_URL'] = process.env['TEST_DATABASE_URL'] ?? process.env['DATABASE_URL'];
-  app = await buildApp();
+  process.env['DATABASE_URL'] = assertSafeTestDatabaseUrl();
+  app = await createApp();
   await app.ready();
 });
 

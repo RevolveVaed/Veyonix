@@ -5,11 +5,11 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
-    include: ['tests/api/**/*.test.ts'],
+    include: ['tests/e2e/**/*.test.ts', 'tests/api/**/*.test.ts'],
     testTimeout: 30000,
     hookTimeout: 30000,
     globalSetup: ['./tests/integration/global-setup.ts'],
-    setupFiles: ['./tests/api/setup.ts'],
+    setupFiles: ['./tests/e2e/setup.ts'],
     pool: 'forks',
     poolOptions: {
       forks: { singleFork: true },

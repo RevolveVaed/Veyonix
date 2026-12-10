@@ -1,42 +1,58 @@
-# The Go Programming Language
+# Veyonix
 
-Go is an open source programming language that makes it easy to build simple,
-reliable, and efficient software.
+**Veyonix** is a unified, multi-tenant endpoint management and digital intelligence platform serving both **Education** and **Enterprise** organizations.
 
-![Gopher image](https://golang.org/doc/gopher/fiveyears.jpg)
-*Gopher image by [Renee French][rf], licensed under [Creative Commons 4.0 Attribution license][cc4-by].*
+## Architecture Overview
 
-Our canonical Git repository is located at https://go.googlesource.com/go.
-There is a mirror of the repository at https://github.com/golang/go.
+Veyonix is organized as a `pnpm` + `Turborepo` monorepo combining a TypeScript control plane and a native Rust Windows endpoint agent:
 
-Unless otherwise noted, the Go source files are distributed under the
-BSD-style license found in the LICENSE file.
+- **Control Plane (`apps/backend`)**: Node.js LTS + TypeScript + Fastify modular monolith backed by Prisma, PostgreSQL 17, Redis 7, and BullMQ (separate API and background worker runtimes).
+- **Management Dashboard (`apps/frontend`)**: React 18 + TypeScript + Vite + Tailwind CSS + Radix UI.
+- **Windows Endpoint Agent (`apps/agent`)**: Native multi-crate Rust Windows service (`tokio`, local encrypted storage, policy enforcement, telemetry buffering, and authenticated WebSocket connectivity).
+- **Shared Packages (`packages/*`)**: `@veyonix/shared-types`, `@veyonix/shared-config`, `@veyonix/tsconfig`, and `@veyonix/eslint-config`.
 
-### Download and Install
+## Local Development Quickstart
 
-#### Binary Distributions
+### Prerequisites
 
-Official binary distributions are available at https://go.dev/dl/.
+- Node.js `>=22.0.0`
+- `pnpm@9`
+- Docker & Docker Compose (PostgreSQL 17 + Redis 7)
+- Rust toolchain (`cargo` / `rustc`) for `apps/agent`
 
-After downloading a binary release, visit https://go.dev/doc/install
-for installation instructions.
+### 1. Start Local Infrastructure
 
-#### Install From Source
+```bash
+docker compose up -d postgres redis
+```
 
-If a binary distribution is not available for your combination of
-operating system and architecture, visit
-https://go.dev/doc/install/source
-for source installation instructions.
+### 2. Configure Environment
 
-### Contributing
+```bash
+cp apps/backend/.env.example apps/backend/.env
+# Generate strong secrets for JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, JWT_AGENT_SECRET
+```
 
-Go is the work of thousands of contributors. We appreciate your help!
+### 3. Install Dependencies & Apply Migrations
 
-To contribute, please read the contribution guidelines at https://go.dev/doc/contribute.
+```bash
+pnpm install --frozen-lockfile
+pnpm db:generate
+pnpm --filter=@veyonix/backend prisma:deploy
+```
 
-Note that the Go project uses the issue tracker for bug reports and
-proposals only. See https://go.dev/wiki/Questions for a list of
-places to ask questions about the Go language.
+### 4. Run Services & Tests
 
-[rf]: https://reneefrench.blogspot.com/
-[cc4-by]: https://creativecommons.org/licenses/by/4.0/
+```bash
+# Development
+pnpm backend:dev
+pnpm frontend:dev
+
+# Quality checks & tests
+pnpm typecheck
+pnpm lint
+pnpm --filter=@veyonix/backend test
+cd apps/agent && cargo test --workspace
+```
+
+> **Note:** Integration and E2E tests must always target a dedicated disposable test database (whose name ends with `_test`, such as `veyonix_test`) via `TEST_DATABASE_URL`. Never point destructive test runners at a development or production database.

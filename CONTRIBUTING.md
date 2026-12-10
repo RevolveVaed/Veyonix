@@ -1,35 +1,15 @@
-# Contributing to Go
+# Contributing to Veyonix
 
-Go is an open source project.
+Thank you for contributing to Veyonix. Please follow the engineering standards below to keep the codebase secure, reproducible, and maintainable.
 
-It is the work of hundreds of contributors. We appreciate your help!
+## Development Workflow
 
-## Before filing an issue
-
-If you are unsure whether you have found a bug, please consider asking in the [golang-nuts mailing
-list](https://groups.google.com/forum/#!forum/golang-nuts) or [other forums](https://golang.org/help/) first. If
-the behavior you are seeing is confirmed as a bug or issue, it can easily be re-raised in the issue tracker.
-
-## Filing issues
-
-Sensitive security-related issues should be reported to [security@golang.org](mailto:security@golang.org).
-See the [security policy](https://golang.org/security) for details.
-
-The recommended way to file an issue is by running `go bug`.
-Otherwise, when filing an issue, make sure to answer these five questions:
-
-1. What version of Go are you using (`go version`)?
-2. What operating system and processor architecture are you using?
-3. What did you do?
-4. What did you expect to see?
-5. What did you see instead?
-
-For change proposals, see [Proposing Changes To Go](https://go.dev/s/proposal-process).
-
-## Contributing code
-
-Please read the [Contribution Guidelines](https://golang.org/doc/contribute.html) before sending patches.
-
-Unless otherwise noted, the Go source files are distributed under
-the BSD-style license found in the LICENSE file.
-
+1. **Package Manager:** Always use `pnpm@9` (`pnpm-lock.yaml` is the authoritative Node lockfile). Do not commit `package-lock.json` or `yarn.lock`.
+2. **Commit Messages:** Commits are validated via Husky and Commitlint using [Conventional Commits](https://www.conventionalcommits.org/) (e.g., `feat(backend): ...`, `fix(agent): ...`, `chore(ci): ...`).
+3. **Database Changes:** Never modify production or shared schemas ad hoc. Use additive Prisma migrations stored under `apps/backend/prisma/migrations/` and verify them against a clean PostgreSQL 17 test database.
+4. **Testing & Safety:**
+   - Run `pnpm typecheck`, `pnpm lint`, `pnpm --filter=@veyonix/backend test`, and `cargo test --workspace` before opening a PR.
+   - Integration and E2E tests must only run against a dedicated disposable database whose name ends in `_test` (e.g., `veyonix_test`).
+5. **Security:**
+   - Never commit `.env` files, production credentials, private keys, or hardcoded device identities.
+   - Every protected control-plane route must enforce authentication, tenant/organization scoping, and RBAC permissions.

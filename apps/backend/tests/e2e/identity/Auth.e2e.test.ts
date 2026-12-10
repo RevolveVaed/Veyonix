@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'crypto';
-import { createApp } from '../../../../src/app';
+import { createApp } from '../../../src/app';
 
 describe('Auth E2E', () => {
   let app: FastifyInstance;

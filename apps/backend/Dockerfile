@@ -9,8 +9,8 @@ FROM node:22-alpine AS base
 RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
 
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
+# Install pnpm (pinned to workspace packageManager version)
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 
 # ── Stage 2: Dependencies ─────────────────────────────────────
 FROM base AS deps

@@ -1,20 +1,24 @@
 import { execSync } from 'node:child_process';
 import path from 'node:path';
+import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
 
 export async function setup() {
+  const safeTestDbUrl = assertSafeTestDatabaseUrl();
   const backendDir = path.resolve(__dirname, '../..');
-  console.log('\n🔧 Syncing test database schema...');
-  execSync('npx prisma db push --force-reset --skip-generate', {
+
+  console.log('\n🔧 Applying Prisma migrations to dedicated test database...');
+  execSync('npx prisma migrate deploy', {
     cwd: backendDir,
     env: {
       ...process.env,
-      DATABASE_URL: process.env['TEST_DATABASE_URL'] ?? process.env['DATABASE_URL'],
+      NODE_ENV: 'test',
+      DATABASE_URL: safeTestDbUrl,
     },
     stdio: 'inherit',
   });
-  console.log('✅ Test database ready\n');
+  console.log('✅ Test database migrations up to date\n');
 }
 
 export async function teardown() {
-  // No global teardown needed — per-test cleanup handles isolation
+  // No destructive teardown — per-suite/per-test cleanup handles row isolation.
 }

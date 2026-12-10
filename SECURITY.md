@@ -1,13 +1,15 @@
 # Security Policy
 
-## Supported Versions
-
-We support the past two Go releases (for example, Go 1.17.x and Go 1.18.x when Go 1.18.x is the latest stable release).
-
-See https://go.dev/wiki/Go-Release-Cycle and in particular the
-[Release Maintenance](https://go.dev/wiki/Go-Release-Cycle#release-maintenance)
-part of that page.
-
 ## Reporting a Vulnerability
 
-See https://go.dev/security/policy for how to report a vulnerability.
+Veyonix is a multi-tenant endpoint security and management platform. If you discover a security vulnerability—especially involving tenant isolation, authentication, device identity, cryptography, or remote command execution—please report it responsibly rather than opening a public issue.
+
+- **Contact:** security@veyonix.com
+- **Include:** A clear description of the issue, affected component(s), reproduction steps or proof-of-concept, and any suggested remediation.
+
+## Security Expectations for Contributors
+
+- Maintain strict multi-tenant isolation across API authorization, RBAC, and database access.
+- Fail closed on authentication, enrollment, provisioning, and command authorization failures when critical dependencies are unavailable.
+- Never store plaintext secrets, private keys, or hardcoded production credentials in source control or endpoint disk storage.
+- Keep dependencies pinned and audited across both `pnpm-lock.yaml` and `apps/agent/Cargo.lock`.
