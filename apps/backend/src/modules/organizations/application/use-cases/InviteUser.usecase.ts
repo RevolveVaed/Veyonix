@@ -1,12 +1,16 @@
 import type { IOrganizationRepository } from '../../domain/repositories/IOrganizationRepository';
 import type { IMembershipRepository } from '../../domain/repositories/IMembershipRepository';
+import type { IRoleRepository } from '../../../identity/domain/repositories/IRoleRepository';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
+import type { RedisSessionCache } from '../../../identity/infrastructure/services/RedisSessionCache';
 import { OrganizationMembershipEntity } from '../../domain/entities/OrganizationMembership.entity';
 import { UserJoinedOrganizationEvent } from '../../domain/events/UserJoinedOrganizationEvent';
 import {
+  InsufficientPermissionsError,
   OrganizationNotFoundError,
   OrganizationInactiveError,
   MembershipAlreadyExistsError,
+  RoleNotFoundError,
 } from '../../domain/errors/OrganizationDomainError';
 import type { InviteUserDto, MembershipResultDto } from '../dtos/organization.dto';
 
@@ -14,6 +18,8 @@ export interface InviteUserDeps {
   organizationRepository: IOrganizationRepository;
   membershipRepository: IMembershipRepository;
   auditLogger: IAuditLogger;
+  roleRepository?: IRoleRepository;
+  sessionCache?: RedisSessionCache;
 }
 
 export interface InviteUserContext {
@@ -41,19 +47,57 @@ export class InviteUserUseCase {
     );
     if (existing?.isActive) throw new MembershipAlreadyExistsError();
 
-    // 3. Create the membership
+    // 3. Validate requested initial role (prevent cross-org role leak or privilege escalation)
+    if (dto.roleId && this.deps.roleRepository) {
+      const role = await this.deps.roleRepository.findById(dto.roleId);
+      if (!role) throw new RoleNotFoundError();
+      if (role.organizationId !== null && role.organizationId !== dto.organizationId) {
+        throw new InsufficientPermissionsError(
+          'Cannot assign a role belonging to another organization.',
+        );
+      }
+
+      const isSuperAdmin = this.deps.roleRepository.isSuperAdmin
+        ? await this.deps.roleRepository.isSuperAdmin(ctx.actorId)
+        : false;
+
+      if (!isSuperAdmin) {
+        if (role.name === 'SUPER_ADMIN') {
+          throw new InsufficientPermissionsError(
+            'Only a system SUPER_ADMIN may assign the SUPER_ADMIN role.',
+          );
+        }
+        if (this.deps.roleRepository.getRolesForUserInOrganization) {
+          const actorRoles = await this.deps.roleRepository.getRolesForUserInOrganization(
+            ctx.actorId,
+            dto.organizationId,
+          );
+          const actorMaxPriority = actorRoles.reduce((max, r) => Math.max(max, r.priority), -1);
+          if (actorMaxPriority < 0 || role.priority > actorMaxPriority) {
+            throw new InsufficientPermissionsError(
+              'You cannot assign a role with higher privilege than your own.',
+            );
+          }
+        }
+      }
+    }
+
+    // 4. Create the membership
     const membership = OrganizationMembershipEntity.create({
       userId: dto.userId,
       organizationId: dto.organizationId,
     });
     const saved = await this.deps.membershipRepository.create(membership);
 
-    // 4. Assign initial role if provided
+    // 5. Assign initial role if provided
     if (dto.roleId) {
       await this.deps.membershipRepository.assignRole(saved.id, dto.roleId);
+      if (this.deps.sessionCache) {
+        await this.deps.sessionCache.invalidatePermissions(dto.userId, dto.organizationId);
+      }
     }
 
-    // 5. Emit audit record
+    // 6. Emit audit record
     await this.deps.auditLogger.log({
       action: 'ROLE_ASSIGNED',
       actorId: ctx.actorId,

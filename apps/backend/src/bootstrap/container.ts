@@ -5,66 +5,17 @@ import {
   asValue,
   asClass,
   asFunction,
+  aliasTo,
 } from 'awilix';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
 
-// Repositories
-import { PrismaAuthRepository } from '@modules/auth/infrastructure/prisma/auth.prisma.repository';
-import { PrismaOrganizationsRepository } from '@modules/organizations/infrastructure/prisma/organizations.prisma.repository';
-import { PrismaUsersRepository } from '@modules/users/infrastructure/prisma/users.prisma.repository';
-import { PrismaDevicesRepository } from '@modules/devices/infrastructure/prisma/devices.prisma.repository';
-import { PrismaPoliciesRepository } from '@modules/policies/infrastructure/prisma/policies.prisma.repository';
-import { PrismaAnalyticsRepository } from '@modules/analytics/infrastructure/prisma/analytics.prisma.repository';
-import { PrismaReportsRepository } from '@modules/reports/infrastructure/prisma/reports.prisma.repository';
-
-// Policy Module Components
-import { PrismaPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyRepository';
-import { PrismaPolicyAssignmentRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyAssignmentRepository';
-import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
-import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
-import { PolicyUpdateProducer } from '@modules/policies/infrastructure/jobs/PolicyUpdateProducer';
-import { PolicyCompilationWorker } from '@modules/policies/infrastructure/jobs/PolicyCompilationWorker';
-import { PolicyNotificationPublisher } from '@modules/policies/infrastructure/websockets/PolicyNotificationPublisher';
-import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
-import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
-
-// Infrastructure Providers
-import { Argon2HashingProvider } from '@modules/auth/infrastructure/hashing/argon2.adapter';
-import { JwtTokenProvider } from '@modules/auth/infrastructure/jwt/jwt.adapter';
-import { LocalStorageAdapter } from '@shared/storage/local-storage.adapter';
-import { RedisConnectionRegistry } from '@/websocket/redis-registry.adapter';
-import { BullMQEventBus } from '@shared/events/bullmq-event-bus';
-
-// Command Handlers
-import { RegisterUserHandler } from '@modules/auth/application/commands/RegisterUser.handler';
-import { LoginUserHandler } from '@modules/auth/application/commands/LoginUser.handler';
-import { RefreshTokenHandler } from '@modules/auth/application/commands/RefreshToken.handler';
-import { LogoutUserHandler } from '@modules/auth/application/commands/LogoutUser.handler';
-import { CreateSchoolHandler } from '@modules/organizations/application/commands/CreateSchool.handler';
-import { EnrollAgentHandler } from '@modules/agent/application/commands/EnrollAgent.handler';
-import { ProcessHeartbeatHandler } from '@modules/agent/application/commands/ProcessHeartbeat.handler';
-import { IssueCommandHandler } from '@modules/devices/application/commands/IssueCommand.handler';
-import { CreatePolicyHandler } from '@modules/policies/application/commands/CreatePolicy.handler';
-import { CreatePolicyVersionHandler } from '@modules/policies/application/commands/CreatePolicyVersion.handler';
-import { LogTelemetryHandler } from '@modules/analytics/application/commands/LogTelemetry.handler';
-import { CreateReportHandler } from '@modules/reports/application/commands/CreateReport.handler';
-
-// Query Handlers
-import { GetUserProfileHandler } from '@modules/users/application/queries/GetUserProfile.handler';
-
-// Controllers
-import { AuthController } from '@modules/auth/presentation/controllers/auth.controller';
-import { UsersController } from '@modules/users/presentation/controllers/users.controller';
-import { OrganizationsController } from '@modules/organizations/presentation/controllers/organizations.controller';
-import { AgentController } from '@modules/agent/presentation/controllers/agent.controller';
-import { DevicesController } from '@modules/devices/presentation/controllers/devices.controller';
-import { PoliciesController } from '@modules/policies/presentation/controllers/policies.controller';
-import { AnalyticsController } from '@modules/analytics/presentation/controllers/analytics.controller';
-import { ReportsController } from '@modules/reports/presentation/controllers/reports.controller';
-
 import { env } from '@config/index';
 import { redisUrl, redisConfig } from '@config/redis';
+
+// Shared Infrastructure
+import { LocalStorageAdapter } from '@shared/storage/local-storage.adapter';
+import { RedisConnectionRegistry } from '@/websocket/redis-registry.adapter';
 
 // Identity Module — Infrastructure
 import { PrismaUserRepository } from '@modules/identity/infrastructure/repositories/PrismaUserRepository';
@@ -99,6 +50,7 @@ import { PrismaMembershipRepository } from '@modules/organizations/infrastructur
 import { CreateOrganizationUseCase } from '@modules/organizations/application/use-cases/CreateOrganization.usecase';
 import { UpdateOrganizationUseCase } from '@modules/organizations/application/use-cases/UpdateOrganization.usecase';
 import { InviteUserUseCase } from '@modules/organizations/application/use-cases/InviteUser.usecase';
+import { CreateInvitationUseCase } from '@modules/organizations/application/use-cases/CreateInvitation.usecase';
 import { AssignRoleUseCase } from '@modules/organizations/application/use-cases/AssignRole.usecase';
 import { ListOrganizationMembersUseCase } from '@modules/organizations/application/use-cases/ListOrganizationMembers.usecase';
 
@@ -111,17 +63,28 @@ import { PrismaDeviceAssignmentRepository } from '@modules/devices/infrastructur
 import { PrismaEnrollmentTokenRepository } from '@modules/devices/infrastructure/repositories/PrismaEnrollmentTokenRepository';
 import { AgentApiController } from '@modules/devices/presentation/controllers/AgentApiController';
 import { AdminDevicesController } from '@modules/devices/presentation/controllers/AdminDevicesController';
-import { requireDeviceAuth } from '@modules/devices/presentation/middlewares/requireDeviceAuth.middleware';
+import { createRequireDeviceAuth } from '@modules/devices/presentation/middlewares/requireDeviceAuth.middleware';
+
+// Policy Module
+import { PolicyCompilerService } from '@modules/policies/domain/services/PolicyCompilerService';
+import { PrismaPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyRepository';
+import { PrismaPolicyAssignmentRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyAssignmentRepository';
+import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
+import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
+import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
+import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
+
+// Analytics Module
+import { PrismaAnalyticsRepository } from '@modules/analytics/infrastructure/prisma/analytics.prisma.repository';
+import { LogTelemetryHandler } from '@modules/analytics/application/commands/LogTelemetry.handler';
+import { AnalyticsController } from '@modules/analytics/presentation/controllers/analytics.controller';
 
 /**
  * Awilix DI Container Bootstrap
  *
- * SINGLETON: Created once, shared across all requests (DB, Redis, Services).
- * SCOPED:    Created once per request (repositories with request context).
- * TRANSIENT: New instance on every resolution (rarely needed).
- *
- * Services are registered here. As Phase 2 modules are built, their
- * registrations are added to this file.
+ * InjectionMode.PROXY is the default:
+ * - Classes accepting a single `{ ...deps }` object use `asClass(Foo).singleton()`.
+ * - Classes accepting positional constructor arguments MUST use `.classic()`.
  */
 export async function registerContainer(app: FastifyInstance): Promise<void> {
   const container = createContainer({ injectionMode: InjectionMode.PROXY });
@@ -145,105 +108,49 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   redis.on('connect', () => app.log.info('✅ Redis connected'));
   redis.on('error', (err: Error) => app.log.error(err, '❌ Redis error'));
 
-  // ── Register core singletons ─────────────────────────────────────────
   container.register({
-    // Infrastructure
+    // Core Infrastructure
     prisma: asValue(prisma),
     redis: asValue(redis),
     logger: asValue(app.log),
     env: asValue(env),
     storageProvider: asClass(LocalStorageAdapter).singleton(),
     connectionRegistry: asClass(RedisConnectionRegistry).singleton(),
-    eventBus: asClass(BullMQEventBus).singleton(),
 
-    // Repositories
-    authRepository: asClass(PrismaAuthRepository).singleton(),
-    organizationsRepository: asClass(PrismaOrganizationsRepository).singleton(),
-    usersRepository: asClass(PrismaUsersRepository).singleton(),
-    devicesRepository: asClass(PrismaDevicesRepository).singleton(),
-    policiesRepository: asClass(PrismaPoliciesRepository).singleton(),
-    
-    // Policy Module V2
-    policyRepository: asClass(PrismaPolicyRepository).singleton(),
-    policyAssignmentRepository: asClass(PrismaPolicyAssignmentRepository).singleton(),
-    compiledPolicyRepository: asClass(PrismaCompiledPolicyRepository).singleton(),
-    redisPolicyCache: asClass(RedisPolicyCache).singleton(),
-    policyUpdateProducer: asClass(PolicyUpdateProducer).singleton(),
-    policyCompilationWorker: asClass(PolicyCompilationWorker).singleton(),
-    policyNotificationPublisher: asClass(PolicyNotificationPublisher).singleton(),
-    adminPolicyController: asClass(AdminPolicyController).singleton(),
-    agentPolicyController: asClass(AgentPolicyController).singleton(),
-
-    analyticsRepository: asClass(PrismaAnalyticsRepository).singleton(),
-    reportsRepository: asClass(PrismaReportsRepository).singleton(),
-
-    // Infrastructure Providers
-    hashingProvider: asClass(Argon2HashingProvider).singleton(),
-    tokenProvider: asClass(JwtTokenProvider).singleton(),
-
-    // Use Case Handlers
-    registerUserHandler: asClass(RegisterUserHandler).singleton(),
-    loginUserHandler: asClass(LoginUserHandler).singleton(),
-    refreshTokenHandler: asClass(RefreshTokenHandler).singleton(),
-    logoutUserHandler: asClass(LogoutUserHandler).singleton(),
-    getUserProfileHandler: asClass(GetUserProfileHandler).singleton(),
-    createSchoolHandler: asClass(CreateSchoolHandler).singleton(),
-    enrollAgentHandler: asClass(EnrollAgentHandler).singleton(),
-    processHeartbeatHandler: asClass(ProcessHeartbeatHandler).singleton(),
-    issueCommandHandler: asClass(IssueCommandHandler).singleton(),
-    createPolicyHandler: asClass(CreatePolicyHandler).singleton(),
-    createPolicyVersionHandler: asClass(CreatePolicyVersionHandler).singleton(),
-    logTelemetryHandler: asClass(LogTelemetryHandler).singleton(),
-    createReportHandler: asClass(CreateReportHandler).singleton(),
-
-    // Controllers
-    authController: asClass(AuthController).singleton(),
-    usersController: asClass(UsersController).singleton(),
-    organizationsController: asClass(OrganizationsController).singleton(),
-    agentController: asClass(AgentController).singleton(),
-    devicesController: asClass(DevicesController).singleton(),
-    policiesController: asClass(PoliciesController).singleton(),
-    analyticsController: asClass(AnalyticsController).singleton(),
-    reportsController: asClass(ReportsController).singleton(),
-
-    // ── Identity: Repositories ───────────────────────────────────────
-    identityUserRepository: asClass(PrismaUserRepository).classic().singleton(),
-    identitySessionRepository: asClass(PrismaSessionRepository).classic().singleton(),
-    identityRefreshTokenRepository: asClass(PrismaRefreshTokenRepository).classic().singleton(),
-    identityRoleRepository: asClass(PrismaRoleRepository).classic().singleton(),
-
-    // Use Case Aliases for Clean Architecture Resolution
-    userRepository: asClass(PrismaUserRepository).classic().singleton(),
-    sessionRepository: asClass(PrismaSessionRepository).classic().singleton(),
-    refreshTokenRepository: asClass(PrismaRefreshTokenRepository).classic().singleton(),
-    roleRepository: asClass(PrismaRoleRepository).classic().singleton(),
-    tokenService: asFunction((dependencies: { env: typeof env }) => {
-      return new JwtTokenService({
-        accessSecret: dependencies.env.JWT_ACCESS_SECRET,
-        accessTtlSeconds: dependencies.env.JWT_ACCESS_TTL,
-        refreshSecret: dependencies.env.JWT_REFRESH_SECRET,
-      });
-    }).singleton(),
     config: asValue({
-      jwtAccessTtlSeconds: 900,
-      jwtRefreshTtlSeconds: 2592000,
+      jwtAccessTtlSeconds: env.JWT_ACCESS_TTL,
+      jwtRefreshTtlSeconds: env.JWT_REFRESH_TTL,
       rememberMeTtlSeconds: 7776000,
       resetTokenTtlSeconds: 3600,
     }),
 
-    // ── Identity: Services ──────────────────────────────────────────
+    // ── Identity: Repositories & Services ──────────────────────────────
+    userRepository: asClass(PrismaUserRepository).classic().singleton(),
+    sessionRepository: asClass(PrismaSessionRepository).classic().singleton(),
+    refreshTokenRepository: asClass(PrismaRefreshTokenRepository).classic().singleton(),
+    roleRepository: asClass(PrismaRoleRepository).classic().singleton(),
+
+    identityUserRepository: aliasTo('userRepository'),
+    identitySessionRepository: aliasTo('sessionRepository'),
+    identityRefreshTokenRepository: aliasTo('refreshTokenRepository'),
+    identityRoleRepository: aliasTo('roleRepository'),
+
     passwordHasher: asClass(Argon2PasswordHasher).singleton(),
-    jwtTokenService: asFunction((dependencies: { env: typeof env }) => {
-      return new JwtTokenService({
-        accessSecret: dependencies.env.JWT_ACCESS_SECRET,
-        accessTtlSeconds: dependencies.env.JWT_ACCESS_TTL,
-        refreshSecret: dependencies.env.JWT_REFRESH_SECRET,
-      });
-    }).singleton(),
+    jwtTokenService: asFunction(
+      (dependencies: { env: typeof env }) =>
+        new JwtTokenService({
+          accessSecret: dependencies.env.JWT_ACCESS_SECRET,
+          accessTtlSeconds: dependencies.env.JWT_ACCESS_TTL,
+          refreshSecret: dependencies.env.JWT_REFRESH_SECRET,
+          agentSecret: dependencies.env.JWT_AGENT_SECRET,
+          agentTtlSeconds: dependencies.env.JWT_AGENT_TTL,
+        }),
+    ).singleton(),
+    tokenService: aliasTo('jwtTokenService'),
     sessionCache: asClass(RedisSessionCache).classic().singleton(),
     auditLogger: asClass(PrismaAuditLogPublisher).classic().singleton(),
 
-    // ── Identity: Use Cases ─────────────────────────────────────────
+    // ── Identity: Use Cases & Controllers ──────────────────────────────
     registerUserUseCase: asClass(RegisterUserUseCase).singleton(),
     loginUserUseCase: asClass(LoginUserUseCase).singleton(),
     logoutUserUseCase: asClass(LogoutUserUseCase).singleton(),
@@ -253,32 +160,45 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     resetPasswordUseCase: asClass(ResetPasswordUseCase).singleton(),
     revokeSessionUseCase: asClass(RevokeSessionUseCase).singleton(),
 
-    // ── Identity: Controllers ───────────────────────────────────────
     identityAuthController: asClass(IdentityAuthController).singleton(),
     identityUsersController: asClass(IdentityUsersController).singleton(),
 
-    // ── Organizations: Repositories ─────────────────────────────────
+    // ── Organizations: Repositories, Use Cases & Controller ────────────
     tenantRepository: asClass(PrismaTenantRepository).classic().singleton(),
     organizationRepository: asClass(PrismaOrganizationRepository).classic().singleton(),
     membershipRepository: asClass(PrismaMembershipRepository).classic().singleton(),
 
-    // ── Organizations: Use Cases ─────────────────────────────────────
     createOrganizationUseCase: asClass(CreateOrganizationUseCase).singleton(),
     updateOrganizationUseCase: asClass(UpdateOrganizationUseCase).singleton(),
     inviteUserUseCase: asClass(InviteUserUseCase).singleton(),
+    createInvitationUseCase: asClass(CreateInvitationUseCase).singleton(),
     assignRoleUseCase: asClass(AssignRoleUseCase).singleton(),
     listOrganizationMembersUseCase: asClass(ListOrganizationMembersUseCase).singleton(),
 
-    // ── Organizations: Controller ────────────────────────────────────
     organizationsV2Controller: asClass(OrganizationsV2Controller).singleton(),
 
-    // ── Devices Module ───────────────────────────────────────────────
+    // ── Devices: Repositories, Controllers & Middleware ────────────────
     deviceRepository: asClass(PrismaDeviceRepository).classic().singleton(),
     deviceAssignmentRepository: asClass(PrismaDeviceAssignmentRepository).classic().singleton(),
     enrollmentTokenRepository: asClass(PrismaEnrollmentTokenRepository).classic().singleton(),
+
     agentApiController: asClass(AgentApiController).singleton(),
     adminDevicesController: asClass(AdminDevicesController).singleton(),
-    requireDeviceAuth: asFunction(requireDeviceAuth).singleton(),
+    requireDeviceAuth: asFunction(createRequireDeviceAuth).singleton(),
+
+    // ── Policies: Compiler, Repositories, Cache & Controllers ──────────
+    policyCompilerService: asClass(PolicyCompilerService).singleton(),
+    policyRepository: asClass(PrismaPolicyRepository).classic().singleton(),
+    policyAssignmentRepository: asClass(PrismaPolicyAssignmentRepository).classic().singleton(),
+    compiledPolicyRepository: asClass(PrismaCompiledPolicyRepository).classic().singleton(),
+    redisPolicyCache: asClass(RedisPolicyCache).classic().singleton(),
+    adminPolicyController: asClass(AdminPolicyController).singleton(),
+    agentPolicyController: asClass(AgentPolicyController).singleton(),
+
+    // ── Analytics ──────────────────────────────────────────────────────
+    analyticsRepository: asClass(PrismaAnalyticsRepository).singleton(),
+    logTelemetryHandler: asClass(LogTelemetryHandler).singleton(),
+    analyticsController: asClass(AnalyticsController).singleton(),
   });
 
   // Attach container to Fastify instance for request access
@@ -299,6 +219,12 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   });
 }
 
+export interface AuthenticatedDeviceContext {
+  id: string;
+  organizationId: string;
+  status: string;
+}
+
 declare module 'fastify' {
   interface FastifyInstance {
     container: ReturnType<typeof createContainer>;
@@ -306,6 +232,7 @@ declare module 'fastify' {
   interface FastifyRequest {
     container: ReturnType<typeof createContainer>;
     user: import('@veyonix/shared-types').CurrentUser | null;
+    device: AuthenticatedDeviceContext | null;
     deviceId: string | null;
   }
 }

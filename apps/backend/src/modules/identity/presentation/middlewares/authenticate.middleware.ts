@@ -2,35 +2,36 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { JwtTokenService } from '../../infrastructure/services/JwtTokenService';
 import type { RedisSessionCache } from '../../infrastructure/services/RedisSessionCache';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
+import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
 
 export interface AuthMiddlewareDeps {
   tokenService: JwtTokenService;
   sessionCache: RedisSessionCache;
   userRepository: IUserRepository;
+  sessionRepository: ISessionRepository;
 }
 
 /**
- * Fastify preHandler hook that validates the JWT Bearer token.
+ * Fastify preHandler hook that validates the JWT Bearer token and session revocation state.
  *
- * Flow:
- * 1. Extract Bearer token from Authorization header.
- * 2. Verify JWT signature and expiry.
- * 3. Check session is still valid in Redis (provides instant revocation).
- * 4. Attach decoded payload to request.user.
- *
- * If any step fails, reply with 401 Unauthorized.
+ * Security invariants:
+ * 1. Verifies HS256 JWT signature & expiry using JWT_ACCESS_SECRET.
+ * 2. Checks session validity in Redis — FAILS CLOSED (HTTP 503) if Redis is unavailable.
+ * 3. Cross-checks DB session revocation/expiry & user active state so revoked/expired
+ *    sessions and deactivated users are always rejected.
  */
 export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
   return async function authenticate(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const authHeader = request.headers.authorization;
     if (!authHeader?.startsWith('Bearer ')) {
-      return reply.status(401).send({
+      await reply.status(401).send({
         success: false,
         error: {
           code: 'UNAUTHORIZED',
           message: 'Missing or malformed Authorization header.',
         },
       });
+      return;
     }
 
     const token = authHeader.slice(7);
@@ -39,32 +40,73 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
     try {
       payload = deps.tokenService.verifyAccessToken(token);
     } catch {
-      return reply.status(401).send({
+      await reply.status(401).send({
         success: false,
         error: {
           code: 'AUTH_TOKEN_INVALID',
           message: 'The access token is invalid or has expired.',
         },
       });
+      return;
     }
 
-    // Session check — O(1) Redis lookup ensures instant revocation works
-    const isValid = await deps.sessionCache.isSessionValid(payload.sessionId);
-    if (!isValid) {
-      return reply.status(401).send({
+    if (!payload.sub || !payload.sessionId) {
+      await reply.status(401).send({
+        success: false,
+        error: {
+          code: 'AUTH_TOKEN_INVALID',
+          message: 'Access token is missing required claims.',
+        },
+      });
+      return;
+    }
+
+    // Session check — throws ServiceUnavailableError (503) if Redis is down (fail-closed)
+    const isCachedValid = await deps.sessionCache.isSessionValid(payload.sessionId);
+    if (!isCachedValid) {
+      await reply.status(401).send({
         success: false,
         error: {
           code: 'AUTH_SESSION_EXPIRED',
           message: 'Your session has expired or been revoked. Please log in again.',
         },
       });
+      return;
     }
 
-    // Attach decoded user to request
+    // Verify DB session & user are still active (guards against DB-level revocations/expiry)
+    const [dbSession, user] = await Promise.all([
+      deps.sessionRepository.findById(payload.sessionId),
+      deps.userRepository.findById(payload.sub),
+    ]);
+
+    if (!dbSession || dbSession.userId !== payload.sub || !dbSession.isValid()) {
+      await deps.sessionCache.invalidateSession(payload.sessionId, payload.sub);
+      await reply.status(401).send({
+        success: false,
+        error: {
+          code: 'AUTH_SESSION_EXPIRED',
+          message: 'Your session has expired or been revoked. Please log in again.',
+        },
+      });
+      return;
+    }
+
+    if (!user || !user.isActive) {
+      await reply.status(401).send({
+        success: false,
+        error: {
+          code: 'ACCOUNT_INACTIVE',
+          message: 'User account is inactive or no longer exists.',
+        },
+      });
+      return;
+    }
+
     request.user = {
       id: payload.sub,
-      email: payload.email,
-      fullName: '',
+      email: user.email,
+      fullName: user.fullName,
       role: payload.role as never,
       organizationId: payload.orgId,
       sessionId: payload.sessionId,

@@ -126,4 +126,37 @@ describe('PrismaUserRepository Integration Tests', () => {
     expect(dbUser?.deletedAt).toBeInstanceOf(Date);
     expect(dbUser?.isActive).toBe(false);
   });
+
+  it('should persist failed login attempts, lock after 5 failures, and reset on success', async () => {
+    const user = UserEntity.create({
+      email: 'lockout@example.com',
+      normalizedEmail: 'lockout@example.com',
+      passwordHash: 'hash',
+      firstName: 'Lock',
+      lastName: 'Out',
+      isActive: true,
+      isEmailVerified: true,
+    });
+
+    await repository.create(user);
+
+    for (let i = 0; i < 4; i++) {
+      await repository.incrementFailedLoginAttempts(user.id);
+    }
+    let reloaded = await repository.findById(user.id);
+    expect(reloaded?.failedLoginAttempts).toBe(4);
+    expect(reloaded?.isLocked()).toBe(false);
+
+    await repository.incrementFailedLoginAttempts(user.id);
+    reloaded = await repository.findById(user.id);
+    expect(reloaded?.failedLoginAttempts).toBe(5);
+    expect(reloaded?.isLocked()).toBe(true);
+    expect(reloaded?.lockedUntil).toBeInstanceOf(Date);
+
+    await repository.resetFailedLoginAttempts(user.id);
+    reloaded = await repository.findById(user.id);
+    expect(reloaded?.failedLoginAttempts).toBe(0);
+    expect(reloaded?.isLocked()).toBe(false);
+    expect(reloaded?.lockedUntil).toBeNull();
+  });
 });

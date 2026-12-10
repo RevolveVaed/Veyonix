@@ -19,7 +19,7 @@ export async function createApp(): Promise<FastifyInstance> {
   const app = fastify({
     logger: loggerConfig,
     disableRequestLogging: false,
-    trustProxy: true, // Trust X-Forwarded-* headers (for nginx/load balancers)
+    trustProxy: env.NODE_ENV === 'production' ? 1 : false,
     ajv: {
       customOptions: {
         removeAdditional: 'all', // Strip unknown fields
@@ -34,8 +34,9 @@ export async function createApp(): Promise<FastifyInstance> {
     },
   });
 
-  // Decorate request with typed user context
+  // Decorate request with typed auth contexts
   app.decorateRequest('user', null);
+  app.decorateRequest('device', null);
   app.decorateRequest('deviceId', null);
 
   // 1. Register DI container first

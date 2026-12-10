@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import type Redis from 'ioredis';
 import fastifyCors from '@fastify/cors';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyRateLimit from '@fastify/rate-limit';
@@ -11,6 +12,7 @@ import fastifyMultipart from '@fastify/multipart';
 import { env } from '@config/index';
 import { securityConfig } from '@config/security';
 import { swaggerConfig } from '@config/swagger';
+import { AppError } from '@shared/errors/AppError';
 
 export async function registerPlugins(app: FastifyInstance): Promise<void> {
   // ── Security Headers (Helmet) ────────────────────────────────────────
@@ -46,24 +48,24 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
     },
     credentials: securityConfig.cors.credentials,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Request-ID'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Request-ID', 'X-Metrics-Token'],
   });
 
-  // ── Global Rate Limiting ─────────────────────────────────────────────
+  // ── Distributed Redis-Backed Rate Limiting ──────────────────────────
+  const redis = app.container.resolve<Redis>('redis');
   await app.register(fastifyRateLimit, {
+    redis,
+    nameSpace: 'veyonix:rl:',
+    skipOnError: false,
     max: securityConfig.rateLimit.global.max,
     timeWindow: securityConfig.rateLimit.global.timeWindow,
-    keyGenerator: (request) =>
-      (request.headers['x-forwarded-for'] as string | undefined) ??
-      request.ip ??
-      'unknown',
-    errorResponseBuilder: (_request, context) => ({
-      success: false,
-      error: {
+    keyGenerator: (request) => request.ip || 'unknown',
+    errorResponseBuilder: (_request, context) =>
+      new AppError({
         code: 'AUTH_RATE_LIMIT_EXCEEDED',
         message: `Too many requests. Retry after ${String(context.after)}.`,
-      },
-    }),
+        statusCode: 429,
+      }),
   });
 
   // ── WebSocket Support ────────────────────────────────────────────────

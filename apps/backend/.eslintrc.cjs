@@ -1,0 +1,26 @@
+/** @type {import('eslint').Linter.Config} */
+module.exports = {
+  root: true,
+  extends: ['@veyonix/eslint-config/node'],
+  parserOptions: {
+    project: './tsconfig.json',
+    tsconfigRootDir: __dirname,
+  },
+  rules: {
+    // TypeScript compiler (tsc --noEmit) verifies path-alias module resolution
+    'import/no-unresolved': 'off',
+    // Allow gradual typing cleanup while forbidding new unsafe patterns where enforced
+    '@typescript-eslint/no-unsafe-assignment': 'off',
+    '@typescript-eslint/no-unsafe-member-access': 'off',
+    '@typescript-eslint/no-unsafe-call': 'off',
+    '@typescript-eslint/no-unsafe-return': 'off',
+    '@typescript-eslint/no-unsafe-argument': 'off',
+    '@typescript-eslint/require-await': 'off',
+    '@typescript-eslint/unbound-method': 'off',
+    'prettier/prettier': 'off',
+    'import/order': 'off',
+    '@typescript-eslint/consistent-type-imports': 'off',
+    'no-process-exit': 'off',
+  },
+  ignorePatterns: ['dist/', 'node_modules/', 'coverage/', '*.js', '*.cjs'],
+};

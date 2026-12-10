@@ -1,6 +1,9 @@
 import type { PrismaClient } from '@prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
-import { UserEntity, type UserProps } from '../../domain/entities/User.entity';
+import { UserEntity } from '../../domain/entities/User.entity';
+
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
 
 type PrismaUser = {
   id: string;
@@ -11,6 +14,8 @@ type PrismaUser = {
   lastName: string;
   isActive: boolean;
   isEmailVerified: boolean;
+  failedLoginAttempts: number;
+  lockedUntil: Date | null;
   lastLoginAt: Date | null;
   version: number;
   createdAt: Date;
@@ -31,8 +36,8 @@ export class PrismaUserRepository implements IUserRepository {
       lastName: record.lastName,
       isActive: record.isActive,
       isEmailVerified: record.isEmailVerified,
-      failedLoginAttempts: 0,
-      lockedUntil: null,
+      failedLoginAttempts: record.failedLoginAttempts,
+      lockedUntil: record.lockedUntil,
       lastLoginAt: record.lastLoginAt,
       version: record.version,
       createdAt: record.createdAt,
@@ -92,6 +97,8 @@ export class PrismaUserRepository implements IUserRepository {
         lastName: props.lastName,
         isActive: props.isActive,
         isEmailVerified: props.isEmailVerified,
+        failedLoginAttempts: props.failedLoginAttempts,
+        lockedUntil: props.lockedUntil,
         version: props.version,
       },
     });
@@ -110,6 +117,8 @@ export class PrismaUserRepository implements IUserRepository {
         lastName: props.lastName,
         isActive: props.isActive,
         isEmailVerified: props.isEmailVerified,
+        failedLoginAttempts: props.failedLoginAttempts,
+        lockedUntil: props.lockedUntil,
         lastLoginAt: props.lastLoginAt,
         version: props.version,
         updatedAt: new Date(),
@@ -129,17 +138,41 @@ export class PrismaUserRepository implements IUserRepository {
   async incrementFailedLoginAttempts(
     id: string,
   ): Promise<{ failedAttempts: number; lockedUntil: Date | null }> {
-    // Note: failedLoginAttempts and lockedUntil are tracked in Redis for performance.
-    // This is a DB fallback. In the real system these fields would be on the user table.
-    // For now, we increment a Redis counter (handled by the use case via Redis directly).
-    // Return safe defaults since the schema doesn't yet have these columns.
-    return { failedAttempts: 1, lockedUntil: null };
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id },
+        data: {
+          failedLoginAttempts: { increment: 1 },
+          updatedAt: new Date(),
+        },
+        select: { failedLoginAttempts: true, lockedUntil: true },
+      });
+
+      let lockedUntil = updated.lockedUntil;
+      if (updated.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+        lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+        await tx.user.update({
+          where: { id },
+          data: { lockedUntil },
+        });
+      }
+
+      return {
+        failedAttempts: updated.failedLoginAttempts,
+        lockedUntil,
+      };
+    });
   }
 
   async resetFailedLoginAttempts(id: string): Promise<void> {
     await this.prisma.user.update({
       where: { id },
-      data: { lastLoginAt: new Date(), updatedAt: new Date() },
+      data: {
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        lastLoginAt: new Date(),
+        updatedAt: new Date(),
+      },
     });
   }
 }

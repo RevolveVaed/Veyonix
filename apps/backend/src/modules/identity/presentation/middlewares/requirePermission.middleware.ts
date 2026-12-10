@@ -8,37 +8,136 @@ export interface PermissionMiddlewareDeps {
 }
 
 /**
- * RBAC middleware factory.
- *
- * Returns a Fastify preHandler that checks whether the authenticated user
- * has a specific permission key (e.g., 'users.write', 'devices.manage').
- *
- * Permissions are cached in Redis after the first load, keyed by userId.
- * Cache is invalidated whenever a Role is updated.
- *
- * Usage:
- *   fastify.delete('/users/:id', { preHandler: [authenticate, requirePermission('users.delete', deps)] }, handler)
+ * Resolves the target organizationId for authorization checks:
+ * prefers an explicit route parameter (`orgId` or `id` when org-scoped),
+ * falling back to the caller's JWT `organizationId`.
  */
-export function createRequirePermission(deps: PermissionMiddlewareDeps) {
-  return function requirePermission(permissionKey: string) {
-    return async function check(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+function resolveTargetOrgId(request: FastifyRequest, orgParamName?: 'orgId' | 'id'): string {
+  if (orgParamName) {
+    const params = request.params as Record<string, string | undefined> | undefined;
+    const paramOrg = params?.[orgParamName];
+    if (paramOrg) return paramOrg;
+  }
+  return request.user?.organizationId ?? '';
+}
+
+/**
+ * Organization-scope isolation guard.
+ *
+ * Ensures an authenticated user can ONLY access resources belonging to their
+ * own organization (`request.user.organizationId`), unless verified in the DB
+ * as a system SUPER_ADMIN.
+ */
+export function createRequireOrgScope(deps: PermissionMiddlewareDeps) {
+  return function requireOrgScope(paramName: 'orgId' | 'id' = 'orgId') {
+    return async function checkOrgScope(
+      request: FastifyRequest,
+      reply: FastifyReply,
+    ): Promise<void> {
       if (!request.user) {
-        return reply.status(401).send({
+        await reply.status(401).send({
           success: false,
           error: { code: 'UNAUTHORIZED', message: 'Authentication is required.' },
         });
+        return;
+      }
+
+      const params = request.params as Record<string, string | undefined> | undefined;
+      const body = request.body as Record<string, unknown> | undefined;
+      const targetOrgId =
+        params?.[paramName] ??
+        (typeof body?.['organizationId'] === 'string' ? body['organizationId'] : undefined);
+
+      if (!targetOrgId) {
+        await reply.status(400).send({
+          success: false,
+          error: { code: 'MISSING_ORGANIZATION_SCOPE', message: 'Organization scope is required.' },
+        });
+        return;
+      }
+
+      if (request.user.organizationId === targetOrgId) {
+        return;
+      }
+
+      // Only a DB-verified system SUPER_ADMIN may access another organization
+      const isSuperAdmin = deps.roleRepository.isSuperAdmin
+        ? await deps.roleRepository.isSuperAdmin(request.user.id)
+        : false;
+
+      if (!isSuperAdmin) {
+        await reply.status(403).send({
+          success: false,
+          error: {
+            code: 'CROSS_TENANT_ACCESS_DENIED',
+            message: 'You do not have permission to access resources in this organization.',
+          },
+        });
+      }
+    };
+  };
+}
+
+/**
+ * Organization-scoped RBAC permission middleware factory.
+ *
+ * Checks whether the authenticated user holds `permissionKey` strictly inside
+ * the target organization (or is a DB-verified SUPER_ADMIN).
+ * Caches permissions in Redis keyed by `(userId, organizationId)`.
+ * Fails closed (503) if Redis is unavailable.
+ */
+export function createRequirePermission(deps: PermissionMiddlewareDeps) {
+  return function requirePermission(permissionKey: string, orgParamName?: 'orgId' | 'id') {
+    return async function check(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+      if (!request.user) {
+        await reply.status(401).send({
+          success: false,
+          error: { code: 'UNAUTHORIZED', message: 'Authentication is required.' },
+        });
+        return;
       }
 
       const userId = request.user.id;
+      const targetOrgId = resolveTargetOrgId(request, orgParamName);
 
-      // 1. Try Redis cache first
-      let permissions = await deps.sessionCache.getPermissions(userId);
+      if (!targetOrgId) {
+        await reply.status(403).send({
+          success: false,
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: 'No active organization context for permission verification.',
+          },
+        });
+        return;
+      }
 
-      // 2. Cache miss — load from DB
+      // System SUPER_ADMIN bypass (verified against DB, never blindly from JWT)
+      const isSuperAdmin = deps.roleRepository.isSuperAdmin
+        ? await deps.roleRepository.isSuperAdmin(userId)
+        : false;
+      if (isSuperAdmin) {
+        return;
+      }
+
+      // Prevent checking permissions inside a different organization
+      if (request.user.organizationId !== targetOrgId) {
+        await reply.status(403).send({
+          success: false,
+          error: {
+            code: 'CROSS_TENANT_ACCESS_DENIED',
+            message: 'You do not have permission to access resources in this organization.',
+          },
+        });
+        return;
+      }
+
+      // 1. Try org-scoped Redis cache (fails closed 503 if Redis down)
+      let permissions = await deps.sessionCache.getPermissions(userId, targetOrgId);
+
+      // 2. Cache miss — load strictly org-scoped permissions from DB
       if (!permissions) {
-        permissions = await deps.roleRepository.getPermissionsForUser(userId);
-        // Cache for 5 minutes
-        await deps.sessionCache.cachePermissions(userId, permissions, 1, 300);
+        permissions = await deps.roleRepository.getPermissionsForUser(userId, targetOrgId);
+        await deps.sessionCache.cachePermissions(userId, targetOrgId, permissions, 1, 300);
       }
 
       // 3. Check exact or wildcard match
@@ -52,7 +151,7 @@ export function createRequirePermission(deps: PermissionMiddlewareDeps) {
       });
 
       if (!hasPermission) {
-        return reply.status(403).send({
+        await reply.status(403).send({
           success: false,
           error: {
             code: 'PERMISSION_DENIED',

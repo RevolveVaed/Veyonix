@@ -4,7 +4,7 @@ import type {
   FindOrganizationsOptions,
 } from '../../domain/repositories/IOrganizationRepository';
 import { OrganizationEntity } from '../../domain/entities/Organization.entity';
-import type { OrganizationType } from '../../domain/entities/Organization.entity';
+import type { OrganizationType, ProductEdition } from '../../domain/entities/Organization.entity';
 
 type PrismaOrg = {
   id: string;
@@ -12,6 +12,7 @@ type PrismaOrg = {
   name: string;
   slug: string;
   type: string;
+  productEdition: string;
   isActive: boolean;
   version: number;
   createdAt: Date;
@@ -29,6 +30,7 @@ export class PrismaOrganizationRepository implements IOrganizationRepository {
       name: r.name,
       slug: r.slug,
       type: r.type as OrganizationType,
+      productEdition: r.productEdition as ProductEdition,
       isActive: r.isActive,
       version: r.version,
       createdAt: r.createdAt,
@@ -76,6 +78,7 @@ export class PrismaOrganizationRepository implements IOrganizationRepository {
         name: p.name,
         slug: p.slug,
         type: p.type,
+        productEdition: p.productEdition,
         isActive: p.isActive,
         version: p.version,
       },

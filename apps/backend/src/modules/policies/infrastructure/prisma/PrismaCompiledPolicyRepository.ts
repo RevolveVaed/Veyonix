@@ -1,16 +1,16 @@
-import { PrismaClient, CompiledPolicy } from '@prisma/client';
+import type { PrismaClient, CompiledPolicy, Prisma } from '@prisma/client';
 
 export class PrismaCompiledPolicyRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
-  async create(data: Omit<CompiledPolicy, 'id' | 'compiledAt'>): Promise<CompiledPolicy> {
-    return this.prisma.compiledPolicy.create({ data: data as any });
+  async create(data: Prisma.CompiledPolicyUncheckedCreateInput): Promise<CompiledPolicy> {
+    return this.prisma.compiledPolicy.create({ data });
   }
 
   async findByDeviceId(deviceId: string): Promise<CompiledPolicy | null> {
     return this.prisma.compiledPolicy.findFirst({
       where: { deviceId },
-      orderBy: { compiledAt: 'desc' },
+      orderBy: [{ version: 'desc' }, { compiledAt: 'desc' }],
     });
   }
 

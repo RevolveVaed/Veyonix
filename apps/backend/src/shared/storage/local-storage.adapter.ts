@@ -31,8 +31,8 @@ export class LocalStorageAdapter implements StorageProvider {
     const fullPath = path.join(this.basePath, key);
     try {
       await fs.unlink(fullPath);
-    } catch (err: any) {
-      if (err.code !== 'ENOENT') throw err;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
   }
 

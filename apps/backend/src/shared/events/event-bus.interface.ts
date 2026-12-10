@@ -1,4 +1,4 @@
-import type { DomainEvent, DomainEventType } from './event-bus';
+import type { DomainEventType } from './event-bus';
 
 export interface EventBus {
   publish<T>(

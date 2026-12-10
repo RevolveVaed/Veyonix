@@ -28,6 +28,7 @@ export async function cleanTestDatabase(client: PrismaClient): Promise<void> {
     client.enrollmentToken.deleteMany(),
     client.auditLog.deleteMany(),
     client.userRole.deleteMany(),
+    client.invitation.deleteMany(),
     client.organizationMembership.deleteMany(),
     client.passwordReset.deleteMany(),
     client.emailVerification.deleteMany(),

@@ -1,3 +1,5 @@
+import { AppError } from '@shared/errors/AppError';
+
 export interface PasswordPolicy {
   minLength: number;
   requireUppercase: boolean;
@@ -24,7 +26,11 @@ export class SecurePassword {
   static create(raw: string, policy: PasswordPolicy = DEFAULT_POLICY): SecurePassword {
     const errors = SecurePassword.validate(raw, policy);
     if (errors.length > 0) {
-      throw new Error(`Password policy violations: ${errors.join(', ')}`);
+      throw new AppError({
+        code: 'WEAK_PASSWORD',
+        message: `Password policy violations: ${errors.join(', ')}`,
+        statusCode: 422,
+      });
     }
     return new SecurePassword(raw);
   }
@@ -41,7 +47,7 @@ export class SecurePassword {
       errors.push('must contain at least one number');
     if (
       policy.requireSpecialChars &&
-      !/[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(raw)
+      !/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(raw)
     )
       errors.push('must contain at least one special character');
     return errors;

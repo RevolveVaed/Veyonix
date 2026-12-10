@@ -8,6 +8,7 @@ export function createMockRefreshTokenRepository() {
     markUsed: vi.fn(),
     revoke: vi.fn(),
     revokeFamily: vi.fn(),
+    revokeAllForUser: vi.fn(),
   };
 }
 

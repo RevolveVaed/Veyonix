@@ -1,7 +1,12 @@
 import { uuidv7 } from 'uuidv7';
 
-// Mirror the Prisma enum — no runtime dependency on @prisma/client
+// Mirror the Prisma enums — no runtime dependency on @prisma/client
 export type OrganizationType = 'SCHOOL_DISTRICT' | 'SCHOOL' | 'FAMILY' | 'ENTERPRISE';
+export type ProductEdition = 'EDUCATION' | 'ENTERPRISE';
+
+export function deriveProductEdition(type: OrganizationType): ProductEdition {
+  return type === 'SCHOOL' || type === 'SCHOOL_DISTRICT' ? 'EDUCATION' : 'ENTERPRISE';
+}
 
 export interface OrganizationProps {
   id: string;
@@ -9,6 +14,7 @@ export interface OrganizationProps {
   name: string;
   slug: string;
   type: OrganizationType;
+  productEdition: ProductEdition;
   isActive: boolean;
   version: number;
   createdAt: Date;
@@ -28,6 +34,7 @@ export class OrganizationEntity {
     name: string;
     slug: string;
     type: OrganizationType;
+    productEdition?: ProductEdition;
   }): OrganizationEntity {
     return new OrganizationEntity({
       id: uuidv7(),
@@ -35,6 +42,7 @@ export class OrganizationEntity {
       name: data.name,
       slug: data.slug.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
       type: data.type,
+      productEdition: data.productEdition ?? deriveProductEdition(data.type),
       isActive: true,
       version: 1,
       createdAt: new Date(),
@@ -43,8 +51,13 @@ export class OrganizationEntity {
     });
   }
 
-  static reconstitute(props: OrganizationProps): OrganizationEntity {
-    return new OrganizationEntity(props);
+  static reconstitute(
+    props: Omit<OrganizationProps, 'productEdition'> & { productEdition?: ProductEdition },
+  ): OrganizationEntity {
+    return new OrganizationEntity({
+      ...props,
+      productEdition: props.productEdition ?? deriveProductEdition(props.type),
+    });
   }
 
   get id(): string { return this.props.id; }
@@ -52,6 +65,7 @@ export class OrganizationEntity {
   get name(): string { return this.props.name; }
   get slug(): string { return this.props.slug; }
   get type(): OrganizationType { return this.props.type; }
+  get productEdition(): ProductEdition { return this.props.productEdition; }
   get isActive(): boolean { return this.props.isActive; }
   get version(): number { return this.props.version; }
   get createdAt(): Date { return this.props.createdAt; }

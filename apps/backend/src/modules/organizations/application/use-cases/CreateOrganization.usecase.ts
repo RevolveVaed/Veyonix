@@ -1,6 +1,7 @@
 import type { IOrganizationRepository } from '../../domain/repositories/IOrganizationRepository';
 import type { ITenantRepository } from '../../domain/repositories/ITenantRepository';
 import type { IMembershipRepository } from '../../domain/repositories/IMembershipRepository';
+import type { IRoleRepository } from '../../../identity/domain/repositories/IRoleRepository';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import { OrganizationEntity } from '../../domain/entities/Organization.entity';
 import { OrganizationMembershipEntity } from '../../domain/entities/OrganizationMembership.entity';
@@ -16,6 +17,7 @@ export interface CreateOrganizationDeps {
   tenantRepository: ITenantRepository;
   membershipRepository: IMembershipRepository;
   auditLogger: IAuditLogger;
+  roleRepository?: IRoleRepository;
 }
 
 export interface CreateOrganizationContext {
@@ -45,19 +47,26 @@ export class CreateOrganizationUseCase {
       name: dto.name,
       slug: dto.slug,
       type: dto.type,
+      productEdition: dto.productEdition,
     });
     const savedOrg = await this.deps.organizationRepository.create(org);
 
-    // 4. Auto-enroll the creator as the first member
+    // 4. Auto-enroll the creator as the first member and grant ORG_ADMIN
     const membership = OrganizationMembershipEntity.create({
       userId: ctx.actorId,
       organizationId: savedOrg.id,
     });
-    await this.deps.membershipRepository.create(membership);
+    const savedMembership = await this.deps.membershipRepository.create(membership);
+    if (this.deps.roleRepository) {
+      const orgAdminRole = await this.deps.roleRepository.findSystemRole('ORG_ADMIN');
+      if (orgAdminRole) {
+        await this.deps.membershipRepository.assignRole(savedMembership.id, orgAdminRole.id);
+      }
+    }
 
     // 5. Emit audit record
     await this.deps.auditLogger.log({
-      action: 'USER_CREATED', // closest available audit action — extend enum in future
+      action: 'ORGANIZATION_CREATED',
       actorId: ctx.actorId,
       targetId: savedOrg.id,
       organizationId: savedOrg.id,
@@ -83,6 +92,7 @@ export class CreateOrganizationUseCase {
         name: savedOrg.name,
         slug: savedOrg.slug,
         type: savedOrg.type,
+        productEdition: savedOrg.productEdition,
         isActive: savedOrg.isActive,
         createdAt: savedOrg.createdAt.toISOString(),
       },

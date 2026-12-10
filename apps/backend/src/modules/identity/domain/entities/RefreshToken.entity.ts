@@ -3,6 +3,7 @@ import { uuidv7 } from 'uuidv7';
 export interface RefreshTokenProps {
   id: string;
   userId: string;
+  sessionId: string | null;
   tokenHash: string;
   familyId: string;
   rotatedFromTokenId: string | null;
@@ -24,6 +25,7 @@ export class RefreshTokenEntity {
 
   static create(data: {
     userId: string;
+    sessionId?: string | null;
     tokenHash: string;
     familyId?: string;
     rotatedFromTokenId?: string | null;
@@ -35,6 +37,7 @@ export class RefreshTokenEntity {
     return new RefreshTokenEntity({
       id: uuidv7(),
       userId: data.userId,
+      sessionId: data.sessionId ?? null,
       tokenHash: data.tokenHash,
       familyId: data.familyId ?? uuidv7(),
       rotatedFromTokenId: data.rotatedFromTokenId ?? null,
@@ -54,6 +57,7 @@ export class RefreshTokenEntity {
 
   get id(): string { return this.props.id; }
   get userId(): string { return this.props.userId; }
+  get sessionId(): string | null { return this.props.sessionId; }
   get tokenHash(): string { return this.props.tokenHash; }
   get familyId(): string { return this.props.familyId; }
   get rotatedFromTokenId(): string | null { return this.props.rotatedFromTokenId; }

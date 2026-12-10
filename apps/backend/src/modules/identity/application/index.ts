@@ -10,6 +10,3 @@ export * from './use-cases/RevokeSession.usecase';
 
 // DTOs
 export * from './dtos/auth.dto';
-
-// Errors
-export * from './errors/ApplicationErrors';

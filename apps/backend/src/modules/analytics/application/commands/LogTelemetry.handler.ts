@@ -1,3 +1,4 @@
+import { PolicyAction } from '@veyonix/shared-types';
 import { generateId } from '@shared/utils/id';
 import { DomainEventType, publishEvent } from '@shared/events/event-bus';
 import type { AnalyticsRepository } from '../../domain/repositories/analytics.repository';
@@ -31,7 +32,7 @@ export class LogTelemetryHandler {
 
       // Emit block alerts for blocked sites
       for (const visit of visitsToSave) {
-        if (visit.action === 'BLOCK') {
+        if (visit.action === PolicyAction.BLOCK) {
           await publishEvent(DomainEventType.ALERT_GENERATED, {
             aggregateId: visit.id,
             organizationId,

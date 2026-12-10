@@ -15,6 +15,7 @@ const logger = pino(loggerConfig);
 
 async function bootstrap(): Promise<void> {
   const app = await createApp();
+  setupGracefulShutdown(() => app.close());
 
   try {
     await app.listen({ port: env.APP_PORT, host: env.APP_HOST });
@@ -51,9 +52,7 @@ function setupGracefulShutdown(stopFn: () => Promise<void>): void {
   });
 }
 
-void bootstrap().then(() => {
-  // setupGracefulShutdown is called from app.ts via fastify's addHook
-});
+void bootstrap();
 
 // Handle unhandled promise rejections
 process.on('unhandledRejection', (reason: unknown) => {

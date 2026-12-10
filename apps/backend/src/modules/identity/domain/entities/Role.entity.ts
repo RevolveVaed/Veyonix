@@ -48,9 +48,18 @@ export class RoleEntity {
   }
 
   toPlainObject(): Omit<RoleProps, 'permissions'> & { permissionKeys: string[] } {
-    const { permissions, ...rest } = this.props;
     return {
-      ...rest,
+      id: this.props.id,
+      organizationId: this.props.organizationId,
+      name: this.props.name,
+      description: this.props.description,
+      isSystem: this.props.isSystem,
+      isDefault: this.props.isDefault,
+      priority: this.props.priority,
+      version: this.props.version,
+      createdAt: this.props.createdAt,
+      updatedAt: this.props.updatedAt,
+      deletedAt: this.props.deletedAt,
       permissionKeys: this.getPermissionKeys(),
     };
   }

@@ -18,6 +18,11 @@ export enum OrganizationType {
   ENTERPRISE = 'ENTERPRISE',
 }
 
+export enum ProductEdition {
+  EDUCATION = 'EDUCATION',
+  ENTERPRISE = 'ENTERPRISE',
+}
+
 export enum DevicePlatform {
   WINDOWS = 'WINDOWS',
   MACOS = 'MACOS',

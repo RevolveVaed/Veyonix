@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { securityConfig } from '@config/security';
 import type { AuthController } from './controllers/AuthController';
 import type { IdentityUsersController } from './controllers/UsersController';
 import { createAuthMiddleware, type AuthMiddlewareDeps } from './middlewares/authenticate.middleware';
@@ -14,15 +15,18 @@ export async function registerIdentityRoutes(
   deps: IdentityRoutesDeps,
 ): Promise<void> {
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
+  const authRateLimit = { rateLimit: securityConfig.rateLimit.auth };
 
   // ── Auth Routes ─────────────────────────────────────────────────────────
   fastify.post(
     '/api/v1/auth/register',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Register a new user account',
-        description: 'Creates a new user, generates a session, and returns access + refresh tokens.',
+        description:
+          'Creates a new user via invitation token or isolated new organization bootstrap, generates a session, and returns access + refresh tokens.',
       },
     },
     (req, reply) => deps.authController.register(req, reply),
@@ -31,6 +35,7 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/login',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Authenticate with email and password',
@@ -56,10 +61,12 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/refresh',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Rotate refresh token and issue new access token',
-        description: 'Reads the refresh token from the HttpOnly cookie. Uses token family rotation to detect theft.',
+        description:
+          'Reads the refresh token from the HttpOnly cookie. Uses token family rotation to detect theft.',
       },
     },
     (req, reply) => deps.authController.refresh(req, reply),
@@ -68,6 +75,7 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/password-reset',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Request a password reset email',
@@ -80,6 +88,7 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/password-reset/confirm',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Confirm password reset with token',
@@ -91,6 +100,7 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/verify-email',
     {
+      config: authRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Verify email address with token',

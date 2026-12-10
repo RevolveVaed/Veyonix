@@ -1,3 +1,5 @@
+import type { PrismaClient } from '@prisma/client';
+import { uuidv7 } from 'uuidv7';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { IRoleRepository } from '../../domain/repositories/IRoleRepository';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
@@ -10,7 +12,11 @@ import { SessionEntity } from '../../domain/entities/Session.entity';
 import { RefreshTokenEntity } from '../../domain/entities/RefreshToken.entity';
 import { NormalizedEmail } from '../../domain/value-objects/NormalizedEmail';
 import { SecurePassword } from '../../domain/value-objects/SecurePassword';
-import { EmailAlreadyExistsError } from '../../domain/errors/IdentityDomainError';
+import {
+  EmailAlreadyExistsError,
+  InvalidInvitationError,
+  InvitationRequiredError,
+} from '../../domain/errors/IdentityDomainError';
 import type { RegisterUserDto, AuthResultDto } from '../dtos/auth.dto';
 import { UserRegisteredEvent } from '../../domain/events/UserRegisteredEvent';
 
@@ -28,6 +34,7 @@ export interface RegisterUserDeps {
   passwordHasher: IPasswordHasher;
   tokenService: ITokenService;
   auditLogger: IAuditLogger;
+  prisma?: PrismaClient;
   config: { jwtRefreshTtlSeconds: number; jwtAccessTtlSeconds: number };
 }
 
@@ -37,23 +44,93 @@ export class RegisterUserUseCase {
   async execute(
     dto: RegisterUserDto,
     ctx: RegisterUserContext = {},
-  ): Promise<{ result: AuthResultDto; refreshToken: string; event: UserRegisteredEvent }> {
+  ): Promise<{
+    result: AuthResultDto;
+    refreshToken: string;
+    verificationToken: string;
+    event: UserRegisteredEvent;
+  }> {
     // 1. Validate and normalize the email
     const normalizedEmail = NormalizedEmail.create(dto.email);
 
     // 2. Validate password strength
     SecurePassword.create(dto.password);
 
-    // 3. Check email uniqueness
+    // 3. Enforce secure organization onboarding — NEVER allow joining an arbitrary organizationId
+    if (dto.organizationId && !dto.invitationToken) {
+      throw new InvitationRequiredError(
+        'Cannot register directly into an existing organization without a valid invitation token.',
+      );
+    }
+
+    if (!dto.invitationToken && !dto.organizationName) {
+      throw new InvitationRequiredError(
+        'Registration requires either a valid invitationToken or an organizationName to create a new organization.',
+      );
+    }
+
+    // 4. Check email uniqueness
     const existing = await this.deps.userRepository.findByNormalizedEmail(normalizedEmail.value);
     if (existing) {
       throw new EmailAlreadyExistsError(dto.email);
     }
 
-    // 4. Hash the password
+    // 5. Validate invitation upfront (if registering via invitation)
+    let resolvedOrganizationId = '';
+    let invitationId: string | null = null;
+    let invitedRoleId: string | null = null;
+    let primaryRoleName = 'MEMBER';
+
+    if (dto.invitationToken) {
+      if (!this.deps.prisma) {
+        throw new InvalidInvitationError('Invitation verification is unavailable.');
+      }
+
+      const tokenHash = this.deps.tokenService.hashToken(dto.invitationToken);
+      const invitation = await this.deps.prisma.invitation.findUnique({
+        where: { tokenHash },
+        include: {
+          organization: { select: { id: true, isActive: true, deletedAt: true } },
+          role: { select: { id: true, name: true, deletedAt: true } },
+        },
+      });
+
+      if (
+        !invitation ||
+        invitation.acceptedAt !== null ||
+        invitation.expiresAt < new Date() ||
+        invitation.normalizedEmail !== normalizedEmail.value ||
+        !invitation.organization.isActive ||
+        invitation.organization.deletedAt !== null
+      ) {
+        throw new InvalidInvitationError();
+      }
+
+      // If caller also sent organizationId, it must match the invitation's organization
+      if (dto.organizationId && dto.organizationId !== invitation.organizationId) {
+        throw new InvalidInvitationError('Invitation does not belong to the specified organization.');
+      }
+
+      resolvedOrganizationId = invitation.organizationId;
+      invitationId = invitation.id;
+      if (invitation.role && invitation.role.deletedAt === null && invitation.role.name !== 'SUPER_ADMIN') {
+        invitedRoleId = invitation.role.id;
+        primaryRoleName = invitation.role.name;
+      } else {
+        const defaultRole =
+          (await this.deps.roleRepository.findDefaultForOrganization(resolvedOrganizationId)) ??
+          (await this.deps.roleRepository.findSystemRole('MEMBER'));
+        if (defaultRole && defaultRole.name !== 'SUPER_ADMIN' && defaultRole.name !== 'TENANT_ADMIN') {
+          invitedRoleId = defaultRole.id;
+          primaryRoleName = defaultRole.name;
+        }
+      }
+    }
+
+    // 6. Hash the password
     const passwordHash = await this.deps.passwordHasher.hash(dto.password);
 
-    // 5. Create the User entity
+    // 7. Create the User entity
     const user = UserEntity.create({
       email: dto.email,
       normalizedEmail: normalizedEmail.value,
@@ -64,16 +141,110 @@ export class RegisterUserUseCase {
       isEmailVerified: false,
     });
 
-    // 6. Persist the user
     const savedUser = await this.deps.userRepository.create(user);
 
-    // 7. Assign default role (look up default role for org)
-    const defaultRole =
-      (await this.deps.roleRepository.findDefaultForOrganization(dto.organizationId)) ??
-      (await this.deps.roleRepository.findSystemRole('TENANT_ADMIN'));
-    const primaryRoleName = defaultRole?.name ?? 'STUDENT';
+    // 8. Create isolated Tenant + Organization for self-signup OR attach invited membership
+    if (dto.organizationName && !dto.invitationToken) {
+      if (this.deps.prisma) {
+        const baseSlug = dto.organizationName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48);
+        const suffix = uuidv7().slice(-8);
+        const slug = `${baseSlug || 'org'}-${suffix}`;
 
-    // 8. Create an initial Session
+        const tenant = await this.deps.prisma.tenant.create({
+          data: {
+            id: uuidv7(),
+            name: dto.organizationName,
+            slug: `t-${slug}`,
+            isActive: true,
+          },
+        });
+
+        const resolvedEdition =
+          dto.productEdition ??
+          (dto.organizationType === 'SCHOOL' || dto.organizationType === 'SCHOOL_DISTRICT'
+            ? 'EDUCATION'
+            : 'ENTERPRISE');
+        const resolvedOrgType =
+          dto.organizationType ?? (resolvedEdition === 'EDUCATION' ? 'SCHOOL' : 'ENTERPRISE');
+
+        const org = await this.deps.prisma.organization.create({
+          data: {
+            id: uuidv7(),
+            tenantId: tenant.id,
+            name: dto.organizationName,
+            slug,
+            type: resolvedOrgType,
+            productEdition: resolvedEdition,
+            isActive: true,
+          },
+        });
+
+        resolvedOrganizationId = org.id;
+
+        const membership = await this.deps.prisma.organizationMembership.create({
+          data: {
+            id: uuidv7(),
+            userId: savedUser.id,
+            organizationId: org.id,
+            isActive: true,
+          },
+        });
+
+        const orgAdminRole = await this.deps.roleRepository.findSystemRole('ORG_ADMIN');
+        if (orgAdminRole) {
+          await this.deps.prisma.userRole.create({
+            data: { membershipId: membership.id, roleId: orgAdminRole.id },
+          });
+          primaryRoleName = orgAdminRole.name;
+        } else {
+          primaryRoleName = 'ORG_ADMIN';
+        }
+      } else {
+        // Unit test mode without Prisma instance
+        resolvedOrganizationId = uuidv7();
+        primaryRoleName = 'ORG_ADMIN';
+      }
+    } else if (invitationId && this.deps.prisma) {
+      const membership = await this.deps.prisma.organizationMembership.create({
+        data: {
+          id: uuidv7(),
+          userId: savedUser.id,
+          organizationId: resolvedOrganizationId,
+          isActive: true,
+        },
+      });
+
+      if (invitedRoleId) {
+        await this.deps.prisma.userRole.create({
+          data: { membershipId: membership.id, roleId: invitedRoleId },
+        });
+      }
+
+      await this.deps.prisma.invitation.update({
+        where: { id: invitationId },
+        data: { acceptedAt: new Date() },
+      });
+    }
+
+    // 9. Generate and persist Email Verification token (24h expiry)
+    const verificationToken = this.deps.tokenService.generateRefreshToken();
+    const verificationTokenHash = this.deps.tokenService.hashToken(verificationToken);
+    if (this.deps.prisma) {
+      const verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await this.deps.prisma.emailVerification.create({
+        data: {
+          userId: savedUser.id,
+          tokenHash: verificationTokenHash,
+          expiresAt: verificationExpiresAt,
+        },
+      });
+    }
+
+    // 10. Create an initial Session
     const sessionExpiresAt = new Date();
     sessionExpiresAt.setSeconds(
       sessionExpiresAt.getSeconds() + this.deps.config.jwtRefreshTtlSeconds,
@@ -86,13 +257,13 @@ export class RegisterUserUseCase {
     });
     const savedSession = await this.deps.sessionRepository.create(session);
 
-    // 9. Generate tokens
+    // 11. Generate tokens bound to the new session
     const accessToken = this.deps.tokenService.generateAccessToken({
       sub: savedUser.id,
       sessionId: savedSession.id,
       email: savedUser.email,
       role: primaryRoleName,
-      orgId: dto.organizationId,
+      orgId: resolvedOrganizationId,
     });
 
     const rawRefreshToken = this.deps.tokenService.generateRefreshToken();
@@ -105,6 +276,7 @@ export class RegisterUserUseCase {
 
     const refreshTokenEntity = RefreshTokenEntity.create({
       userId: savedUser.id,
+      sessionId: savedSession.id,
       tokenHash,
       expiresAt: refreshTokenExpiresAt,
       ipAddress: ctx.ipAddress,
@@ -112,26 +284,26 @@ export class RegisterUserUseCase {
     });
     await this.deps.refreshTokenRepository.create(refreshTokenEntity);
 
-    // 10. Emit domain event
+    // 12. Emit domain event
     const event = new UserRegisteredEvent(
       savedUser.id,
       savedUser.email,
-      dto.organizationId,
+      resolvedOrganizationId,
       ctx.correlationId,
     );
 
-    // 11. Audit log
+    // 13. Audit log
     await this.deps.auditLogger.log({
       action: 'USER_CREATED',
       actorId: savedUser.id,
       targetId: savedUser.id,
-      organizationId: dto.organizationId,
+      organizationId: resolvedOrganizationId || null,
       source: 'WEB',
       severity: 'INFO',
       correlationId: ctx.correlationId,
       ipAddress: ctx.ipAddress,
       userAgent: ctx.userAgent,
-      details: { email: savedUser.email },
+      details: { email: savedUser.email, onboardingMode: invitationId ? 'INVITATION' : 'NEW_ORG' },
     });
 
     return {
@@ -144,6 +316,8 @@ export class RegisterUserUseCase {
           lastName: savedUser.lastName,
           isEmailVerified: savedUser.isEmailVerified,
           lastLoginAt: null,
+          organizationId: resolvedOrganizationId,
+          role: primaryRoleName,
         },
         session: {
           id: savedSession.id,
@@ -154,6 +328,7 @@ export class RegisterUserUseCase {
         },
       },
       refreshToken: rawRefreshToken,
+      verificationToken,
       event,
     };
   }

@@ -9,7 +9,10 @@ import {
   createMockAuditLogger,
 } from '../../helpers';
 import type { MockUserRepository } from '../../helpers';
-import { EmailAlreadyExistsError } from '../../../src/modules/identity/domain/errors/IdentityDomainError';
+import {
+  EmailAlreadyExistsError,
+  InvitationRequiredError,
+} from '../../../src/modules/identity/domain/errors/IdentityDomainError';
 import { UserEntity } from '../../../src/modules/identity/domain/entities/User.entity';
 import { SessionEntity } from '../../../src/modules/identity/domain/entities/Session.entity';
 import { RefreshTokenEntity } from '../../../src/modules/identity/domain/entities/RefreshToken.entity';
@@ -30,7 +33,7 @@ function makeValidDto() {
     password: 'TestPass123!',
     firstName: 'John',
     lastName: 'Doe',
-    organizationId: '01234567-0123-7000-8000-000000000001',
+    organizationName: 'Acme Corp',
   };
 }
 
@@ -110,5 +113,17 @@ describe('RegisterUserUseCase', () => {
     await expect(
       useCase.execute({ ...makeValidDto(), password: '123' }),
     ).rejects.toThrow();
+  });
+
+  it('rejects direct registration into an arbitrary organizationId without an invitationToken', async () => {
+    await expect(
+      useCase.execute({
+        email: 'attacker@example.com',
+        password: 'TestPass123!',
+        firstName: 'Attacker',
+        lastName: 'User',
+        organizationId: '01234567-0123-7000-8000-000000000001',
+      }),
+    ).rejects.toThrow(InvitationRequiredError);
   });
 });

@@ -4,7 +4,7 @@ import { PolicyDomainError } from '../../domain/errors/PolicyDomainError';
 export interface GetDevicePolicyResult {
   notModified: boolean;
   hash: string;
-  payload?: Record<string, any>;
+  payload?: Record<string, unknown>;
 }
 
 export class GetDevicePolicyUseCase {

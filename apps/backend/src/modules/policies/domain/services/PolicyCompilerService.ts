@@ -1,13 +1,15 @@
-import { PolicyVersion } from '../entities/PolicyVersion.entity';
-import { PolicyAssignment, TargetType } from '../entities/PolicyAssignment.entity';
+import type { PolicyVersion } from '../entities/PolicyVersion.entity';
+import { type PolicyAssignment, TargetType } from '../entities/PolicyAssignment.entity';
 
 export interface ApplicablePolicy {
   assignment: PolicyAssignment;
   version: PolicyVersion;
 }
 
+const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export class PolicyCompilerService {
-  private targetTypeOrder: Record<TargetType, number> = {
+  private readonly targetTypeOrder: Record<TargetType, number> = {
     [TargetType.GLOBAL]: 1,
     [TargetType.ORG]: 2,
     [TargetType.GROUP]: 3,
@@ -17,25 +19,23 @@ export class PolicyCompilerService {
 
   /**
    * Compiles an effective policy given a list of applicable policies.
-   * Policies should be sorted by hierarchy and priority before merging.
+   * Policies are sorted by hierarchy and priority before merging.
    * Target order: GLOBAL -> ORG -> GROUP -> USER -> DEVICE (highest priority overrides lower).
    * For horizontal conflicts (same target type), higher priority integer wins.
    */
-  public compile(applicablePolicies: ApplicablePolicy[]): Record<string, any> {
-    // Sort policies
+  public compile(applicablePolicies: ApplicablePolicy[]): Record<string, unknown> {
     const sorted = [...applicablePolicies].sort((a, b) => {
       const typeOrderA = this.targetTypeOrder[a.assignment.targetType];
       const typeOrderB = this.targetTypeOrder[b.assignment.targetType];
-      
+
       if (typeOrderA !== typeOrderB) {
-        return typeOrderA - typeOrderB; // Lower number (Global) first, so it gets overridden
+        return typeOrderA - typeOrderB;
       }
-      
-      // Same level (horizontal conflict)
-      return a.assignment.priority - b.assignment.priority; // Lower integer first, so higher integer overrides
+
+      return a.assignment.priority - b.assignment.priority;
     });
 
-    let mergedPayload: Record<string, any> = {};
+    let mergedPayload: Record<string, unknown> = {};
 
     for (const policy of sorted) {
       mergedPayload = this.deepMerge(mergedPayload, policy.version.payload);
@@ -44,25 +44,33 @@ export class PolicyCompilerService {
     return mergedPayload;
   }
 
-  private deepMerge(target: Record<string, any>, source: Record<string, any>): Record<string, any> {
-    const output = { ...target };
-    if (this.isObject(target) && this.isObject(source)) {
-      Object.keys(source).forEach(key => {
-        if (this.isObject(source[key])) {
-          if (!(key in target)) {
-            Object.assign(output, { [key]: source[key] });
+  private deepMerge(
+    target: Record<string, unknown>,
+    source: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const output: Record<string, unknown> = { ...target };
+    if (this.isPlainObject(target) && this.isPlainObject(source)) {
+      for (const key of Object.keys(source)) {
+        if (FORBIDDEN_MERGE_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(source, key)) {
+          continue;
+        }
+        const sourceVal = source[key];
+        const targetVal = output[key];
+        if (this.isPlainObject(sourceVal)) {
+          if (!Object.prototype.hasOwnProperty.call(output, key) || !this.isPlainObject(targetVal)) {
+            output[key] = this.deepMerge({}, sourceVal);
           } else {
-            output[key] = this.deepMerge(target[key], source[key]);
+            output[key] = this.deepMerge(targetVal, sourceVal);
           }
         } else {
-          Object.assign(output, { [key]: source[key] });
+          output[key] = sourceVal;
         }
-      });
+      }
     }
     return output;
   }
 
-  private isObject(item: any): boolean {
-    return (item && typeof item === 'object' && !Array.isArray(item));
+  private isPlainObject(item: unknown): item is Record<string, unknown> {
+    return item !== null && typeof item === 'object' && !Array.isArray(item);
   }
 }

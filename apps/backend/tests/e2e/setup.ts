@@ -1,5 +1,6 @@
 import { beforeAll, afterAll } from 'vitest';
 import { PrismaClient } from '@prisma/client';
+import Redis from 'ioredis';
 import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
 
 const safeTestDbUrl = assertSafeTestDatabaseUrl();
@@ -14,8 +15,39 @@ const prisma = new PrismaClient({
   },
 });
 
+async function clearTestRedisKeys(): Promise<void> {
+  const redisUrl = process.env['REDIS_URL'] ?? 'redis://localhost:6379';
+  const redis = new Redis(redisUrl, {
+    password: process.env['REDIS_PASSWORD'] || undefined,
+    maxRetriesPerRequest: 2,
+  });
+  try {
+    const patterns = [
+      'veyonix:rl:*',
+      'session:*',
+      'user:sessions:*',
+      'permissions:*',
+      'device:revoked:*',
+      'policy:compiled:*',
+    ];
+    for (const pattern of patterns) {
+      let cursor = '0';
+      do {
+        const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+        cursor = nextCursor;
+        if (keys.length > 0) {
+          await redis.del(...keys);
+        }
+      } while (cursor !== '0');
+    }
+  } finally {
+    redis.disconnect();
+  }
+}
+
 beforeAll(async () => {
   await prisma.$connect();
+  await clearTestRedisKeys();
   await prisma.$transaction([
     prisma.compiledPolicy.deleteMany(),
     prisma.policyAssignment.deleteMany(),
@@ -26,6 +58,7 @@ beforeAll(async () => {
     prisma.enrollmentToken.deleteMany(),
     prisma.auditLog.deleteMany(),
     prisma.userRole.deleteMany(),
+    prisma.invitation.deleteMany(),
     prisma.organizationMembership.deleteMany(),
     prisma.passwordReset.deleteMany(),
     prisma.emailVerification.deleteMany(),

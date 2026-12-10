@@ -17,6 +17,7 @@ import type { ResetPasswordUseCase } from '../../application/use-cases/ResetPass
 import type { VerifyEmailUseCase } from '../../application/use-cases/VerifyEmail.usecase';
 import type { RevokeSessionUseCase } from '../../application/use-cases/RevokeSession.usecase';
 import type { RedisSessionCache } from '../../infrastructure/services/RedisSessionCache';
+import { RefreshTokenFamilyCompromisedError } from '../../domain/errors/IdentityDomainError';
 import { env } from '@config/index';
 
 export interface AuthControllerDeps {
@@ -53,8 +54,15 @@ export class AuthController {
 
     const { result, refreshToken } = await this.deps.registerUserUseCase.execute(dto, ctx);
 
-    reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, COOKIE_OPTIONS);
-    reply.status(201).send({ success: true, data: result });
+    // Cache initial session in Redis so the returned accessToken is valid immediately
+    await this.deps.sessionCache.setSessionValid(
+      result.session.id,
+      result.user.id,
+      env.JWT_REFRESH_TTL,
+    );
+
+    void reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, COOKIE_OPTIONS);
+    await reply.status(201).send({ success: true, data: result });
   }
 
   async login(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -67,21 +75,25 @@ export class AuthController {
 
     const { result, refreshToken } = await this.deps.loginUserUseCase.execute(dto, ctx);
 
-    // Cache session in Redis for fast validation
+    const cookieMaxAge = dto.rememberMe ? env.JWT_REFRESH_TTL * 3 : env.JWT_REFRESH_TTL;
+
     await this.deps.sessionCache.setSessionValid(
       result.session.id,
       result.user.id,
-      env.JWT_REFRESH_TTL,
+      cookieMaxAge,
     );
 
-    const cookieMaxAge = dto.rememberMe ? env.JWT_REFRESH_TTL * 3 : env.JWT_REFRESH_TTL;
-    reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, { ...COOKIE_OPTIONS, maxAge: cookieMaxAge });
-    reply.status(200).send({ success: true, data: result });
+    void reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, { ...COOKIE_OPTIONS, maxAge: cookieMaxAge });
+    await reply.status(200).send({ success: true, data: result });
   }
 
   async logout(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     if (!request.user) {
-      return reply.status(401).send({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' } });
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
     }
 
     const rawRefreshToken = request.cookies?.[REFRESH_TOKEN_COOKIE] ?? null;
@@ -95,24 +107,23 @@ export class AuthController {
       ipAddress: request.ip,
     });
 
-    // Invalidate from Redis immediately
-    await this.deps.sessionCache.invalidateSession(request.user.sessionId);
+    await this.deps.sessionCache.invalidateSession(request.user.sessionId, request.user.id);
 
-    reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: '/api/v1/auth' });
-    reply.status(200).send({ success: true, data: null });
+    void reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: '/api/v1/auth' });
+    await reply.status(200).send({ success: true, data: null });
   }
 
   async refresh(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    // Support both cookie and body delivery of refresh token
     const cookieToken = request.cookies?.[REFRESH_TOKEN_COOKIE];
     const bodyResult = RefreshTokenSchema.safeParse(request.body);
     const rawToken = cookieToken ?? (bodyResult.success ? bodyResult.data.refreshToken : null);
 
     if (!rawToken) {
-      return reply.status(401).send({
+      await reply.status(401).send({
         success: false,
         error: { code: 'INVALID_REFRESH_TOKEN', message: 'No refresh token provided.' },
       });
+      return;
     }
 
     const ctx = {
@@ -121,13 +132,26 @@ export class AuthController {
       correlationId: (request.headers['x-correlation-id'] as string) ?? null,
     };
 
-    const { result, newRefreshToken } = await this.deps.refreshTokensUseCase.execute(rawToken, ctx);
+    try {
+      const { result, newRefreshToken, userId } = await this.deps.refreshTokensUseCase.execute(
+        rawToken,
+        ctx,
+      );
 
-    // Refresh the Redis session TTL
-    await this.deps.sessionCache.setSessionValid(result.session.id, 'userId', env.JWT_REFRESH_TTL);
+      await this.deps.sessionCache.setSessionValid(
+        result.session.id,
+        userId,
+        env.JWT_REFRESH_TTL,
+      );
 
-    reply.setCookie(REFRESH_TOKEN_COOKIE, newRefreshToken, COOKIE_OPTIONS);
-    reply.status(200).send({ success: true, data: result });
+      void reply.setCookie(REFRESH_TOKEN_COOKIE, newRefreshToken, COOKIE_OPTIONS);
+      await reply.status(200).send({ success: true, data: result });
+    } catch (error) {
+      if (error instanceof RefreshTokenFamilyCompromisedError && error.userId) {
+        await this.deps.sessionCache.invalidateAllUserSessions(error.userId);
+      }
+      throw error;
+    }
   }
 
   async requestPasswordReset(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -136,9 +160,11 @@ export class AuthController {
       ipAddress: request.ip,
       correlationId: (request.headers['x-correlation-id'] as string) ?? null,
     };
-    // Always returns 200 to prevent email enumeration
     await this.deps.requestPasswordResetUseCase.execute(dto.email, ctx);
-    reply.status(200).send({ success: true, data: { message: 'If this email is registered, a password reset link has been sent.' } });
+    await reply.status(200).send({
+      success: true,
+      data: { message: 'If this email is registered, a password reset link has been sent.' },
+    });
   }
 
   async resetPassword(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -148,19 +174,29 @@ export class AuthController {
       correlationId: (request.headers['x-correlation-id'] as string) ?? null,
     };
     await this.deps.resetPasswordUseCase.execute(dto.token, dto.newPassword, ctx);
-    reply.status(200).send({ success: true, data: { message: 'Password has been reset successfully. Please log in.' } });
+    await reply.status(200).send({
+      success: true,
+      data: { message: 'Password has been reset successfully. Please log in.' },
+    });
   }
 
   async verifyEmail(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const dto = VerifyEmailSchema.parse(request.body);
     const ctx = { correlationId: (request.headers['x-correlation-id'] as string) ?? null };
     await this.deps.verifyEmailUseCase.execute(dto.token, ctx);
-    reply.status(200).send({ success: true, data: { message: 'Email verified successfully.' } });
+    await reply.status(200).send({
+      success: true,
+      data: { message: 'Email verified successfully.' },
+    });
   }
 
   async revokeSession(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     if (!request.user) {
-      return reply.status(401).send({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' } });
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
     }
     const dto = RevokeSessionSchema.parse(request.body);
     await this.deps.revokeSessionUseCase.execute(dto.sessionId, {
@@ -168,7 +204,7 @@ export class AuthController {
       correlationId: (request.headers['x-correlation-id'] as string) ?? null,
       ipAddress: request.ip,
     });
-    await this.deps.sessionCache.invalidateSession(dto.sessionId);
-    reply.status(200).send({ success: true, data: null });
+    await this.deps.sessionCache.invalidateSession(dto.sessionId, request.user.id);
+    await reply.status(200).send({ success: true, data: null });
   }
 }

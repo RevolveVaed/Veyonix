@@ -1,6 +1,6 @@
 export interface CompiledPolicy {
   deviceId: string;
-  payload: Record<string, any>;
+  payload: Record<string, unknown>;
   hash: string;
   compiledAt: Date;
 }

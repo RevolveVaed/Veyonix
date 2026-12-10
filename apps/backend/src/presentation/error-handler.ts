@@ -7,11 +7,11 @@ import { env } from '@config/index';
 /**
  * Global Fastify Error Handler
  *
- * Converts all errors to RFC 7807 Problem Details format.
+ * Converts all errors to RFC 7807 Problem Details + consistent `{ success: false, error }` envelope.
  * Distinguishes between:
- * - AppError (operational): domain/business errors, safe to expose
- * - ZodError: validation failures
- * - Fastify native errors (404, method not allowed, etc.)
+ * - AppError (all unified domain & operational errors): returns exact HTTP 4xx/5xx status
+ * - ZodError: 422 validation failures
+ * - Fastify native errors (400, 404, 405, 429, etc.)
  * - Unknown errors: generic 500, details hidden in production
  */
 export function errorHandler(
@@ -22,13 +22,19 @@ export function errorHandler(
   const requestId = request.id;
   const baseUrl = 'https://veyonix.com/errors';
 
-  // ── Operational AppError ───────────────────────────────────────────
+  // ── Operational & Domain AppError ──────────────────────────────────
   if (error instanceof AppError) {
     request.log.warn(
-      { err: error, requestId },
+      { err: error, requestId, code: error.code, statusCode: error.statusCode },
       `[${error.code}] ${error.message}`,
     );
     void reply.status(error.statusCode).send({
+      success: false,
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ? { details: error.details } : {}),
+      },
       type: `${baseUrl}/${error.code.toLowerCase().replace(/_/g, '-')}`,
       title: error.name,
       status: error.statusCode,
@@ -48,6 +54,12 @@ export function errorHandler(
       code: issue.code,
     }));
     void reply.status(422).send({
+      success: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'One or more fields failed validation.',
+        details,
+      },
       type: `${baseUrl}/validation-error`,
       title: 'Validation Error',
       status: 422,
@@ -59,14 +71,42 @@ export function errorHandler(
     return;
   }
 
-  // ── Fastify native errors (404, 405, etc.) ───────────────────────
+  // ── Fastify native errors (400, 404, 405, 429, etc.) ──────────────
   const fastifyError = error as FastifyError;
   if (fastifyError.statusCode && fastifyError.statusCode < 500) {
+    const code = fastifyError.code ?? 'REQUEST_ERROR';
     void reply.status(fastifyError.statusCode).send({
+      success: false,
+      error: {
+        code,
+        message: error.message,
+      },
       type: `${baseUrl}/request-error`,
       title: 'Request Error',
       status: fastifyError.statusCode,
       detail: error.message,
+      instance: request.url,
+      requestId,
+    });
+    return;
+  }
+
+  // ── Fail-Closed Infrastructure Availability Errors (Redis/Store outage) ──
+  if (isRedisConnectivityError(error)) {
+    request.log.error(
+      { err: error, requestId },
+      'Critical backing infrastructure (Redis) unavailable — failing closed with 503',
+    );
+    void reply.status(503).send({
+      success: false,
+      error: {
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Critical security infrastructure is temporarily unavailable.',
+      },
+      type: `${baseUrl}/service-unavailable`,
+      title: 'Service Unavailable',
+      status: 503,
+      detail: 'Critical security infrastructure is temporarily unavailable.',
       instance: request.url,
       requestId,
     });
@@ -79,6 +119,14 @@ export function errorHandler(
     'Unhandled error',
   );
   void reply.status(500).send({
+    success: false,
+    error: {
+      code: 'INTERNAL_SERVER_ERROR',
+      message:
+        env.NODE_ENV === 'production'
+          ? 'An unexpected error occurred. Our team has been notified.'
+          : error.message,
+    },
     type: `${baseUrl}/internal-server-error`,
     title: 'Internal Server Error',
     status: 500,
@@ -98,5 +146,18 @@ function isZodError(error: unknown): error is ZodError {
     error !== null &&
     'issues' in error &&
     Array.isArray((error as ZodError).issues)
+  );
+}
+
+function isRedisConnectivityError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message.toLowerCase();
+  const name = error.name.toLowerCase();
+  return (
+    name.includes('maxretriesperrequest') ||
+    msg.includes('connection is closed') ||
+    msg.includes('redis') ||
+    msg.includes('econnrefused') ||
+    msg.includes('command timed out')
   );
 }

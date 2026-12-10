@@ -1,14 +1,24 @@
 import type { FastifyInstance } from 'fastify';
 import { env } from '@config/index';
+import {
+  createOpsAuthMiddleware,
+  type OpsAuthMiddlewareDeps,
+} from '@shared/guards/ops-auth.middleware';
 
-export async function systemRoutes(app: FastifyInstance): Promise<void> {
+export async function systemRoutes(
+  app: FastifyInstance,
+  deps: OpsAuthMiddlewareDeps,
+): Promise<void> {
+  const requireOpsAccess = createOpsAuthMiddleware(deps);
+
   app.get(
     '/',
     {
+      preHandler: [requireOpsAccess],
       schema: {
         tags: ['System'],
         summary: 'System info',
-        description: 'Returns basic system and version information.',
+        description: 'Returns system and version metadata for authorized operators.',
       },
     },
     async (_request, reply) => {

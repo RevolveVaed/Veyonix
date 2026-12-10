@@ -5,14 +5,16 @@ import type { ErrorCode } from '@veyonix/shared-config';
  * All domain and infrastructure errors extend this.
  * Contains a structured error code for client consumption.
  */
+export type AppErrorCode = ErrorCode | (string & NonNullable<unknown>);
+
 export class AppError extends Error {
-  public readonly code: ErrorCode;
+  public readonly code: AppErrorCode;
   public readonly statusCode: number;
   public readonly isOperational: boolean;
   public readonly details?: unknown[];
 
   constructor(options: {
-    code: ErrorCode;
+    code: AppErrorCode;
     message: string;
     statusCode?: number;
     isOperational?: boolean;

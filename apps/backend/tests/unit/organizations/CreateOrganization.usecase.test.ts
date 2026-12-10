@@ -121,6 +121,7 @@ describe('CreateOrganizationUseCase', () => {
     expect(result.name).toBe(dto.name);
     expect(result.slug).toBe(dto.slug);
     expect(result.type).toBe(dto.type);
+    expect(result.productEdition).toBe('EDUCATION');
     expect(result.isActive).toBe(true);
     expect(result.createdAt).toBeDefined();
 

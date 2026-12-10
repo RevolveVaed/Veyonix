@@ -33,13 +33,14 @@ export class UpdateOrganizationUseCase {
 
     // 3. Emit audit record
     await this.deps.auditLogger.log({
-      action: 'USER_UPDATED',
+      action: 'ORGANIZATION_UPDATED',
       actorId: ctx.actorId,
       targetId: updated.id,
       organizationId: updated.id,
       source: 'WEB',
       severity: 'INFO',
       correlationId: ctx.correlationId,
+      ipAddress: ctx.ipAddress,
       details: dto,
     });
 
@@ -49,6 +50,7 @@ export class UpdateOrganizationUseCase {
       name: updated.name,
       slug: updated.slug,
       type: updated.type,
+      productEdition: updated.productEdition,
       isActive: updated.isActive,
       createdAt: updated.createdAt.toISOString(),
     };

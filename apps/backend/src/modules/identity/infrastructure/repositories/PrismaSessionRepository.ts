@@ -1,6 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
-import { SessionEntity, type SessionProps } from '../../domain/entities/Session.entity';
+import { SessionEntity } from '../../domain/entities/Session.entity';
 
 type PrismaSession = {
   id: string;

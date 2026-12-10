@@ -5,6 +5,7 @@ import { RefreshTokenEntity } from '../../domain/entities/RefreshToken.entity';
 type PrismaRefreshToken = {
   id: string;
   userId: string;
+  sessionId: string | null;
   tokenHash: string;
   familyId: string;
   rotatedFromTokenId: string | null;
@@ -24,6 +25,7 @@ export class PrismaRefreshTokenRepository implements IRefreshTokenRepository {
     return RefreshTokenEntity.reconstitute({
       id: record.id,
       userId: record.userId,
+      sessionId: record.sessionId,
       tokenHash: record.tokenHash,
       familyId: record.familyId,
       rotatedFromTokenId: record.rotatedFromTokenId,
@@ -43,6 +45,7 @@ export class PrismaRefreshTokenRepository implements IRefreshTokenRepository {
       data: {
         id: props.id,
         userId: props.userId,
+        sessionId: props.sessionId,
         tokenHash: props.tokenHash,
         familyId: props.familyId,
         rotatedFromTokenId: props.rotatedFromTokenId,
@@ -76,6 +79,13 @@ export class PrismaRefreshTokenRepository implements IRefreshTokenRepository {
   async revokeFamily(familyId: string): Promise<void> {
     await this.prisma.refreshToken.updateMany({
       where: { familyId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+
+  async revokeAllForUser(userId: string): Promise<void> {
+    await this.prisma.refreshToken.updateMany({
+      where: { userId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
   }

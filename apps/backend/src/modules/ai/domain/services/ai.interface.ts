@@ -7,5 +7,8 @@ export interface EmbeddingProvider {
 }
 
 export interface BehaviorAnalysisProvider {
-  analyzeUsagePattern(userId: string, activitySummary: any): Promise<{ riskScore: number; anomalies: string[] }>;
+  analyzeUsagePattern(
+    userId: string,
+    activitySummary: Record<string, unknown>,
+  ): Promise<{ riskScore: number; anomalies: string[] }>;
 }

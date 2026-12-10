@@ -5,17 +5,34 @@
  * Workers are in src/queues/workers/*.
  * Never import worker code into the main server process.
  */
-import { Queue, Worker, QueueEvents } from 'bullmq';
+import { Queue } from 'bullmq';
 import type { ConnectionOptions } from 'bullmq';
 
+import { env } from '@config/index';
 import { QueueNames, queueConfig } from '@config/queues';
 import { redisUrl } from '@config/redis';
 
-// BullMQ requires a raw IORedis connection (no prefix for BullMQ)
-const connection: ConnectionOptions = {
-  url: redisUrl,
-  maxRetriesPerRequest: null, // Required by BullMQ
-};
+function buildBullMqConnection(): ConnectionOptions {
+  const parsed = new URL(redisUrl);
+  const password = parsed.password
+    ? decodeURIComponent(parsed.password)
+    : env.REDIS_PASSWORD || undefined;
+  const parsedDb =
+    parsed.pathname && parsed.pathname.length > 1
+      ? Number.parseInt(parsed.pathname.slice(1), 10)
+      : env.REDIS_DB;
+
+  return {
+    host: parsed.hostname || '127.0.0.1',
+    port: parsed.port ? Number.parseInt(parsed.port, 10) : 6379,
+    ...(password ? { password } : {}),
+    ...(Number.isFinite(parsedDb) ? { db: parsedDb } : {}),
+    maxRetriesPerRequest: null, // Required by BullMQ
+  };
+}
+
+// BullMQ requires raw connection params (no key prefix)
+const connection: ConnectionOptions = buildBullMqConnection();
 
 // ── Queue factory ──────────────────────────────────────────────
 function createQueue<T = unknown>(name: string): Queue<T> {

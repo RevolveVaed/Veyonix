@@ -1,35 +1,81 @@
-import { FastifyRequest, FastifyReply } from 'fastify';
+import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { CompiledPolicy } from '@prisma/client';
+import type { RedisPolicyCache } from '../../infrastructure/redis/RedisPolicyCache';
+import type { PrismaCompiledPolicyRepository } from '../../infrastructure/prisma/PrismaCompiledPolicyRepository';
+
+export interface AgentPolicyControllerDeps {
+  redisPolicyCache: RedisPolicyCache;
+  compiledPolicyRepository: PrismaCompiledPolicyRepository;
+}
 
 export class AgentPolicyController {
-  constructor(
-    private readonly redisPolicyCache: any,
-    private readonly compiledPolicyRepository: any
-  ) {}
+  constructor(private readonly deps: AgentPolicyControllerDeps) {}
 
   async fetchPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const deviceId = request.deviceId;
-    
+    const deviceId = request.deviceId ?? request.device?.id;
+
     if (!deviceId) {
-      reply.status(401).send({ error: 'Device not authenticated' });
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Device authentication required.' },
+      });
       return;
     }
 
-    // Attempt to fetch from cache first
-    let policy = await this.redisPolicyCache.getCompiledPolicy(deviceId);
-    
+    let policy: CompiledPolicy | null = null;
+    try {
+      policy = await this.deps.redisPolicyCache.getCompiledPolicy(deviceId);
+    } catch {
+      // Cache read failure degrades safely to PostgreSQL source of truth
+      policy = null;
+    }
+
     if (!policy) {
-      // Fallback to database
-      policy = await this.compiledPolicyRepository.findByDeviceId(deviceId);
+      policy = await this.deps.compiledPolicyRepository.findByDeviceId(deviceId);
       if (policy) {
-        await this.redisPolicyCache.setCompiledPolicy(deviceId, policy);
+        try {
+          await this.deps.redisPolicyCache.setCompiledPolicy(deviceId, policy);
+        } catch {
+          // Best-effort cache warm
+        }
       }
     }
 
     if (!policy) {
-      reply.status(404).send({ error: 'No policy compiled for this device yet' });
+      await reply.status(404).send({
+        success: false,
+        error: {
+          code: 'NO_COMPILED_POLICY',
+          message: 'No compiled policy exists for this device yet.',
+        },
+      });
       return;
     }
 
-    reply.status(200).send({ policy });
+    const etag = `"${policy.policyHash}"`;
+    const ifNoneMatch = request.headers['if-none-match'];
+    const normalizedClientHash =
+      typeof ifNoneMatch === 'string' ? ifNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '') : null;
+
+    void reply.header('ETag', etag);
+
+    if (normalizedClientHash && normalizedClientHash === policy.policyHash) {
+      await reply.status(304).send();
+      return;
+    }
+
+    await reply.status(200).send({
+      success: true,
+      data: {
+        id: policy.id,
+        deviceId: policy.deviceId,
+        version: policy.version,
+        policyHash: policy.policyHash,
+        configuration: policy.configuration,
+        compiledAt: policy.compiledAt instanceof Date
+          ? policy.compiledAt.toISOString()
+          : policy.compiledAt,
+      },
+    });
   }
 }

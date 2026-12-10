@@ -1,34 +1,86 @@
-import { FastifyRequest, FastifyReply } from 'fastify';
-import { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
+import type { FastifyRequest, FastifyReply } from 'fastify';
 import { DeviceStatus } from '@prisma/client';
+import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
+import type { AgentTokenPayload } from '../../../identity/domain/services/ITokenService';
+import type { JwtTokenService } from '../../../identity/infrastructure/services/JwtTokenService';
+import type { RedisSessionCache } from '../../../identity/infrastructure/services/RedisSessionCache';
 
-export const requireDeviceAuth = (
-  jwtTokenService: any,
-  deviceRepository: IDeviceRepository
-) => async (request: FastifyRequest, reply: FastifyReply) => {
-  const authHeader = request.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return reply.status(401).send({ error: 'Missing or invalid authorization header' });
-  }
+export interface DeviceAuthMiddlewareDeps {
+  tokenService: JwtTokenService;
+  deviceRepository: IDeviceRepository;
+  sessionCache: RedisSessionCache;
+}
 
-  const token = authHeader.split(' ')[1];
-  try {
-    const payload = await jwtTokenService.verify(token);
+/**
+ * Verifies an endpoint agent JWT (signed with JWT_AGENT_SECRET), checks fail-closed
+ * Redis revocation status, and verifies the device is ACTIVE in PostgreSQL.
+ */
+export function createRequireDeviceAuth(deps: DeviceAuthMiddlewareDeps) {
+  return async function requireDeviceAuth(
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<void> {
+    const authHeader = request.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Missing or invalid authorization header.' },
+      });
+      return;
+    }
+
+    const token = authHeader.slice(7);
+    let payload: AgentTokenPayload;
+    try {
+      payload = deps.tokenService.verifyAgentToken(token);
+    } catch {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'INVALID_AGENT_TOKEN', message: 'Invalid or expired device token.' },
+      });
+      return;
+    }
+
     if (payload.type !== 'device' || !payload.sub) {
-      return reply.status(403).send({ error: 'Invalid token type' });
+      await reply.status(403).send({
+        success: false,
+        error: { code: 'INVALID_TOKEN_TYPE', message: 'Invalid token type for device endpoint.' },
+      });
+      return;
     }
 
-    const device = await deviceRepository.findById(payload.sub);
+    // Fail-closed Redis revocation check (throws ServiceUnavailableError 503 on Redis failure)
+    const isRevoked = await deps.sessionCache.isDeviceRevoked(payload.sub);
+    if (isRevoked) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'DEVICE_REVOKED', message: 'This device has been revoked.' },
+      });
+      return;
+    }
+
+    const device = await deps.deviceRepository.findById(payload.sub);
     if (!device) {
-      return reply.status(401).send({ error: 'Device not found' });
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'DEVICE_NOT_FOUND', message: 'Device not found.' },
+      });
+      return;
     }
 
-    if (device.status === DeviceStatus.SUSPENDED || device.status === DeviceStatus.DECOMMISSIONED) {
-      return reply.status(403).send({ error: 'Device is not active' });
+    if (device.status !== DeviceStatus.ACTIVE) {
+      await reply.status(403).send({
+        success: false,
+        error: { code: 'DEVICE_INACTIVE', message: 'Device is not active.' },
+      });
+      return;
     }
 
-    (request as any).device = device;
-  } catch (err) {
-    return reply.status(401).send({ error: 'Invalid token' });
-  }
-};
+    request.device = {
+      id: device.id,
+      organizationId: device.organizationId,
+      status: device.status,
+    };
+    request.deviceId = device.id;
+  };
+}

@@ -7,13 +7,21 @@ export const RegisterUserSchema = z.object({
   password: z.string().min(8).max(128),
   firstName: z.string().min(1).max(100).trim(),
   lastName: z.string().min(1).max(100).trim(),
-  organizationId: z.string().uuid(),
+  // Joining an existing org requires a verified admin-issued invitationToken.
+  invitationToken: z.string().min(16).max(256).optional(),
+  // Self-signup creates a brand-new isolated organization.
+  organizationName: z.string().min(2).max(200).trim().optional(),
+  productEdition: z.enum(['EDUCATION', 'ENTERPRISE']).optional(),
+  organizationType: z.enum(['SCHOOL_DISTRICT', 'SCHOOL', 'FAMILY', 'ENTERPRISE']).optional(),
+  // Retained in schema solely so arbitrary orgId attempts are explicitly rejected with 403.
+  organizationId: z.string().uuid().optional(),
 });
 export type RegisterUserDto = z.infer<typeof RegisterUserSchema>;
 
 export const LoginUserSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
+  organizationId: z.string().uuid().optional(),
   rememberMe: z.boolean().optional().default(false),
   deviceName: z.string().max(200).optional(),
   deviceType: z.string().max(50).optional(),
@@ -63,6 +71,8 @@ export interface UserProfileDto {
   lastName: string;
   isEmailVerified: boolean;
   lastLoginAt: string | null;
+  organizationId?: string;
+  role?: string;
 }
 
 export interface SessionInfoDto {

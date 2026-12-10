@@ -38,6 +38,11 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().default(60000),
   RATE_LIMIT_AUTH_MAX: z.coerce.number().int().default(10),
   RATE_LIMIT_AUTH_WINDOW_MS: z.coerce.number().int().default(900000),
+  RATE_LIMIT_AGENT_ENROLL_MAX: z.coerce.number().int().default(5),
+  RATE_LIMIT_AGENT_ENROLL_WINDOW_MS: z.coerce.number().int().default(60000),
+
+  // Observability / Ops
+  METRICS_TOKEN: z.string().min(16).optional(),
 
   // Storage
   STORAGE_PROVIDER: z.enum(['LOCAL', 'S3', 'CLOUDFLARE_R2', 'AZURE_BLOB']).default('LOCAL'),

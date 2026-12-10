@@ -1,3 +1,4 @@
+import type { PrismaClient } from '@prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
 import type { IRefreshTokenRepository } from '../../domain/repositories/IRefreshTokenRepository';
@@ -30,8 +31,7 @@ export interface LoginUserDeps {
   passwordHasher: IPasswordHasher;
   tokenService: ITokenService;
   auditLogger: IAuditLogger;
-  // Optional prisma client for direct org membership lookup
-  prisma?: { organizationMembership: { findFirst: (args: any) => Promise<any> } };
+  prisma?: Pick<PrismaClient, 'organizationMembership'>;
   config: {
     jwtRefreshTtlSeconds: number;
     rememberMeTtlSeconds: number;
@@ -52,7 +52,6 @@ export class LoginUserUseCase {
     const user = await this.deps.userRepository.findByNormalizedEmail(normalizedEmail.value);
 
     if (!user) {
-      // Prevent user enumeration — always throw same error
       await this.deps.auditLogger.log({
         action: 'LOGIN_FAILED',
         source: 'WEB',
@@ -77,17 +76,23 @@ export class LoginUserUseCase {
     // 4. Verify password
     const isValid = await this.deps.passwordHasher.verify(dto.password, user.passwordHash);
     if (!isValid) {
-      // Increment failed attempts atomically (optimistic concurrency-safe)
-      await this.deps.userRepository.incrementFailedLoginAttempts(user.id);
+      const lockState = await this.deps.userRepository.incrementFailedLoginAttempts(user.id);
       await this.deps.auditLogger.log({
         action: 'LOGIN_FAILED',
         actorId: user.id,
         source: 'WEB',
-        severity: 'WARNING',
+        severity: lockState.lockedUntil ? 'CRITICAL' : 'WARNING',
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
-        details: { reason: 'INVALID_PASSWORD' },
+        details: {
+          reason: 'INVALID_PASSWORD',
+          failedAttempts: lockState.failedAttempts,
+          lockedUntil: lockState.lockedUntil?.toISOString() ?? null,
+        },
       });
+      if (lockState.lockedUntil) {
+        throw new AccountLockedError(lockState.lockedUntil);
+      }
       throw new InvalidCredentialsError();
     }
 
@@ -99,9 +104,35 @@ export class LoginUserUseCase {
     // 6. Reset failed attempts on successful login
     await this.deps.userRepository.resetFailedLoginAttempts(user.id);
 
-    // 7. Resolve primary role
-    await this.deps.roleRepository.getPermissionsForUser(user.id);
-    const primaryRole = 'STUDENT'; // Will be resolved properly once membership joins are in place
+    // 7. Resolve active organization membership & real primary role
+    let orgId = dto.organizationId ?? this.deps.config.organizationId ?? '';
+    if (this.deps.prisma) {
+      const membership = await this.deps.prisma.organizationMembership.findFirst({
+        where: {
+          userId: user.id,
+          isActive: true,
+          organization: { isActive: true, deletedAt: null },
+          ...(dto.organizationId ? { organizationId: dto.organizationId } : {}),
+        },
+        select: { organizationId: true },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      if (dto.organizationId && !membership) {
+        throw new InvalidCredentialsError();
+      }
+      if (membership?.organizationId) {
+        orgId = membership.organizationId;
+      }
+    }
+
+    let primaryRole = 'MEMBER';
+    if (orgId && this.deps.roleRepository.getRolesForUserInOrganization) {
+      const roles = await this.deps.roleRepository.getRolesForUserInOrganization(user.id, orgId);
+      if (roles.length > 0 && roles[0]) {
+        primaryRole = roles[0].name;
+      }
+    }
 
     // 8. Create Session
     const ttlSeconds = dto.rememberMe
@@ -122,19 +153,7 @@ export class LoginUserUseCase {
     });
     const savedSession = await this.deps.sessionRepository.create(session);
 
-    // 9. Resolve the user's primary organization ID from membership table
-    let orgId = this.deps.config.organizationId ?? '';
-    if ((!orgId || orgId === 'unknown') && this.deps.prisma) {
-      try {
-        const membership = await this.deps.prisma.organizationMembership.findFirst({
-          where: { userId: user.id },
-          select: { organizationId: true },
-        });
-        if (membership?.organizationId) orgId = membership.organizationId;
-      } catch {
-        // Non-fatal: orgId will remain empty
-      }
-    }
+    // 9. Generate Access Token with real orgId & primaryRole
     const accessToken = this.deps.tokenService.generateAccessToken({
       sub: user.id,
       sessionId: savedSession.id,
@@ -143,7 +162,7 @@ export class LoginUserUseCase {
       orgId,
     });
 
-    // 10. Generate and hash Refresh Token
+    // 10. Generate and hash Refresh Token bound to this session
     const rawRefreshToken = this.deps.tokenService.generateRefreshToken();
     const tokenHash = this.deps.tokenService.hashToken(rawRefreshToken);
 
@@ -152,6 +171,7 @@ export class LoginUserUseCase {
 
     const refreshToken = RefreshTokenEntity.create({
       userId: user.id,
+      sessionId: savedSession.id,
       tokenHash,
       expiresAt: rtExpiresAt,
       ipAddress: ctx.ipAddress,
@@ -164,6 +184,7 @@ export class LoginUserUseCase {
       action: 'LOGIN_SUCCESS',
       actorId: user.id,
       targetId: user.id,
+      organizationId: orgId || null,
       source: 'WEB',
       severity: 'INFO',
       correlationId: ctx.correlationId,
@@ -181,6 +202,8 @@ export class LoginUserUseCase {
           lastName: user.lastName,
           isEmailVerified: user.isEmailVerified,
           lastLoginAt: user.lastLoginAt?.toISOString() ?? null,
+          organizationId: orgId,
+          role: primaryRole,
         },
         session: {
           id: savedSession.id,

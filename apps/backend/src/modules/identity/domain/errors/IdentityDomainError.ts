@@ -1,12 +1,11 @@
-export class IdentityDomainError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-    public readonly statusHint: number = 400,
-  ) {
-    super(message);
-    this.name = this.constructor.name;
-    Error.captureStackTrace(this, this.constructor);
+import { AppError } from '@shared/errors/AppError';
+
+export class IdentityDomainError extends AppError {
+  public readonly statusHint: number;
+
+  constructor(code: string, message: string, statusHint = 400) {
+    super({ code, message, statusCode: statusHint, isOperational: true });
+    this.statusHint = statusHint;
   }
 }
 
@@ -52,6 +51,18 @@ export class EmailAlreadyExistsError extends IdentityDomainError {
   }
 }
 
+export class InvitationRequiredError extends IdentityDomainError {
+  constructor(message = 'A valid invitation token or new organization name is required to register.') {
+    super('INVITATION_REQUIRED', message, 403);
+  }
+}
+
+export class InvalidInvitationError extends IdentityDomainError {
+  constructor(message = 'The invitation token is invalid, expired, or does not match this email address.') {
+    super('INVALID_INVITATION', message, 403);
+  }
+}
+
 export class InvalidRefreshTokenError extends IdentityDomainError {
   constructor() {
     super(
@@ -63,7 +74,7 @@ export class InvalidRefreshTokenError extends IdentityDomainError {
 }
 
 export class RefreshTokenFamilyCompromisedError extends IdentityDomainError {
-  constructor() {
+  constructor(public readonly userId?: string) {
     super(
       'REFRESH_TOKEN_FAMILY_COMPROMISED',
       'Security alert: Token reuse detected. All sessions have been revoked.',

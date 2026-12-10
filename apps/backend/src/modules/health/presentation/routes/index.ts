@@ -121,14 +121,17 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       const start = Date.now();
       const dependencies: Record<string, { status: string; latencyMs?: number }> = {};
 
+      let isHealthy = true;
+
       // PostgreSQL latency
       try {
         const prisma = request.container.resolve<PrismaClient>('prisma');
         const t0 = Date.now();
         await prisma.$queryRaw`SELECT 1`;
         dependencies['postgresql'] = { status: 'ok', latencyMs: Date.now() - t0 };
-      } catch (err) {
+      } catch {
         dependencies['postgresql'] = { status: 'error' };
+        isHealthy = false;
       }
 
       // Redis latency
@@ -139,10 +142,11 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         dependencies['redis'] = { status: 'ok', latencyMs: Date.now() - t0 };
       } catch {
         dependencies['redis'] = { status: 'error' };
+        isHealthy = false;
       }
 
-      await reply.send({
-        status: 'ok',
+      await reply.status(isHealthy ? 200 : 503).send({
+        status: isHealthy ? 'ok' : 'degraded',
         version: process.env['APP_VERSION'] ?? '0.1.0',
         uptime: process.uptime(),
         responseTimeMs: Date.now() - start,

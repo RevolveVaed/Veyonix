@@ -15,7 +15,7 @@ export class AuthenticateDeviceUseCase {
       throw new DeviceNotFoundError(dto.deviceId);
     }
 
-    if (device.status === 'SUSPENDED' || device.status === 'DECOMMISSIONED') {
+    if (device.status !== 'ACTIVE') {
       throw new DeviceSuspendedError(dto.deviceId);
     }
 

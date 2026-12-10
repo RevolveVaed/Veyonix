@@ -55,4 +55,33 @@ describe('PolicyCompilerService', () => {
       a: 'org2'
     });
   });
+
+  it('should ignore prototype pollution keys during deep merge', () => {
+    const maliciousPayload = JSON.parse(
+      '{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"safe":true}',
+    ) as Record<string, unknown>;
+
+    const policy: ApplicablePolicy = {
+      assignment: {
+        id: 'a-mal',
+        policyId: 'p-mal',
+        targetType: TargetType.DEVICE,
+        targetId: 'd1',
+        priority: 1,
+        createdAt: new Date(),
+      },
+      version: {
+        id: 'v-mal',
+        policyId: 'p-mal',
+        versionNumber: 1,
+        payload: maliciousPayload,
+        createdAt: new Date(),
+        createdBy: 'admin',
+      },
+    };
+
+    const result = service.compile([policy]);
+    expect(result).toEqual({ safe: true });
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
 });

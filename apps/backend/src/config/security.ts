@@ -17,12 +17,12 @@ export const securityConfig = {
       timeWindow: env.RATE_LIMIT_WINDOW_MS,
     },
     auth: {
-      max: 10,
-      timeWindow: 60 * 1000, // 10 attempts per minute on auth endpoints
+      max: env.RATE_LIMIT_AUTH_MAX,
+      timeWindow: env.RATE_LIMIT_AUTH_WINDOW_MS,
     },
     agentEnroll: {
-      max: 5,
-      timeWindow: 60 * 1000, // 5 enrollment attempts per minute
+      max: env.RATE_LIMIT_AGENT_ENROLL_MAX,
+      timeWindow: env.RATE_LIMIT_AGENT_ENROLL_WINDOW_MS,
     },
   },
 

@@ -7,4 +7,5 @@ export interface IRefreshTokenRepository {
   markUsed(id: string): Promise<void>;
   revoke(id: string): Promise<void>;
   revokeFamily(familyId: string): Promise<void>;
+  revokeAllForUser?(userId: string): Promise<void>;
 }

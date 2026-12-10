@@ -8,8 +8,8 @@ export function createMockUserRepository() {
     create: vi.fn(),
     update: vi.fn(),
     softDelete: vi.fn(),
-    incrementFailedLoginAttempts: vi.fn(),
-    resetFailedLoginAttempts: vi.fn(),
+    incrementFailedLoginAttempts: vi.fn().mockResolvedValue({ failedAttempts: 1, lockedUntil: null }),
+    resetFailedLoginAttempts: vi.fn().mockResolvedValue(undefined),
   };
 }
 

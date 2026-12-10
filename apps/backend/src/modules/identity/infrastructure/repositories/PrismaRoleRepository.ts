@@ -1,5 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
-import type { IRoleRepository } from '../../domain/repositories/IRoleRepository';
+import type { IRoleRepository, UserRoleSummary } from '../../domain/repositories/IRoleRepository';
 import { RoleEntity } from '../../domain/entities/Role.entity';
 import { PermissionEntity } from '../../domain/entities/Permission.entity';
 
@@ -95,9 +95,18 @@ export class PrismaRoleRepository implements IRoleRepository {
     return record ? this.toDomain(record) : null;
   }
 
-  async getPermissionsForUser(userId: string): Promise<string[]> {
+  /**
+   * Returns permission keys strictly scoped to the specified organization.
+   * When organizationId is omitted (legacy call sites), returns empty array
+   * rather than aggregating permissions across unrelated organizations.
+   */
+  async getPermissionsForUser(userId: string, organizationId?: string): Promise<string[]> {
+    if (!organizationId) {
+      return [];
+    }
+
     const memberships = await this.prisma.organizationMembership.findMany({
-      where: { userId, isActive: true },
+      where: { userId, organizationId, isActive: true },
       include: {
         roles: {
           include: {
@@ -114,11 +123,53 @@ export class PrismaRoleRepository implements IRoleRepository {
     const permissionKeys = new Set<string>();
     for (const membership of memberships) {
       for (const userRole of membership.roles) {
+        if (userRole.role.deletedAt) continue;
         for (const rp of userRole.role.permissions) {
           permissionKeys.add(rp.permission.key);
         }
       }
     }
     return Array.from(permissionKeys);
+  }
+
+  async getRolesForUserInOrganization(
+    userId: string,
+    organizationId: string,
+  ): Promise<UserRoleSummary[]> {
+    const membership = await this.prisma.organizationMembership.findFirst({
+      where: { userId, organizationId, isActive: true },
+      include: {
+        roles: {
+          include: {
+            role: {
+              select: { id: true, name: true, priority: true, isSystem: true, deletedAt: true },
+            },
+          },
+        },
+      },
+    });
+
+    if (!membership) return [];
+
+    return membership.roles
+      .filter((ur) => ur.role.deletedAt === null)
+      .map((ur) => ({
+        id: ur.role.id,
+        name: ur.role.name,
+        priority: ur.role.priority,
+        isSystem: ur.role.isSystem,
+      }))
+      .sort((a, b) => b.priority - a.priority);
+  }
+
+  async isSuperAdmin(userId: string): Promise<boolean> {
+    const match = await this.prisma.userRole.findFirst({
+      where: {
+        membership: { userId, isActive: true },
+        role: { name: 'SUPER_ADMIN', isSystem: true, deletedAt: null },
+      },
+      select: { roleId: true },
+    });
+    return match !== null;
   }
 }

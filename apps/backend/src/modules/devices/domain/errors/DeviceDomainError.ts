@@ -1,12 +1,11 @@
-export class DeviceDomainError extends Error {
-  constructor(
-    message: string,
-    public readonly code: string,
-    public readonly httpStatus: number
-  ) {
-    super(message);
-    this.name = this.constructor.name;
-    Error.captureStackTrace(this, this.constructor);
+import { AppError } from '@shared/errors/AppError';
+
+export class DeviceDomainError extends AppError {
+  public readonly httpStatus: number;
+
+  constructor(message: string, code: string, httpStatus = 400) {
+    super({ code, message, statusCode: httpStatus, isOperational: true });
+    this.httpStatus = httpStatus;
   }
 }
 

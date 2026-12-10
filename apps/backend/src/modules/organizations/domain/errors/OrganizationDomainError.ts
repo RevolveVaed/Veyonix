@@ -1,11 +1,11 @@
-export class OrganizationDomainError extends Error {
-  constructor(
-    message: string,
-    public readonly code: string,
-    public readonly httpStatus: number = 400,
-  ) {
-    super(message);
-    this.name = this.constructor.name;
+import { AppError } from '@shared/errors/AppError';
+
+export class OrganizationDomainError extends AppError {
+  public readonly httpStatus: number;
+
+  constructor(message: string, code: string, httpStatus = 400) {
+    super({ code, message, statusCode: httpStatus, isOperational: true });
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -46,8 +46,8 @@ export class RoleNotFoundError extends OrganizationDomainError {
 }
 
 export class InsufficientPermissionsError extends OrganizationDomainError {
-  constructor() {
-    super('You do not have permission to perform this action.', 'INSUFFICIENT_PERMISSIONS', 403);
+  constructor(message = 'You do not have permission to perform this action.') {
+    super(message, 'INSUFFICIENT_PERMISSIONS', 403);
   }
 }
 
