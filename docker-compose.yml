@@ -106,6 +106,67 @@ services:
     networks:
       - veyonix-network
 
+  # ── Control Plane API (optional app profile) ─────────────────
+  api:
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+    container_name: veyonix-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      APP_PORT: ${APP_PORT:-3000}
+      APP_HOST: 0.0.0.0
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-veyonix}:${POSTGRES_PASSWORD:-veyonix_dev_password}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      REDIS_URL: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-veyonix_redis_dev_password}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
+      JWT_AGENT_SECRET: ${JWT_AGENT_SECRET:?JWT_AGENT_SECRET is required}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: veyonix-api
+    ports:
+      - '${APP_PORT:-3000}:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - veyonix-network
+    profiles:
+      - app
+
+  # ── Standalone BullMQ Worker (optional app profile) ──────────
+  worker:
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+    container_name: veyonix-worker
+    restart: unless-stopped
+    command: ['node', 'dist/worker.js']
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-veyonix}:${POSTGRES_PASSWORD:-veyonix_dev_password}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      REDIS_URL: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-veyonix_redis_dev_password}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
+      JWT_AGENT_SECRET: ${JWT_AGENT_SECRET:?JWT_AGENT_SECRET is required}
+      OTEL_ENABLED: ${OTEL_ENABLED:-false}
+      OTEL_SERVICE_NAME: veyonix-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - veyonix-network
+    profiles:
+      - app
+
 # ================================================================
 # Volumes
 # ================================================================

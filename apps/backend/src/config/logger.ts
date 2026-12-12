@@ -2,11 +2,15 @@
  * Veyonix Backend — Pino Logger Configuration
  */
 import type { LoggerOptions } from 'pino';
+import { getActiveTraceContext } from '@/telemetry/otel';
 
 const isDev = process.env['NODE_ENV'] === 'development';
 
 export const loggerConfig: LoggerOptions = {
   level: process.env['LOG_LEVEL'] || (isDev ? 'debug' : 'info'),
+  mixin() {
+    return getActiveTraceContext();
+  },
   ...(isDev && {
     transport: {
       target: 'pino-pretty',

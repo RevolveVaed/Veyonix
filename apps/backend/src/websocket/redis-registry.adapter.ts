@@ -5,13 +5,25 @@ import { env } from '@config/index';
 
 export class RedisConnectionRegistry implements ConnectionRegistry {
   private readonly redis: Redis;
-  private readonly hashKey = 'active_connections';
+  private readonly hashKey: string;
   private readonly currentNodeAddress: string;
 
   constructor(dependencies: { redis: Redis }) {
     this.redis = dependencies.redis;
-    // currentNodeAddress resolves to host:port or server IP for cluster identification
+    this.hashKey = `${env.REDIS_KEY_PREFIX}ws:active_connections`;
     this.currentNodeAddress = `${env.APP_HOST}:${env.APP_PORT}`;
+  }
+
+  static getNodeChannel(nodeAddress: string): string {
+    return `${env.REDIS_KEY_PREFIX}ws:node:${nodeAddress}`;
+  }
+
+  static getBroadcastChannel(): string {
+    return `${env.REDIS_KEY_PREFIX}ws:broadcast`;
+  }
+
+  getNodeAddress(): string {
+    return this.currentNodeAddress;
   }
 
   async registerAgent(deviceId: string, orgId: string, nodeAddress: string): Promise<void> {

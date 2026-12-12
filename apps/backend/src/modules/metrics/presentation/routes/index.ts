@@ -1,14 +1,9 @@
 import type { FastifyInstance } from 'fastify';
-import { register, collectDefaultMetrics } from 'prom-client';
+import { metricsRegister } from '../../metrics.registry';
 import {
   createOpsAuthMiddleware,
   type OpsAuthMiddlewareDeps,
 } from '@shared/guards/ops-auth.middleware';
-
-// Collect Node.js default metrics (CPU, memory, GC, etc.) — idempotent across test reloads
-if (!register.getSingleMetric('veyonix_process_cpu_user_seconds_total')) {
-  collectDefaultMetrics({ prefix: 'veyonix_' });
-}
 
 /**
  * Prometheus Metrics endpoint.
@@ -32,7 +27,7 @@ export async function metricsRoutes(
       },
     },
     async (_request, reply) => {
-      const metrics = await register.metrics();
+      const metrics = await metricsRegister.metrics();
       await reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics);
     },
   );

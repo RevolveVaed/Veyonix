@@ -10,16 +10,21 @@ import pino from 'pino';
 import { env } from '@config/index';
 import { loggerConfig } from '@config/logger';
 import { closeAllQueues } from '@/queues';
+import { startTelemetry, shutdownTelemetry } from '@/telemetry/otel';
 import { createApp } from './app';
 
 const logger = pino(loggerConfig);
 const SHUTDOWN_TIMEOUT_MS = env.SHUTDOWN_TIMEOUT_MS;
 
 async function bootstrap(): Promise<void> {
+  startTelemetry(env.OTEL_SERVICE_NAME);
   let app: Awaited<ReturnType<typeof createApp>> | null = null;
   try {
     app = await createApp();
-    setupGracefulShutdown(() => app!.close());
+    setupGracefulShutdown(async () => {
+      await app!.close();
+      await shutdownTelemetry();
+    });
 
     await app.listen({ port: env.APP_PORT, host: env.APP_HOST });
     logger.info(

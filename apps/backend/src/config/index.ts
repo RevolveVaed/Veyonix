@@ -69,6 +69,20 @@ const envSchema = z.object({
 
   // Observability / Ops
   METRICS_TOKEN: z.string().min(16).optional(),
+  OTEL_ENABLED: z.coerce.boolean().default(false),
+  OTEL_SERVICE_NAME: z.string().min(1).default('veyonix-api'),
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+
+  // Worker Runtime
+  WORKER_CONCURRENCY_POLICY_SYNC: z.coerce.number().int().min(1).default(5),
+  WORKER_CONCURRENCY_AGENT: z.coerce.number().int().min(1).default(10),
+  WORKER_CONCURRENCY_ANALYTICS: z.coerce.number().int().min(1).default(5),
+  WORKER_CONCURRENCY_EMAIL: z.coerce.number().int().min(1).default(3),
+  WORKER_CONCURRENCY_NOTIFICATIONS: z.coerce.number().int().min(1).default(5),
+  WORKER_CONCURRENCY_REPORTS: z.coerce.number().int().min(1).default(2),
+  WORKER_CONCURRENCY_CLEANUP: z.coerce.number().int().min(1).default(1),
+  WORKER_CONCURRENCY_WEBHOOKS: z.coerce.number().int().min(1).default(5),
+  TELEMETRY_DEDUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(45),
 
   // Storage
   STORAGE_PROVIDER: z.enum(['LOCAL', 'S3', 'CLOUDFLARE_R2', 'AZURE_BLOB']).default('LOCAL'),
