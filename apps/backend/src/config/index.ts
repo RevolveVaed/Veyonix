@@ -8,6 +8,12 @@ const envSchema = z.object({
   APP_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   APP_HOST: z.string().default('0.0.0.0'),
   APP_BASE_URL: z.string().url().default('http://localhost:3000'),
+  ERROR_DOCS_BASE_URL: z.string().url().optional(),
+  APP_CONTACT_NAME: z.string().default('Veyonix Engineering'),
+  APP_CONTACT_EMAIL: z.string().email().default('engineering@veyonix.com'),
+  APP_LICENSE_NAME: z.string().default('Proprietary'),
+  APP_LICENSE_URL: z.string().url().optional(),
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(10000),
 
   // Database
   DATABASE_URL: z.string().min(1),
@@ -19,16 +25,35 @@ const envSchema = z.object({
   REDIS_KEY_PREFIX: z.string().default('veyonix:'),
   REDIS_PASSWORD: z.string().optional(),
   REDIS_DB: z.coerce.number().int().default(0),
+  REDIS_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(500).default(10000),
+  REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
+  REDIS_MAX_RETRIES_PER_REQUEST: z.coerce.number().int().min(1).default(3),
+  REDIS_RETRY_BASE_DELAY_MS: z.coerce.number().int().min(50).default(200),
+  REDIS_RETRY_MAX_DELAY_MS: z.coerce.number().int().min(200).default(3000),
 
-  // JWT
+  // JWT & Auth Security
   JWT_ACCESS_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
   JWT_AGENT_SECRET: z.string().min(32),
   JWT_ACCESS_TTL: z.coerce.number().int().default(900),
   JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
+  JWT_REMEMBER_ME_TTL: z.coerce.number().int().default(7776000),
   JWT_AGENT_TTL: z.coerce.number().int().default(3600),
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+  PASSWORD_RESET_TTL: z.coerce.number().int().default(3600),
+  COOKIE_REFRESH_NAME: z.string().min(1).default('veyonix_refresh'),
+  COOKIE_REFRESH_PATH: z.string().min(1).default('/api/v1/auth'),
+  AUTH_MAX_FAILED_ATTEMPTS: z.coerce.number().int().min(1).default(5),
+  AUTH_LOCKOUT_DURATION_MS: z.coerce.number().int().min(1000).default(1800000),
+  BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(10).max(15).default(12),
+  DEVICE_REVOCATION_CACHE_TTL: z.coerce.number().int().min(60).default(86400),
+
+  // Transport & Ingestion Limits
+  WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().min(1024).default(1048576),
+  UPLOAD_MAX_FILE_SIZE_BYTES: z.coerce.number().int().min(1024).default(52428800),
+  UPLOAD_MAX_FILES: z.coerce.number().int().min(1).default(10),
+  TELEMETRY_MAX_BATCH_SIZE: z.coerce.number().int().min(1).max(5000).default(500),
 
   // CORS & Proxy Trust
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
@@ -78,10 +103,18 @@ const envSchema = z.object({
   // Swagger
   SWAGGER_ENABLED: z.coerce.boolean().default(true),
   SWAGGER_HOST: z.string().default('localhost:3000'),
+  SWAGGER_ROUTE_PREFIX: z.string().default('/docs'),
 
   // Feature Flags
   FEATURE_FLAG_CACHE_TTL_MS: z.coerce.number().int().default(60000),
 });
+
+export function getErrorDocsBaseUrl(
+  errorDocsBaseUrl: string | undefined = env.ERROR_DOCS_BASE_URL,
+  appBaseUrl: string = env.APP_BASE_URL,
+): string {
+  return (errorDocsBaseUrl ?? `${appBaseUrl.replace(/\/+$/, '')}/errors`).replace(/\/+$/, '');
+}
 
 function parseEnv() {
   const result = envSchema.safeParse(process.env);

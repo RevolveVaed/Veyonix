@@ -19,6 +19,7 @@ import type { RevokeSessionUseCase } from '../../application/use-cases/RevokeSes
 import type { RedisSessionCache } from '../../infrastructure/services/RedisSessionCache';
 import { RefreshTokenFamilyCompromisedError } from '../../domain/errors/IdentityDomainError';
 import { env } from '@config/index';
+import { securityConfig } from '@config/security';
 
 export interface AuthControllerDeps {
   registerUserUseCase: RegisterUserUseCase;
@@ -32,13 +33,13 @@ export interface AuthControllerDeps {
   sessionCache: RedisSessionCache;
 }
 
-const REFRESH_TOKEN_COOKIE = 'veyonix_refresh';
+const REFRESH_TOKEN_COOKIE = securityConfig.cookie.name;
 const COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: env.NODE_ENV === 'production',
-  sameSite: 'strict' as const,
-  path: '/api/v1/auth',
-  maxAge: env.JWT_REFRESH_TTL,
+  httpOnly: securityConfig.cookie.httpOnly,
+  secure: securityConfig.cookie.secure,
+  sameSite: securityConfig.cookie.sameSite,
+  path: securityConfig.cookie.path,
+  maxAge: securityConfig.cookie.maxAgeSeconds,
 };
 
 export class AuthController {
@@ -75,15 +76,16 @@ export class AuthController {
 
     const { result, refreshToken } = await this.deps.loginUserUseCase.execute(dto, ctx);
 
-    const cookieMaxAge = dto.rememberMe ? env.JWT_REFRESH_TTL * 3 : env.JWT_REFRESH_TTL;
+    const cookieMaxAge = dto.rememberMe
+      ? securityConfig.cookie.rememberMeMaxAgeSeconds
+      : securityConfig.cookie.maxAgeSeconds;
 
-    await this.deps.sessionCache.setSessionValid(
-      result.session.id,
-      result.user.id,
-      cookieMaxAge,
-    );
+    await this.deps.sessionCache.setSessionValid(result.session.id, result.user.id, cookieMaxAge);
 
-    void reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, { ...COOKIE_OPTIONS, maxAge: cookieMaxAge });
+    void reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, {
+      ...COOKIE_OPTIONS,
+      maxAge: cookieMaxAge,
+    });
     await reply.status(200).send({ success: true, data: result });
   }
 
@@ -109,7 +111,7 @@ export class AuthController {
 
     await this.deps.sessionCache.invalidateSession(request.user.sessionId, request.user.id);
 
-    void reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: '/api/v1/auth' });
+    void reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: securityConfig.cookie.path });
     await reply.status(200).send({ success: true, data: null });
   }
 
@@ -138,11 +140,7 @@ export class AuthController {
         ctx,
       );
 
-      await this.deps.sessionCache.setSessionValid(
-        result.session.id,
-        userId,
-        env.JWT_REFRESH_TTL,
-      );
+      await this.deps.sessionCache.setSessionValid(result.session.id, userId, env.JWT_REFRESH_TTL);
 
       void reply.setCookie(REFRESH_TOKEN_COOKIE, newRefreshToken, COOKIE_OPTIONS);
       await reply.status(200).send({ success: true, data: result });

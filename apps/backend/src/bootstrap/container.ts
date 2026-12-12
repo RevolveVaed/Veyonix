@@ -111,8 +111,8 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     config: asValue({
       jwtAccessTtlSeconds: env.JWT_ACCESS_TTL,
       jwtRefreshTtlSeconds: env.JWT_REFRESH_TTL,
-      rememberMeTtlSeconds: 7776000,
-      resetTokenTtlSeconds: 3600,
+      rememberMeTtlSeconds: env.JWT_REMEMBER_ME_TTL,
+      resetTokenTtlSeconds: env.PASSWORD_RESET_TTL,
     }),
 
     // ── Identity: Repositories & Services ──────────────────────────────

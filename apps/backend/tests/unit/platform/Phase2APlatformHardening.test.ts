@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { errorHandler } from '../../../src/presentation/error-handler';
+import { getErrorDocsBaseUrl } from '../../../src/config/index';
+import { calculateRedisRetryDelay } from '../../../src/config/redis';
 import { loggerConfig } from '../../../src/config/logger';
 import { resolveTrustProxy } from '../../../src/app';
 import * as queuesModule from '../../../src/queues';
@@ -179,6 +181,30 @@ describe('Phase 2A Platform Hardening (Unit)', () => {
       expect(second.alreadyClosed).toBe(true);
       expect(second.closedCount).toBe(0);
       expect(second.failures).toHaveLength(0);
+    });
+  });
+
+  describe('Hardcoding Removal & Resilience Configuration', () => {
+    it('derives RFC 7807 error docs URL from APP_BASE_URL or explicit ERROR_DOCS_BASE_URL', () => {
+      expect(getErrorDocsBaseUrl(undefined, 'https://api.acme.example/')).toBe(
+        'https://api.acme.example/errors',
+      );
+      expect(
+        getErrorDocsBaseUrl('https://docs.acme.example/errors/', 'http://localhost:3000'),
+      ).toBe('https://docs.acme.example/errors');
+    });
+
+    it('uses bounded exponential Redis retry backoff and never returns null after prolonged outages', () => {
+      expect(calculateRedisRetryDelay(1, 200, 3000)).toBe(200);
+      expect(calculateRedisRetryDelay(5, 200, 3000)).toBe(1000);
+      expect(calculateRedisRetryDelay(50, 200, 3000)).toBe(3000);
+      expect(calculateRedisRetryDelay(1000, 200, 3000)).toBe(3000);
+    });
+
+    it('rejects hostless REDIS_URL instead of silently falling back to 127.0.0.1', () => {
+      expect(() => queuesModule.buildBullMqConnection('redis:///0')).toThrow(
+        /hostname is required/i,
+      );
     });
   });
 });

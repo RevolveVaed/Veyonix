@@ -13,7 +13,7 @@ import { closeAllQueues } from '@/queues';
 import { createApp } from './app';
 
 const logger = pino(loggerConfig);
-const SHUTDOWN_TIMEOUT_MS = 10_000;
+const SHUTDOWN_TIMEOUT_MS = env.SHUTDOWN_TIMEOUT_MS;
 
 async function bootstrap(): Promise<void> {
   let app: Awaited<ReturnType<typeof createApp>> | null = null;
@@ -24,11 +24,11 @@ async function bootstrap(): Promise<void> {
     await app.listen({ port: env.APP_PORT, host: env.APP_HOST });
     logger.info(
       { port: env.APP_PORT, host: env.APP_HOST, env: env.NODE_ENV },
-      `🚀 Veyonix API is running`,
+      `🚀 ${env.APP_NAME} API is running`,
     );
     logger.info(`📡 API: ${env.APP_BASE_URL}/api/v1`);
     if (env.SWAGGER_ENABLED) {
-      logger.info(`📚 Swagger: ${env.APP_BASE_URL}/docs`);
+      logger.info(`📚 Swagger: ${env.APP_BASE_URL}${env.SWAGGER_ROUTE_PREFIX}`);
     }
   } catch (error) {
     logger.fatal({ err: error }, 'Failed to start server');

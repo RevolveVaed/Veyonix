@@ -1,9 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import { UserEntity } from '../../domain/entities/User.entity';
-
-const MAX_FAILED_LOGIN_ATTEMPTS = 5;
-const LOCKOUT_DURATION_MS = 30 * 60 * 1000; // 30 minutes
+import { env } from '@config/index';
 
 type PrismaUser = {
   id: string;
@@ -149,8 +147,8 @@ export class PrismaUserRepository implements IUserRepository {
       });
 
       let lockedUntil = updated.lockedUntil;
-      if (updated.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
-        lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+      if (updated.failedLoginAttempts >= env.AUTH_MAX_FAILED_ATTEMPTS) {
+        lockedUntil = new Date(Date.now() + env.AUTH_LOCKOUT_DURATION_MS);
         await tx.user.update({
           where: { id },
           data: { lockedUntil },

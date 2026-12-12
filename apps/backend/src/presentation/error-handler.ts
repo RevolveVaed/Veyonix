@@ -2,7 +2,7 @@ import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 import type { ZodError } from 'zod';
 
 import { AppError } from '@shared/errors/AppError';
-import { env } from '@config/index';
+import { env, getErrorDocsBaseUrl } from '@config/index';
 
 /**
  * Global Fastify Error Handler
@@ -20,7 +20,7 @@ export function errorHandler(
   reply: FastifyReply,
 ): void {
   const requestId = request.id;
-  const baseUrl = 'https://veyonix.com/errors';
+  const baseUrl = getErrorDocsBaseUrl();
 
   // ── Operational & Domain AppError ──────────────────────────────────
   if (error instanceof AppError) {

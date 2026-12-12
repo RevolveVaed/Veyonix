@@ -1,5 +1,6 @@
 import type Redis from 'ioredis';
 import { ServiceUnavailableError } from '@shared/errors/DomainError';
+import { env } from '@config/index';
 
 /**
  * Redis-backed session, permission, and device-revocation validation cache.
@@ -136,7 +137,10 @@ export class RedisSessionCache {
   }
 
   // Device revocation markers (fail closed on Redis failure)
-  async markDeviceRevoked(deviceId: string, ttlSeconds = 86400): Promise<void> {
+  async markDeviceRevoked(
+    deviceId: string,
+    ttlSeconds = env.DEVICE_REVOCATION_CACHE_TTL,
+  ): Promise<void> {
     try {
       await this.redis.setex(this.revokedDeviceKey(deviceId), ttlSeconds, '1');
     } catch {

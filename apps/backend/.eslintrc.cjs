@@ -25,7 +25,7 @@ module.exports = {
   ignorePatterns: ['dist/', 'node_modules/', 'coverage/', '*.js', '*.cjs'],
   overrides: [
     {
-      files: ['tests/**/*.ts'],
+      files: ['tests/**/*.ts', 'prisma/**/*.ts', 'prisma.config.ts'],
       extends: ['plugin:@typescript-eslint/disable-type-checked'],
       parserOptions: {
         project: null,

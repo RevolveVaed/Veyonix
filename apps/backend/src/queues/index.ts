@@ -12,8 +12,11 @@ import { env } from '@config/index';
 import { QueueNames, queueConfig } from '@config/queues';
 import { redisUrl } from '@config/redis';
 
-function buildBullMqConnection(): ConnectionOptions {
-  const parsed = new URL(redisUrl);
+export function buildBullMqConnection(urlString: string = redisUrl): ConnectionOptions {
+  const parsed = new URL(urlString);
+  if (!parsed.hostname) {
+    throw new Error(`Invalid REDIS_URL "${urlString}": hostname is required.`);
+  }
   const password = parsed.password
     ? decodeURIComponent(parsed.password)
     : env.REDIS_PASSWORD || undefined;
@@ -23,7 +26,7 @@ function buildBullMqConnection(): ConnectionOptions {
       : env.REDIS_DB;
 
   return {
-    host: parsed.hostname || '127.0.0.1',
+    host: parsed.hostname,
     port: parsed.port ? Number.parseInt(parsed.port, 10) : 6379,
     ...(password ? { password } : {}),
     ...(Number.isFinite(parsedDb) ? { db: parsedDb } : {}),

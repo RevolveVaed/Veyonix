@@ -32,14 +32,23 @@ export const securityConfig = {
   },
 
   cookie: {
+    name: env.COOKIE_REFRESH_NAME,
+    path: env.COOKIE_REFRESH_PATH,
     httpOnly: true,
     secure: env.NODE_ENV === 'production',
     sameSite: 'strict' as const,
-    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    maxAge: env.JWT_REFRESH_TTL * 1000,
+    maxAgeSeconds: env.JWT_REFRESH_TTL,
+    rememberMeMaxAgeSeconds: env.JWT_REMEMBER_ME_TTL,
   },
 
   bcrypt: {
-    saltRounds: 12,
+    saltRounds: env.BCRYPT_SALT_ROUNDS,
+  },
+
+  lockout: {
+    maxFailedAttempts: env.AUTH_MAX_FAILED_ATTEMPTS,
+    durationMs: env.AUTH_LOCKOUT_DURATION_MS,
   },
 
   token: {

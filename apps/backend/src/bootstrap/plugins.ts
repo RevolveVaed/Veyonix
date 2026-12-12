@@ -61,7 +61,7 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
   const redis = app.container.resolve<Redis>('redis');
   await app.register(fastifyRateLimit, {
     redis,
-    nameSpace: 'veyonix:rl:',
+    nameSpace: `${env.REDIS_KEY_PREFIX}rl:`,
     skipOnError: false,
     max: securityConfig.rateLimit.global.max,
     timeWindow: securityConfig.rateLimit.global.timeWindow,
@@ -77,7 +77,7 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
   // ── WebSocket Support ────────────────────────────────────────────────
   await app.register(fastifyWebsocket, {
     options: {
-      maxPayload: 1048576, // 1MB
+      maxPayload: env.WS_MAX_PAYLOAD_BYTES,
     },
   });
 
@@ -89,8 +89,8 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
   // ── File Uploads ─────────────────────────────────────────────────────
   await app.register(fastifyMultipart, {
     limits: {
-      fileSize: 50 * 1024 * 1024, // 50MB max
-      files: 10,
+      fileSize: env.UPLOAD_MAX_FILE_SIZE_BYTES,
+      files: env.UPLOAD_MAX_FILES,
     },
   });
 
@@ -98,7 +98,7 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
   if (env.SWAGGER_ENABLED) {
     await app.register(fastifySwagger, swaggerConfig);
     await app.register(fastifySwaggerUi, {
-      routePrefix: '/docs',
+      routePrefix: env.SWAGGER_ROUTE_PREFIX,
       uiConfig: {
         docExpansion: 'list',
         deepLinking: true,

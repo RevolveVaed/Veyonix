@@ -2,35 +2,38 @@
  * Veyonix Backend — Swagger / OpenAPI Configuration
  */
 import type { FastifyDynamicSwaggerOptions } from '@fastify/swagger';
-import { env } from './index';
+import { env, getErrorDocsBaseUrl } from './index';
+import { securityConfig } from './security';
+
+const errorDocsBaseUrl = getErrorDocsBaseUrl();
 
 export const swaggerConfig: FastifyDynamicSwaggerOptions = {
   openapi: {
     openapi: '3.1.0',
     info: {
-      title: 'Veyonix API',
+      title: `${env.APP_NAME} API`,
       description: `
-## Veyonix — AI-powered Digital Wellbeing Platform API
+## ${env.APP_NAME} — Endpoint Management & Zero-Trust Policy Enforcement API
 
-This API powers the Veyonix backend for managing organizations, devices, policies, and AI-driven insights.
+This API powers the ${env.APP_NAME} control plane for managing organizations, devices, policies, telemetry, and commands.
 
 ### Authentication
-All API endpoints (except \`/health\`, \`/metrics\`, and \`/api/v1/auth/*\`) require a valid JWT Bearer token.
+All API endpoints (except \`/health/*\`, \`/api/v1/auth/*\`, and \`/api/v1/agent/enroll|auth\`) require a valid JWT Bearer token.
 
 \`\`\`
 Authorization: Bearer <access_token>
 \`\`\`
 
 ### Rate Limiting
-- **Global**: 100 requests / 60s per IP
-- **Auth endpoints**: 10 requests / 15m per IP
-- **Agent enrollment/auth**: 5 requests / 60s per IP
+- **Global**: ${securityConfig.rateLimit.global.max} requests / ${Math.round(securityConfig.rateLimit.global.timeWindow / 1000)}s per IP
+- **Auth endpoints**: ${securityConfig.rateLimit.auth.max} requests / ${Math.round(securityConfig.rateLimit.auth.timeWindow / 1000)}s per IP
+- **Agent enrollment/auth**: ${securityConfig.rateLimit.agentEnroll.max} requests / ${Math.round(securityConfig.rateLimit.agentEnroll.timeWindow / 1000)}s per IP
 
 ### Error Format (RFC 7807)
 All errors follow the Problem Details format:
 \`\`\`json
 {
-  "type": "https://veyonix.com/errors/not-found",
+  "type": "${errorDocsBaseUrl}/not-found",
   "title": "Not Found",
   "status": 404,
   "detail": "Device with id xyz was not found",
@@ -41,12 +44,12 @@ All errors follow the Problem Details format:
       `.trim(),
       version: env.APP_VERSION,
       contact: {
-        name: 'Veyonix Engineering',
-        email: 'engineering@veyonix.com',
+        name: env.APP_CONTACT_NAME,
+        email: env.APP_CONTACT_EMAIL,
       },
       license: {
-        name: 'Proprietary',
-        url: 'https://veyonix.com',
+        name: env.APP_LICENSE_NAME,
+        url: env.APP_LICENSE_URL ?? env.APP_BASE_URL,
       },
     },
     servers: [

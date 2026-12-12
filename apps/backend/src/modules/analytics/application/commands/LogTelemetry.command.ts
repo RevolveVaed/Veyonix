@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { PolicyAction } from '@veyonix/shared-types';
+import { env } from '@config/index';
 
-export const MAX_TELEMETRY_BATCH_SIZE = 500;
+export const MAX_TELEMETRY_BATCH_SIZE = env.TELEMETRY_MAX_BATCH_SIZE;
 
 export const logTelemetrySchema = z.object({
   visits: z

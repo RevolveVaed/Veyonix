@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
+import { env } from '@config/index';
 
 /**
  * Health Check Routes
@@ -154,7 +155,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
 
       await reply.status(isHealthy ? 200 : 503).send({
         status: isHealthy ? 'ok' : 'degraded',
-        version: process.env['APP_VERSION'] ?? '0.1.0',
+        version: env.APP_VERSION,
         uptime: process.uptime(),
         responseTimeMs: Date.now() - start,
         dependencies,

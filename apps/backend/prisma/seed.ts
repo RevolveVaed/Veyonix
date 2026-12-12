@@ -45,55 +45,66 @@ async function ensureSystemRole(input: {
 async function main() {
   console.log('🌱 Starting Veyonix database seed...');
 
+  const adminEmail = process.env['SEED_ADMIN_EMAIL'] ?? 'admin@veyonix.com';
   const adminPassword = process.env['SEED_ADMIN_PASSWORD'] ?? 'VeyonixAdmin!2026';
   if (process.env['NODE_ENV'] === 'production' && !process.env['SEED_ADMIN_PASSWORD']) {
     throw new Error('SEED_ADMIN_PASSWORD must be explicitly configured in production.');
   }
 
   // 1. Create Base Tenants & Sample Organizations (Enterprise + Education)
+  const enterpriseTenantSlug = process.env['SEED_ENTERPRISE_TENANT_SLUG'] ?? 'veyonix-system';
+  const enterpriseOrgSlug = process.env['SEED_ENTERPRISE_ORG_SLUG'] ?? 'veyonix-hq';
+  const educationTenantSlug =
+    process.env['SEED_EDUCATION_TENANT_SLUG'] ?? 'veyonix-education-sample';
+  const educationOrgSlug = process.env['SEED_EDUCATION_ORG_SLUG'] ?? 'veyonix-academy';
+
   const enterpriseTenant = await prisma.tenant.upsert({
-    where: { slug: 'veyonix-system' },
+    where: { slug: enterpriseTenantSlug },
     update: {},
     create: {
       name: 'Veyonix System',
-      slug: 'veyonix-system',
+      slug: enterpriseTenantSlug,
     },
   });
 
   const enterpriseOrg = await prisma.organization.upsert({
-    where: { slug: 'veyonix-hq' },
+    where: { slug: enterpriseOrgSlug },
     update: { productEdition: ProductEdition.ENTERPRISE },
     create: {
       tenantId: enterpriseTenant.id,
       name: 'Veyonix HQ',
-      slug: 'veyonix-hq',
+      slug: enterpriseOrgSlug,
       type: OrganizationType.ENTERPRISE,
       productEdition: ProductEdition.ENTERPRISE,
     },
   });
-  console.log(`✅ Seeded ENTERPRISE Organization: ${enterpriseOrg.name} (${enterpriseOrg.productEdition})`);
+  console.log(
+    `✅ Seeded ENTERPRISE Organization: ${enterpriseOrg.name} (${enterpriseOrg.productEdition})`,
+  );
 
   const educationTenant = await prisma.tenant.upsert({
-    where: { slug: 'veyonix-education-sample' },
+    where: { slug: educationTenantSlug },
     update: {},
     create: {
       name: 'Veyonix Education Sample',
-      slug: 'veyonix-education-sample',
+      slug: educationTenantSlug,
     },
   });
 
   const educationOrg = await prisma.organization.upsert({
-    where: { slug: 'veyonix-academy' },
+    where: { slug: educationOrgSlug },
     update: { productEdition: ProductEdition.EDUCATION },
     create: {
       tenantId: educationTenant.id,
       name: 'Veyonix Academy',
-      slug: 'veyonix-academy',
+      slug: educationOrgSlug,
       type: OrganizationType.SCHOOL,
       productEdition: ProductEdition.EDUCATION,
     },
   });
-  console.log(`✅ Seeded EDUCATION Organization: ${educationOrg.name} (${educationOrg.productEdition})`);
+  console.log(
+    `✅ Seeded EDUCATION Organization: ${educationOrg.name} (${educationOrg.productEdition})`,
+  );
 
   // 2. Define System Permissions
   const permissionDefs = [
@@ -182,7 +193,6 @@ async function main() {
   console.log('✅ Upserted system roles and permission mappings');
 
   // 4. Create Initial Platform Admin User
-  const adminEmail = 'admin@veyonix.com';
   const hashedPassword = await argon2.hash(adminPassword, {
     type: argon2.argon2id,
     memoryCost: 65536,
