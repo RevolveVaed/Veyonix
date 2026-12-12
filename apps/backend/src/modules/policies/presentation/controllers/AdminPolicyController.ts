@@ -43,15 +43,19 @@ const CreatePolicyVersionBodySchema = z.object({
 });
 
 const AssignPolicyBodySchema = z.object({
-  targetType: z.enum(['DEVICE', 'USER', 'GROUP', 'ORGANIZATION']),
+  targetType: z.enum(['TENANT', 'ORGANIZATION', 'SITE', 'GROUP', 'USER', 'DEVICE']),
   targetId: z.string().uuid(),
   priority: z.coerce.number().int().min(0).max(1000).optional().default(0),
 });
 
 function mapPrismaTargetType(targetType: PolicyTargetType): TargetType {
   switch (targetType) {
+    case 'TENANT':
+      return TargetType.GLOBAL;
     case 'ORGANIZATION':
       return TargetType.ORG;
+    case 'SITE':
+      return TargetType.SITE;
     case 'GROUP':
       return TargetType.GROUP;
     case 'USER':

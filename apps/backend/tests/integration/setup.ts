@@ -19,12 +19,23 @@ export async function cleanTestDatabase(client: PrismaClient): Promise<void> {
   assertSafeTestDatabaseUrl();
   // Delete rows in reverse FK dependency order inside the dedicated *_test database
   await client.$transaction([
+    client.$executeRaw`DELETE FROM "telemetry_activity_events"`,
+    client.$executeRaw`DELETE FROM "telemetry_host_metrics"`,
+    client.telemetryEventDedup.deleteMany(),
+    client.telemetryBatch.deleteMany(),
+    client.deviceUpdateRollout.deleteMany(),
+    client.agentRelease.deleteMany(),
+    client.deviceCommand.deleteMany(),
+    client.deviceGroupMembership.deleteMany(),
     client.compiledPolicy.deleteMany(),
     client.policyAssignment.deleteMany(),
     client.policyVersion.deleteMany(),
     client.policy.deleteMany(),
     client.deviceAssignment.deleteMany(),
     client.device.deleteMany(),
+    client.deviceGroup.deleteMany(),
+    client.site.deleteMany(),
+    client.organizationFeature.deleteMany(),
     client.enrollmentToken.deleteMany(),
     client.auditLog.deleteMany(),
     client.userRole.deleteMany(),

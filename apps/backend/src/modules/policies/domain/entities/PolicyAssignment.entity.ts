@@ -1,9 +1,10 @@
 export enum TargetType {
   GLOBAL = 'GLOBAL',
   ORG = 'ORG',
+  SITE = 'SITE',
   GROUP = 'GROUP',
   USER = 'USER',
-  DEVICE = 'DEVICE'
+  DEVICE = 'DEVICE',
 }
 
 export interface PolicyAssignment {

@@ -48,12 +48,23 @@ beforeAll(async () => {
   await prisma.$connect();
   await clearTestRedisKeys();
   await prisma.$transaction([
+    prisma.$executeRaw`DELETE FROM "telemetry_activity_events"`,
+    prisma.$executeRaw`DELETE FROM "telemetry_host_metrics"`,
+    prisma.telemetryEventDedup.deleteMany(),
+    prisma.telemetryBatch.deleteMany(),
+    prisma.deviceUpdateRollout.deleteMany(),
+    prisma.agentRelease.deleteMany(),
+    prisma.deviceCommand.deleteMany(),
+    prisma.deviceGroupMembership.deleteMany(),
     prisma.compiledPolicy.deleteMany(),
     prisma.policyAssignment.deleteMany(),
     prisma.policyVersion.deleteMany(),
     prisma.policy.deleteMany(),
     prisma.deviceAssignment.deleteMany(),
     prisma.device.deleteMany(),
+    prisma.deviceGroup.deleteMany(),
+    prisma.site.deleteMany(),
+    prisma.organizationFeature.deleteMany(),
     prisma.enrollmentToken.deleteMany(),
     prisma.auditLog.deleteMany(),
     prisma.userRole.deleteMany(),

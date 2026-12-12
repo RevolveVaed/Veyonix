@@ -60,6 +60,11 @@ enum IdentityAuditAction {
   POLICY_UPDATED
   POLICY_ASSIGNED
   POLICY_DELETED
+  COMMAND_ISSUED
+  COMMAND_COMPLETED
+  SITE_CREATED
+  GROUP_CREATED
+  RELEASE_PUBLISHED
 }
 
 // ================================================================
@@ -85,10 +90,11 @@ model Organization {
   tenant         Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
   name           String
   slug           String                   @unique
-  type           OrganizationType
-  productEdition ProductEdition           @default(ENTERPRISE)
-  isActive       Boolean                  @default(true)
-  version     Int                      @default(1)
+  type             OrganizationType
+  productEdition   ProductEdition           @default(ENTERPRISE)
+  settings         Json?
+  isActive         Boolean                  @default(true)
+  version          Int                      @default(1)
   memberships      OrganizationMembership[]
   roles            Role[]
   auditLogs        AuditLog[]
@@ -96,12 +102,88 @@ model Organization {
   devices          Device[]
   enrollmentTokens EnrollmentToken[]
   invitations      Invitation[]
+  sites            Site[]
+  deviceGroups     DeviceGroup[]
+  features         OrganizationFeature[]
+  deviceCommands   DeviceCommand[]
+  telemetryBatches TelemetryBatch[]
+  updateRollouts   DeviceUpdateRollout[]
   createdAt        DateTime                 @default(now())
-  updatedAt   DateTime                 @updatedAt
-  deletedAt   DateTime?
+  updatedAt        DateTime                 @updatedAt
+  deletedAt        DateTime?
 
   @@index([tenantId])
   @@map("organizations")
+}
+
+model Site {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?       @db.Uuid
+  organizationId String        @db.Uuid
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  code           String?
+  timezone       String        @default("UTC")
+  devices        Device[]
+  deviceGroups   DeviceGroup[]
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  deletedAt      DateTime?
+
+  @@index([tenantId, organizationId])
+  @@index([organizationId])
+  @@map("sites")
+}
+
+model DeviceGroup {
+  id             String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?                 @db.Uuid
+  organizationId String                  @db.Uuid
+  organization   Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  siteId         String?                 @db.Uuid
+  site           Site?                   @relation(fields: [siteId], references: [id], onDelete: SetNull)
+  parentGroupId  String?                 @db.Uuid
+  parentGroup    DeviceGroup?            @relation("DeviceGroupHierarchy", fields: [parentGroupId], references: [id], onDelete: SetNull)
+  childGroups    DeviceGroup[]           @relation("DeviceGroupHierarchy")
+  name           String
+  groupType      String                  @default("GENERAL")
+  memberships    DeviceGroupMembership[]
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+  deletedAt      DateTime?
+
+  @@index([tenantId, organizationId])
+  @@index([organizationId])
+  @@index([siteId])
+  @@map("device_groups")
+}
+
+model DeviceGroupMembership {
+  deviceId String      @db.Uuid
+  device   Device      @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  groupId  String      @db.Uuid
+  group    DeviceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  addedAt  DateTime    @default(now())
+
+  @@id([deviceId, groupId])
+  @@index([groupId])
+  @@map("device_group_memberships")
+}
+
+model OrganizationFeature {
+  id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?      @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  featureKey     String
+  enabled        Boolean      @default(true)
+  config         Json?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([organizationId, featureKey])
+  @@index([tenantId, organizationId])
+  @@map("organization_features")
 }
 
 // ================================================================
@@ -336,27 +418,45 @@ enum EnrollmentMethod {
 
 model Device {
   id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String?          @db.Uuid
   organizationId   String           @db.Uuid
   organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  siteId           String?          @db.Uuid
+  site             Site?            @relation(fields: [siteId], references: [id], onDelete: SetNull)
   hostname         String
   serialNumber     String?
   os               String
+  osVersion        String?
   architecture     String
   status           DeviceStatus     @default(PENDING)
   publicKey        String?
+  ed25519PublicKey String?          @unique
+  keyFingerprint   String?          @unique
+  keyVersion       Int              @default(1)
   deviceSecretHash String
   agentVersion     String
   enrollmentStatus EnrollmentStatus @default(PENDING)
   enrollmentMethod EnrollmentMethod @default(MANUAL)
+  revokedAt        DateTime?
+  revokedReason    String?
+  lastPolicyHash   String?
+  lastIp           String?
+  latestMetrics    Json?
   lastSeenAt       DateTime         @default(now())
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
   deletedAt        DateTime?
 
-  assignments      DeviceAssignment[]
-  compiledPolicies CompiledPolicy[]
+  assignments        DeviceAssignment[]
+  compiledPolicies   CompiledPolicy[]
+  groupMemberships   DeviceGroupMembership[]
+  commands           DeviceCommand[]
+  telemetryBatches   TelemetryBatch[]
+  telemetryDedupRows TelemetryEventDedup[]
 
+  @@index([tenantId, organizationId])
   @@index([organizationId])
+  @@index([siteId])
   @@index([status])
   @@map("devices")
 }
@@ -379,12 +479,14 @@ model EnrollmentToken {
   id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   organizationId String       @db.Uuid
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  siteId         String?      @db.Uuid
+  groupId        String?      @db.Uuid
   tokenHash      String       @unique
   expiresAt      DateTime
-  maxUses        Int      @default(1)
-  uses           Int      @default(0)
-  createdBy      String   @db.Uuid
-  createdAt      DateTime @default(now())
+  maxUses        Int          @default(1)
+  uses           Int          @default(0)
+  createdBy      String       @db.Uuid
+  createdAt      DateTime     @default(now())
 
   @@index([organizationId])
   @@map("enrollment_tokens")
@@ -424,14 +526,17 @@ model AuditLog {
 // ================================================================
 
 enum PolicyTargetType {
-  DEVICE
-  USER
-  GROUP
+  TENANT
   ORGANIZATION
+  SITE
+  GROUP
+  USER
+  DEVICE
 }
 
 model Policy {
   id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?            @db.Uuid
   organizationId String             @db.Uuid
   organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   name           String
@@ -444,6 +549,7 @@ model Policy {
   versions       PolicyVersion[]
   assignments    PolicyAssignment[]
 
+  @@index([tenantId, organizationId])
   @@index([organizationId])
   @@map("policies")
 }
@@ -477,14 +583,147 @@ model PolicyAssignment {
 }
 
 model CompiledPolicy {
-  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  deviceId      String   @db.Uuid
-  device        Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  policyHash    String
-  configuration Json
-  version       Int
-  compiledAt    DateTime @default(now())
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String?  @db.Uuid
+  organizationId  String?  @db.Uuid
+  deviceId        String   @db.Uuid
+  device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  policyHash      String
+  payloadSha256   String?
+  compilerVersion String   @default("1.0.0")
+  configuration   Json
+  version         Int
+  compiledAt      DateTime @default(now())
 
+  @@index([tenantId, organizationId])
   @@index([deviceId])
   @@map("compiled_policies")
+}
+
+// ================================================================
+// DURABLE COMMANDS (C2)
+// ================================================================
+
+enum CommandStatus {
+  PENDING
+  DELIVERED
+  ACKNOWLEDGED
+  SUCCEEDED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
+enum CommandType {
+  GET_AGENT_STATUS
+  REFRESH_POLICY
+  SYNC_TELEMETRY
+  ENABLE_FOCUS_MODE
+  DISABLE_FOCUS_MODE
+  RESTART_AGENT
+  LOCK_DEVICE
+  QUARANTINE_DEVICE
+  COLLECT_DIAGNOSTICS
+  UPDATE_AGENT
+}
+
+model DeviceCommand {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?       @db.Uuid
+  organizationId String        @db.Uuid
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  deviceId       String        @db.Uuid
+  device         Device        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  issuedByUserId String?       @db.Uuid
+  type           CommandType
+  payload        Json?
+  status         CommandStatus @default(PENDING)
+  idempotencyKey String?
+  expiresAt      DateTime
+  deliveredAt    DateTime?
+  ackedAt        DateTime?
+  completedAt    DateTime?
+  resultPayload  Json?
+  errorCode      String?
+  errorMessage   String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@unique([organizationId, idempotencyKey])
+  @@index([tenantId, organizationId])
+  @@index([deviceId, status, expiresAt])
+  @@map("device_commands")
+}
+
+// ================================================================
+// DURABLE TELEMETRY LEDGERS (IDEMPOTENCY ACROSS PARTITIONS)
+// ================================================================
+
+model TelemetryBatch {
+  deviceId       String       @db.Uuid
+  device         Device       @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  batchId        String       @db.Uuid
+  tenantId       String?      @db.Uuid
+  organizationId String       @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  receivedAt     DateTime     @default(now())
+  acceptedCount  Int          @default(0)
+  duplicateCount Int          @default(0)
+
+  @@id([deviceId, batchId])
+  @@index([tenantId, organizationId])
+  @@map("telemetry_batches")
+}
+
+model TelemetryEventDedup {
+  deviceId   String   @db.Uuid
+  device     Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  eventId    String   @db.Uuid
+  occurredAt DateTime
+  ingestedAt DateTime @default(now())
+
+  @@id([deviceId, eventId])
+  @@index([ingestedAt])
+  @@map("telemetry_event_dedup")
+}
+
+// ================================================================
+// AGENT RELEASES & STAGED ROLLOUTS
+// ================================================================
+
+model AgentRelease {
+  id                String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version           String
+  channel           String                @default("stable")
+  os                String                @default("windows")
+  arch              String                @default("x86_64")
+  artifactUrl       String
+  sha256            String
+  ed25519Signature  String
+  minUpgradeVersion String?
+  mandatory         Boolean               @default(false)
+  releasedAt        DateTime              @default(now())
+  createdAt         DateTime              @default(now())
+  rollouts          DeviceUpdateRollout[]
+
+  @@unique([version, channel, os, arch])
+  @@map("agent_releases")
+}
+
+model DeviceUpdateRollout {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?          @db.Uuid
+  organizationId String           @db.Uuid
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  targetType     PolicyTargetType
+  targetId       String           @db.Uuid
+  releaseId      String           @db.Uuid
+  release        AgentRelease     @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+  status         String           @default("ACTIVE")
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([tenantId, organizationId])
+  @@index([releaseId])
+  @@map("device_update_rollouts")
 }

@@ -12,9 +12,10 @@ export class PolicyCompilerService {
   private readonly targetTypeOrder: Record<TargetType, number> = {
     [TargetType.GLOBAL]: 1,
     [TargetType.ORG]: 2,
-    [TargetType.GROUP]: 3,
-    [TargetType.USER]: 4,
-    [TargetType.DEVICE]: 5,
+    [TargetType.SITE]: 3,
+    [TargetType.GROUP]: 4,
+    [TargetType.USER]: 5,
+    [TargetType.DEVICE]: 6,
   };
 
   /**
@@ -57,7 +58,10 @@ export class PolicyCompilerService {
         const sourceVal = source[key];
         const targetVal = output[key];
         if (this.isPlainObject(sourceVal)) {
-          if (!Object.prototype.hasOwnProperty.call(output, key) || !this.isPlainObject(targetVal)) {
+          if (
+            !Object.prototype.hasOwnProperty.call(output, key) ||
+            !this.isPlainObject(targetVal)
+          ) {
             output[key] = this.deepMerge({}, sourceVal);
           } else {
             output[key] = this.deepMerge(targetVal, sourceVal);
