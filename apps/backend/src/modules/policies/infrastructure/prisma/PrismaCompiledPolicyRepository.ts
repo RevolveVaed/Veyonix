@@ -1,4 +1,4 @@
-import type { PrismaClient, CompiledPolicy, Prisma } from '@prisma/client';
+import type { PrismaClient, CompiledPolicy, Prisma } from '@/generated/prisma/client';
 
 export class PrismaCompiledPolicyRepository {
   constructor(private readonly prisma: PrismaClient) {}

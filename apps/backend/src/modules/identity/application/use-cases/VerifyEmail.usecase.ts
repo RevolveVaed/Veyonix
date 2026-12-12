@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient } from '@/generated/prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { IAuditLogger } from '../../domain/services/IAuditLogger';
 import type { ITokenService } from '../../domain/services/ITokenService';

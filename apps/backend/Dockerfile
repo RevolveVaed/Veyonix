@@ -58,6 +58,7 @@ COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-config/package.
 COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-config/dist ./packages/shared-config/dist
 COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/dist ./apps/backend/dist
 COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/prisma ./apps/backend/prisma
+COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/prisma.config.ts ./apps/backend/prisma.config.ts
 COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/package.json ./apps/backend/package.json
 COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/node_modules ./apps/backend/node_modules
 
@@ -66,12 +67,12 @@ USER veyonix
 
 EXPOSE 3000
 
-# Health check
+# Health check (honors configured APP_PORT)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:3000/health/live', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+  CMD node --input-type=module -e "fetch('http://127.0.0.1:' + (process.env.APP_PORT || 3000) + '/health/live').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Use dumb-init to handle signals properly
 ENTRYPOINT ["dumb-init", "--"]
 
-# Verify Prisma client availability then replace shell with Node so SIGTERM reaches Node directly via dumb-init
-CMD ["sh", "-c", "node -e \"require('@prisma/client')\" && exec node dist/server.js"]
+# Verify Prisma 7 ESM client availability then replace shell with Node so SIGTERM reaches Node directly via dumb-init
+CMD ["sh", "-c", "node --input-type=module -e \"import('./dist/generated/prisma/client.js')\" && exec node dist/server.js"]

@@ -1,4 +1,4 @@
-import { PrismaClient, type Role, type Permission } from '@prisma/client';
+import { PrismaClient, type Role, type Permission } from '@/generated/prisma/client';
 
 export async function createTestRole(
   prisma: PrismaClient,
@@ -16,10 +16,7 @@ export async function createTestRole(
   });
 }
 
-export async function createTestPermission(
-  prisma: PrismaClient,
-  key: string,
-): Promise<Permission> {
+export async function createTestPermission(prisma: PrismaClient, key: string): Promise<Permission> {
   return prisma.permission.create({
     data: { key, description: `Test permission: ${key}` },
   });

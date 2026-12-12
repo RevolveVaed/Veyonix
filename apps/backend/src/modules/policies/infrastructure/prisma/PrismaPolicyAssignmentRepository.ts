@@ -1,4 +1,9 @@
-import type { PrismaClient, PolicyAssignment, PolicyTargetType, PolicyVersion } from '@prisma/client';
+import type {
+  PrismaClient,
+  PolicyAssignment,
+  PolicyTargetType,
+  PolicyVersion,
+} from '@/generated/prisma/client';
 
 export type PolicyAssignmentWithLatestVersion = PolicyAssignment & {
   policy: {
@@ -21,10 +26,7 @@ export class PrismaPolicyAssignmentRepository {
     return this.prisma.policyAssignment.findMany({ where: { policyId } });
   }
 
-  async findByTarget(
-    targetType: PolicyTargetType,
-    targetId: string,
-  ): Promise<PolicyAssignment[]> {
+  async findByTarget(targetType: PolicyTargetType, targetId: string): Promise<PolicyAssignment[]> {
     return this.prisma.policyAssignment.findMany({ where: { targetType, targetId } });
   }
 

@@ -1,6 +1,8 @@
 {
   "extends": "@veyonix/tsconfig/node.json",
   "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "rootDir": "src",
     "outDir": "dist",
     "paths": {

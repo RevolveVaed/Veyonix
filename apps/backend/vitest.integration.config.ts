@@ -1,5 +1,8 @@
 import { defineConfig } from 'vitest/config';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   test: {
@@ -12,9 +15,7 @@ export default defineConfig({
     globalSetup: ['./tests/integration/global-setup.ts'],
     setupFiles: ['./tests/integration/setup.ts'],
     pool: 'forks',
-    poolOptions: {
-      forks: { singleFork: true },
-    },
+    fileParallelism: false,
   },
   resolve: {
     alias: {

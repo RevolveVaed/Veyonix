@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import { uuidv7 } from 'uuidv7';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { IRoleRepository } from '../../domain/repositories/IRoleRepository';
@@ -108,19 +108,29 @@ export class RegisterUserUseCase {
 
       // If caller also sent organizationId, it must match the invitation's organization
       if (dto.organizationId && dto.organizationId !== invitation.organizationId) {
-        throw new InvalidInvitationError('Invitation does not belong to the specified organization.');
+        throw new InvalidInvitationError(
+          'Invitation does not belong to the specified organization.',
+        );
       }
 
       resolvedOrganizationId = invitation.organizationId;
       invitationId = invitation.id;
-      if (invitation.role && invitation.role.deletedAt === null && invitation.role.name !== 'SUPER_ADMIN') {
+      if (
+        invitation.role &&
+        invitation.role.deletedAt === null &&
+        invitation.role.name !== 'SUPER_ADMIN'
+      ) {
         invitedRoleId = invitation.role.id;
         primaryRoleName = invitation.role.name;
       } else {
         const defaultRole =
           (await this.deps.roleRepository.findDefaultForOrganization(resolvedOrganizationId)) ??
           (await this.deps.roleRepository.findSystemRole('MEMBER'));
-        if (defaultRole && defaultRole.name !== 'SUPER_ADMIN' && defaultRole.name !== 'TENANT_ADMIN') {
+        if (
+          defaultRole &&
+          defaultRole.name !== 'SUPER_ADMIN' &&
+          defaultRole.name !== 'TENANT_ADMIN'
+        ) {
           invitedRoleId = defaultRole.id;
           primaryRoleName = defaultRole.name;
         }

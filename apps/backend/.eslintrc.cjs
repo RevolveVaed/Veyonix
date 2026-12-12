@@ -22,10 +22,10 @@ module.exports = {
     '@typescript-eslint/consistent-type-imports': 'off',
     'no-process-exit': 'off',
   },
-  ignorePatterns: ['dist/', 'node_modules/', 'coverage/', '*.js', '*.cjs'],
+  ignorePatterns: ['dist/', 'node_modules/', 'coverage/', 'src/generated/', '*.js', '*.cjs'],
   overrides: [
     {
-      files: ['tests/**/*.ts', 'prisma/**/*.ts', 'prisma.config.ts'],
+      files: ['tests/**/*.ts', 'prisma/**/*.ts', 'prisma.config.ts', 'vitest*.config.ts'],
       extends: ['plugin:@typescript-eslint/disable-type-checked'],
       parserOptions: {
         project: null,

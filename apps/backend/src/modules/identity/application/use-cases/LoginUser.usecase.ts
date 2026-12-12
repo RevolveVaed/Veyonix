@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
 import type { IRefreshTokenRepository } from '../../domain/repositories/IRefreshTokenRepository';

@@ -1,6 +1,9 @@
 import { execSync } from 'node:child_process';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function setup() {
   const safeTestDbUrl = assertSafeTestDatabaseUrl();

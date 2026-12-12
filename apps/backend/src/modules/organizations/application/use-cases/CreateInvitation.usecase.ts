@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import { uuidv7 } from 'uuidv7';
 import type { IOrganizationRepository } from '../../domain/repositories/IOrganizationRepository';
 import type { IRoleRepository } from '../../../identity/domain/repositories/IRoleRepository';

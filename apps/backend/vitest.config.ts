@@ -3,6 +3,9 @@
  */
 import { defineConfig } from 'vitest/config';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   test: {
@@ -15,12 +18,7 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json', 'lcov'],
       include: ['src/**/*.ts'],
-      exclude: [
-        'src/**/*.d.ts',
-        'src/server.ts',
-        'src/**/__mocks__/**',
-        'src/**/index.ts',
-      ],
+      exclude: ['src/**/*.d.ts', 'src/server.ts', 'src/**/__mocks__/**', 'src/**/index.ts'],
       thresholds: {
         statements: 70,
         branches: 60,

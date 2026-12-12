@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import type Redis from 'ioredis';
 import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
@@ -32,7 +32,9 @@ const MEMBER_PERMISSIONS = [
 function extractRefreshCookie(headers: Record<string, unknown>): string {
   const raw = headers['set-cookie'];
   if (Array.isArray(raw)) {
-    return (raw.find((c) => typeof c === 'string' && c.startsWith('veyonix_refresh=')) as string) ?? '';
+    return (
+      (raw.find((c) => typeof c === 'string' && c.startsWith('veyonix_refresh=')) as string) ?? ''
+    );
   }
   return typeof raw === 'string' ? raw : '';
 }
@@ -59,7 +61,6 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
   // Organization B fixtures
   let orgBId: string;
   let adminBToken: string;
-  let adminBUserId: string;
   let deviceBId: string;
   let deviceBSecret: string;
   let deviceBToken: string;
@@ -188,7 +189,6 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
     const orgB = await registerAndLoginOrgAdmin('Organization Beta');
     orgBId = orgB.orgId;
     adminBToken = orgB.accessToken;
-    adminBUserId = orgB.userId;
 
     // Create a platform SUPER_ADMIN in Org A
     const superEmail = `super-${crypto.randomUUID()}@veyonix-test.local`;
@@ -614,7 +614,11 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
   // ── 4. Unauthenticated Access Blocked on Policies, Metrics & System ────
   describe('4. Unauthenticated users cannot access protected policies, metrics, or system routes', () => {
     it('returns 401 for unauthenticated access to policy, org, device, metrics, and system routes', async () => {
-      const routes: Array<{ method: 'GET' | 'POST'; url: string; payload?: Record<string, unknown> }> = [
+      const routes: Array<{
+        method: 'GET' | 'POST';
+        url: string;
+        payload?: Record<string, unknown>;
+      }> = [
         { method: 'GET', url: '/api/v1/policies' },
         { method: 'POST', url: '/api/v1/policies', payload: { name: 'Anon', category: 'SEC' } },
         { method: 'GET', url: `/api/v1/policies/${policyBId}` },

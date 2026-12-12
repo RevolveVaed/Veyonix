@@ -1,4 +1,4 @@
-import type { PrismaClient, DeviceAssignment, Prisma } from '@prisma/client';
+import type { PrismaClient, DeviceAssignment, Prisma } from '@/generated/prisma/client';
 
 export interface IDeviceAssignmentRepository {
   create(data: Prisma.DeviceAssignmentUncheckedCreateInput): Promise<DeviceAssignment>;

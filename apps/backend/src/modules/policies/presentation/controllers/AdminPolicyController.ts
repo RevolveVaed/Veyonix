@@ -1,6 +1,6 @@
 import * as crypto from 'node:crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import type { PrismaClient, Prisma, PolicyTargetType } from '@prisma/client';
+import type { PrismaClient, Prisma, PolicyTargetType } from '@/generated/prisma/client';
 import { z } from 'zod';
 import type { PrismaPolicyRepository } from '../../infrastructure/prisma/PrismaPolicyRepository';
 import type { PrismaPolicyAssignmentRepository } from '../../infrastructure/prisma/PrismaPolicyAssignmentRepository';
@@ -161,7 +161,10 @@ export class AdminPolicyController {
           organizationId,
         );
         if (device) deviceIds.add(device.id);
-      } else if (assignment.targetType === 'ORGANIZATION' && assignment.targetId === organizationId) {
+      } else if (
+        assignment.targetType === 'ORGANIZATION' &&
+        assignment.targetId === organizationId
+      ) {
         const orgDevices = await this.deps.deviceRepository.findByOrganizationId(organizationId);
         for (const d of orgDevices) deviceIds.add(d.id);
       } else if (assignment.targetType === 'USER') {
@@ -358,9 +361,7 @@ export class AdminPolicyController {
 
     // Enforce cross-tenant isolation on the target entity
     if (dto.targetType === 'ORGANIZATION' && dto.targetId !== orgId) {
-      throw new InsufficientPermissionsError(
-        'Cannot assign a policy to another organization.',
-      );
+      throw new InsufficientPermissionsError('Cannot assign a policy to another organization.');
     }
     if (dto.targetType === 'DEVICE') {
       const device = await this.deps.deviceRepository.findByIdInOrganization(dto.targetId, orgId);

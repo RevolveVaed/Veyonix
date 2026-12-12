@@ -1,5 +1,5 @@
-import type { PrismaClient, Device, Prisma } from '@prisma/client';
-import { DeviceStatus } from '@prisma/client';
+import type { PrismaClient, Device, Prisma } from '@/generated/prisma/client';
+import { DeviceStatus } from '@/generated/prisma/client';
 
 export interface IDeviceRepository {
   findById(id: string): Promise<Device | null>;

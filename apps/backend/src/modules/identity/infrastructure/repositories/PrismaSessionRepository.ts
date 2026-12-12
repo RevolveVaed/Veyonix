@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
 import { SessionEntity } from '../../domain/entities/Session.entity';
 

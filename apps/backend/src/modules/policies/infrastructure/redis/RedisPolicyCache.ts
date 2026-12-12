@@ -1,5 +1,5 @@
 import type Redis from 'ioredis';
-import type { CompiledPolicy } from '@prisma/client';
+import type { CompiledPolicy } from '@/generated/prisma/client';
 
 export class RedisPolicyCache {
   private readonly PREFIX = 'policy:compiled:';
@@ -8,11 +8,7 @@ export class RedisPolicyCache {
   constructor(private readonly redis: Redis) {}
 
   async setCompiledPolicy(deviceId: string, policy: CompiledPolicy): Promise<void> {
-    await this.redis.setex(
-      `${this.PREFIX}${deviceId}`,
-      this.TTL_SECONDS,
-      JSON.stringify(policy),
-    );
+    await this.redis.setex(`${this.PREFIX}${deviceId}`, this.TTL_SECONDS, JSON.stringify(policy));
   }
 
   async getCompiledPolicy(deviceId: string): Promise<CompiledPolicy | null> {

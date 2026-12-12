@@ -1,5 +1,5 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { DeviceStatus } from '@prisma/client';
+import { DeviceStatus } from '@/generated/prisma/client';
 import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
 import type { AgentTokenPayload } from '../../../identity/domain/services/ITokenService';
 import type { JwtTokenService } from '../../../identity/infrastructure/services/JwtTokenService';

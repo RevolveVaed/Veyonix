@@ -1,4 +1,4 @@
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import { UserEntity } from '../../domain/entities/User.entity';
 import { env } from '@config/index';

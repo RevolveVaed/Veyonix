@@ -1,19 +1,18 @@
 import { beforeAll, afterAll } from 'vitest';
-import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
+import { createPrismaClient } from '@/bootstrap/prisma';
 import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
 
 const safeTestDbUrl = assertSafeTestDatabaseUrl();
 // Ensure app config binds to the verified *_test database before createApp() runs
 process.env['DATABASE_URL'] = safeTestDbUrl;
 
-const prisma = new PrismaClient({
-  datasources: {
-    db: {
-      url: safeTestDbUrl,
-    },
-  },
+const managedPrisma = createPrismaClient({
+  connectionString: safeTestDbUrl,
+  poolMin: 1,
+  poolMax: 5,
 });
+const { prisma } = managedPrisma;
 
 async function clearTestRedisKeys(): Promise<void> {
   const redisUrl = process.env['REDIS_URL'] ?? 'redis://localhost:6379';
@@ -74,5 +73,5 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await prisma.$disconnect();
+  await managedPrisma.disconnect();
 });

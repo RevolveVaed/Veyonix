@@ -1,17 +1,17 @@
 import { beforeAll, afterAll, beforeEach } from 'vitest';
-import { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@/generated/prisma/client';
+import { createPrismaClient } from '@/bootstrap/prisma';
 import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
 
 const safeTestDbUrl = assertSafeTestDatabaseUrl();
 process.env['DATABASE_URL'] = safeTestDbUrl;
 
-const prisma = new PrismaClient({
-  datasources: {
-    db: {
-      url: safeTestDbUrl,
-    },
-  },
+const managedPrisma = createPrismaClient({
+  connectionString: safeTestDbUrl,
+  poolMin: 1,
+  poolMax: 5,
 });
+const { prisma } = managedPrisma;
 
 export { prisma };
 
@@ -48,7 +48,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await prisma.$disconnect();
+  await managedPrisma.disconnect();
 });
 
 beforeEach(async () => {

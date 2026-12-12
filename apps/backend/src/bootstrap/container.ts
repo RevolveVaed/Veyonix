@@ -1,10 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { createContainer, InjectionMode, asValue, asClass, asFunction, aliasTo } from 'awilix';
-import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
 
 import { env } from '@config/index';
 import { redisUrl, redisConfig } from '@config/redis';
+import { createPrismaClient } from './prisma';
 import { closeAllQueues } from '@/queues';
 
 // Shared Infrastructure
@@ -84,12 +84,16 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   const container = createContainer({ injectionMode: InjectionMode.PROXY });
 
   // ── Infrastructure ────────────────────────────────────────────────────
-  const prisma = new PrismaClient({
-    log: env.NODE_ENV === 'development' ? ['query', 'info', 'warn', 'error'] : ['warn', 'error'],
+  const managedPrisma = createPrismaClient({
+    connectionString: env.DATABASE_URL,
+    poolMin: env.DATABASE_POOL_MIN,
+    poolMax: env.DATABASE_POOL_MAX,
+    logQueries: env.NODE_ENV === 'development',
   });
+  const { prisma } = managedPrisma;
 
   await prisma.$connect();
-  app.log.info('✅ PostgreSQL connected via Prisma');
+  app.log.info('✅ PostgreSQL connected via Prisma 7 (@prisma/adapter-pg)');
 
   const redis = new Redis(redisUrl, {
     ...redisConfig,
@@ -239,7 +243,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
       app.log.info({ closedCount: queueReport.closedCount }, 'BullMQ queues closed');
     }
 
-    await prisma.$disconnect();
+    await managedPrisma.disconnect();
     app.log.info('PostgreSQL disconnected');
 
     if (redis.status === 'ready' || redis.status === 'connect') {

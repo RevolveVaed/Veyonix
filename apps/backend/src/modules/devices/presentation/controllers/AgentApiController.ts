@@ -1,6 +1,6 @@
 import * as crypto from 'node:crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { DeviceStatus, EnrollmentStatus, EnrollmentMethod } from '@prisma/client';
+import { DeviceStatus, EnrollmentStatus, EnrollmentMethod } from '@/generated/prisma/client';
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';

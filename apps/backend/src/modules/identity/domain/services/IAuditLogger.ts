@@ -1,4 +1,4 @@
-import type { IdentityAuditAction, AuditSource, AuditSeverity } from '@prisma/client';
+import type { IdentityAuditAction, AuditSource, AuditSeverity } from '@/generated/prisma/client';
 
 export interface AuditLogEntry {
   action: IdentityAuditAction;

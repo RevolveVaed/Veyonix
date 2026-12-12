@@ -1,5 +1,5 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import type { CompiledPolicy } from '@prisma/client';
+import type { CompiledPolicy } from '@/generated/prisma/client';
 import type { RedisPolicyCache } from '../../infrastructure/redis/RedisPolicyCache';
 import type { PrismaCompiledPolicyRepository } from '../../infrastructure/prisma/PrismaCompiledPolicyRepository';
 
@@ -55,7 +55,9 @@ export class AgentPolicyController {
     const etag = `"${policy.policyHash}"`;
     const ifNoneMatch = request.headers['if-none-match'];
     const normalizedClientHash =
-      typeof ifNoneMatch === 'string' ? ifNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '') : null;
+      typeof ifNoneMatch === 'string'
+        ? ifNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '')
+        : null;
 
     void reply.header('ETag', etag);
 
@@ -72,9 +74,8 @@ export class AgentPolicyController {
         version: policy.version,
         policyHash: policy.policyHash,
         configuration: policy.configuration,
-        compiledAt: policy.compiledAt instanceof Date
-          ? policy.compiledAt.toISOString()
-          : policy.compiledAt,
+        compiledAt:
+          policy.compiledAt instanceof Date ? policy.compiledAt.toISOString() : policy.compiledAt,
       },
     });
   }

@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKEND_ROOT = path.resolve(__dirname, '../../..');
 const DIST_SERVER = path.join(BACKEND_ROOT, 'dist/server.js');
 
@@ -20,12 +22,12 @@ async function waitForServer(url: string, timeoutMs = 15_000): Promise<void> {
   throw new Error(`Timed out waiting for compiled server at ${url}`);
 }
 
-describe('Phase 2A — T-22: Real Compiled CommonJS Server TCP & SIGTERM Lifecycle', () => {
+describe('Phase 2A/2B — T-22: Real Compiled Production Server TCP & SIGTERM Lifecycle', () => {
   it('verifies dist/server.js has zero unresolved aliases, boots over TCP, serves HTTP, and shuts down cleanly on duplicate SIGTERM', async () => {
-    // 1. Verify production CommonJS artifact integrity (CJS-01 + CJS-02)
+    // 1. Verify production ESM artifact integrity (zero unresolved TypeScript path aliases)
     expect(fs.existsSync(DIST_SERVER)).toBe(true);
     const serverSource = fs.readFileSync(DIST_SERVER, 'utf8');
-    expect(serverSource).not.toMatch(/require\(["']@(config|modules|shared|)\//);
+    expect(serverSource).not.toMatch(/(require\(|from\s+)["']@(config|modules|shared|)\//);
 
     // 2. Spawn real compiled production server over TCP on an ephemeral port
     const port = 39199;

@@ -1,4 +1,4 @@
-import type { PrismaClient, EnrollmentToken, Prisma } from '@prisma/client';
+import type { PrismaClient, EnrollmentToken, Prisma } from '@/generated/prisma/client';
 
 export interface IEnrollmentTokenRepository {
   findByTokenHash(hash: string): Promise<EnrollmentToken | null>;

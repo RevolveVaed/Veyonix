@@ -1,4 +1,10 @@
-import type { PrismaClient, Policy, PolicyVersion, PolicyAssignment, Prisma } from '@prisma/client';
+import type {
+  PrismaClient,
+  Policy,
+  PolicyVersion,
+  PolicyAssignment,
+  Prisma,
+} from '@/generated/prisma/client';
 
 export type PolicyWithRelations = Policy & {
   versions: PolicyVersion[];

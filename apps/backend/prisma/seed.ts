@@ -1,3 +1,6 @@
+import 'dotenv/config';
+import pg from 'pg';
+import { PrismaPg } from '@prisma/adapter-pg';
 import {
   PrismaClient,
   OrganizationType,
@@ -5,10 +8,15 @@ import {
   IdentityAuditAction,
   AuditSource,
   AuditSeverity,
-} from '@prisma/client';
+} from '../src/generated/prisma/client';
 import * as argon2 from 'argon2';
 
-const prisma = new PrismaClient();
+const databaseUrl = process.env['DATABASE_URL'];
+if (!databaseUrl) {
+  throw new Error('DATABASE_URL is required to run prisma/seed.ts');
+}
+const pool = new pg.Pool({ connectionString: databaseUrl });
+const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
 
 async function ensureSystemRole(input: {
   name: string;
@@ -255,4 +263,5 @@ main()
   })
   .finally(async () => {
     await prisma.$disconnect();
+    await pool.end();
   });

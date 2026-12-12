@@ -1,4 +1,4 @@
-import { PrismaClient, type User, type Tenant, type Organization } from '@prisma/client';
+import { PrismaClient, type User, type Tenant, type Organization } from '@/generated/prisma/client';
 import { uuidv7 } from 'uuidv7';
 import argon2 from 'argon2';
 
