@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Monitor, Key, AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-
-const API = 'http://localhost:8080';
+import { apiRequest, ApiError } from '../core/api/client';
+import { useAuth } from '../core/auth/AuthContext';
 
 interface Device {
   id: string;
   hostname?: string;
   name?: string;
+  os?: string;
   status: string;
   lastSeenAt?: string;
   lastSeen?: string;
@@ -17,6 +18,7 @@ interface Device {
 
 export function Devices() {
   const navigate = useNavigate();
+  const { organizationId, refreshProfile, logout } = useAuth();
   const [devices, setDevices] = useState<Device[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -24,35 +26,16 @@ export function Devices() {
   const [generatingToken, setGeneratingToken] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const getHeaders = () => ({
-    Authorization: `Bearer ${localStorage.getItem('token')}`,
-    'Content-Type': 'application/json',
-  });
-
   const resolveOrgId = async (): Promise<string | null> => {
-    let orgId = localStorage.getItem('orgId');
-    if (orgId) return orgId;
-
-    try {
-      const res = await fetch(`${API}/api/v1/users/me`, { headers: getHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        orgId = (data.data || data).organizationId || null;
-        if (orgId) localStorage.setItem('orgId', orgId);
-      }
-    } catch {
-      // ignore
-    }
-    return orgId;
+    if (organizationId) return organizationId;
+    const profile = await refreshProfile();
+    return profile?.organizationId ?? null;
   };
 
   const fetchDevices = async () => {
     setLoading(true);
     setError('');
     try {
-      const token = localStorage.getItem('token');
-      if (!token) { navigate('/'); return; }
-
       const orgId = await resolveOrgId();
       if (!orgId) {
         setError('Could not resolve organization. Please log out and sign in again.');
@@ -60,26 +43,22 @@ export function Devices() {
         return;
       }
 
-      const res = await fetch(`${API}/api/v1/organizations/${orgId}/devices`, {
-        headers: getHeaders(),
-      });
-
-      if (res.status === 401) { localStorage.clear(); navigate('/'); return; }
-      if (!res.ok) throw new Error(`Server returned ${res.status}`);
-
-      const json = await res.json();
-      // Backend returns { data: Device[] }
-      const list = json.data ?? json.devices ?? json ?? [];
+      const list = await apiRequest<Device[]>(`/api/v1/organizations/${orgId}/devices`);
       setDevices(Array.isArray(list) ? list : []);
-    } catch {
-      setError('Could not load devices. Please ensure the backend is running.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await logout();
+        navigate('/');
+        return;
+      }
+      setError(err instanceof ApiError ? err.message : 'Could not load devices.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchDevices();
+    void fetchDevices();
   }, []);
 
   const generateEnrollmentToken = async () => {
@@ -91,19 +70,16 @@ export function Devices() {
       const orgId = await resolveOrgId();
       if (!orgId) throw new Error('No organization ID');
 
-      const res = await fetch(`${API}/api/v1/organizations/${orgId}/devices/tokens`, {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ maxUses: 1, expiresInDays: 1 }),
-      });
-
-      if (!res.ok) throw new Error('Failed to generate token');
-
-      const json = await res.json();
-      const tok = (json.data?.token) || json.token || json.enrollmentToken || '';
-      setEnrollmentToken(tok);
-    } catch {
-      setError('Could not generate enrollment token.');
+      const res = await apiRequest<{ token: string }>(
+        `/api/v1/organizations/${orgId}/devices/tokens`,
+        {
+          method: 'POST',
+          body: { maxUses: 1, expiresInDays: 1 },
+        },
+      );
+      setEnrollmentToken(res.token ?? '');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not generate enrollment token.');
     } finally {
       setGeneratingToken(false);
     }
@@ -116,7 +92,7 @@ export function Devices() {
   };
 
   const displayName = (d: Device) => d.hostname || d.name || d.id.slice(0, 8).toUpperCase();
-  const displayPlatform = (d: Device) => d.operatingSystem || d.platform || 'Unknown';
+  const displayPlatform = (d: Device) => d.os || d.operatingSystem || d.platform || 'Unknown';
   const displayLastSeen = (d: Device) => {
     const ts = d.lastSeenAt || d.lastSeen;
     if (!ts) return 'Never';
@@ -161,7 +137,9 @@ export function Devices() {
       {enrollmentToken && (
         <div className="p-6 bg-indigo-500/10 border border-indigo-500/20 rounded-xl">
           <h3 className="text-indigo-400 font-semibold mb-2">New Enrollment Token Generated</h3>
-          <p className="text-slate-300 mb-4 text-sm">Use this token to enroll a new device. It expires in 24 hours.</p>
+          <p className="text-slate-300 mb-4 text-sm">
+            Use this token to enroll a new device. It expires in 24 hours.
+          </p>
           <div className="flex items-center gap-4">
             <code className="px-4 py-3 bg-slate-950 border border-slate-800 rounded-lg text-indigo-300 font-mono text-sm flex-1 overflow-x-auto break-all">
               {enrollmentToken}
@@ -188,7 +166,8 @@ export function Devices() {
             </div>
             <h3 className="text-lg font-medium text-white mb-2">No devices enrolled</h3>
             <p className="text-slate-400 max-w-sm mx-auto">
-              Generate an enrollment token and run the Veyonix agent on your first device to get started.
+              Generate an enrollment token and run the Veyonix agent on your first device to get
+              started.
             </p>
           </div>
         ) : (
@@ -215,12 +194,17 @@ export function Devices() {
                     </td>
                     <td className="px-6 py-4 text-slate-400 text-sm">{displayPlatform(device)}</td>
                     <td className="px-6 py-4">
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                        device.status?.toLowerCase() === 'active' || device.status?.toLowerCase() === 'online'
-                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                          : 'bg-slate-500/10 text-slate-400 border border-slate-500/20'
-                      }`}>
-                        {device.status?.toLowerCase() === 'active' ? 'online' : device.status?.toLowerCase() ?? 'offline'}
+                      <span
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                          device.status?.toLowerCase() === 'active' ||
+                          device.status?.toLowerCase() === 'online'
+                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                            : 'bg-slate-500/10 text-slate-400 border border-slate-500/20'
+                        }`}
+                      >
+                        {device.status?.toLowerCase() === 'active'
+                          ? 'online'
+                          : (device.status?.toLowerCase() ?? 'offline')}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-slate-400 text-sm">{displayLastSeen(device)}</td>

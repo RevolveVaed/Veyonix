@@ -5,8 +5,8 @@ import { StatCard } from '../components/StatCard';
 import { Card, CardHeader } from '../components/Card';
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
-
-const API = 'http://localhost:8080';
+import { apiRequest, ApiError } from '../core/api/client';
+import { useAuth } from '../core/auth/AuthContext';
 
 interface ActivityItem {
   id: string;
@@ -41,6 +41,7 @@ function timeAgo(isoString: string): string {
 
 export function Dashboard() {
   const navigate = useNavigate();
+  const { organizationId, refreshProfile, logout } = useAuth();
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
@@ -52,52 +53,34 @@ export function Dashboard() {
     setLoading(true);
     setError('');
     try {
-      const token = localStorage.getItem('token');
-      const orgId = localStorage.getItem('orgId');
-
-      if (!token) {
-        navigate('/');
-        return;
-      }
-
-      const headers = { Authorization: `Bearer ${token}` };
-
-      // If orgId not cached yet, fetch it from /users/me
-      let resolvedOrgId = orgId;
+      let resolvedOrgId = organizationId;
       if (!resolvedOrgId) {
-        const meRes = await fetch(`${API}/api/v1/users/me`, { headers });
-        if (meRes.ok) {
-          const meData = await meRes.json();
-          resolvedOrgId = (meData.data || meData).organizationId || null;
-          if (resolvedOrgId) localStorage.setItem('orgId', resolvedOrgId);
-        }
+        const profile = await refreshProfile();
+        resolvedOrgId = profile?.organizationId ?? null;
       }
 
       if (!resolvedOrgId) {
-        setError('Could not resolve your organization. Please log out and log back in.');
+        setError('Could not resolve your organization. Please log out and sign in again.');
         setLoading(false);
         return;
       }
 
-      // Fetch real dashboard stats from the backend
-      const res = await fetch(`${API}/api/v1/organizations/${resolvedOrgId}/dashboard-stats`, { headers });
-
-      if (res.status === 401) {
-        localStorage.clear();
-        navigate('/');
-        return;
-      }
-
-      if (!res.ok) throw new Error(`Server returned ${res.status}`);
-
-      const json = await res.json();
-      const data = json.data || json;
+      const data = await apiRequest<{
+        stats: DashboardStats;
+        devices?: AgentItem[];
+        recentActivity?: ActivityItem[];
+      }>(`/api/v1/organizations/${resolvedOrgId}/dashboard-stats`);
 
       setStats(data.stats);
       setAgents((data.devices || []) as AgentItem[]);
       setActivity((data.recentActivity || []) as ActivityItem[]);
-    } catch (err: any) {
-      setError('Could not load dashboard data. Is the backend running?');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await logout();
+        navigate('/');
+        return;
+      }
+      setError(err instanceof ApiError ? err.message : 'Could not load dashboard data.');
     } finally {
       setLoading(false);
     }
@@ -154,14 +137,20 @@ export function Dashboard() {
               <StatCard
                 title="Policy Violations"
                 value={String(stats?.policyViolations ?? 0)}
-                change={{ value: 'From audit logs', trend: stats?.policyViolations ? 'up' : 'neutral' }}
+                change={{
+                  value: 'From audit logs',
+                  trend: stats?.policyViolations ? 'up' : 'neutral',
+                }}
                 icon={<AlertCircle size={24} />}
                 variant="warning"
               />
               <StatCard
                 title="Blocked Actions"
                 value={String(stats?.blockedActions ?? 0)}
-                change={{ value: 'Last 10 events', trend: stats?.blockedActions ? 'up' : 'neutral' }}
+                change={{
+                  value: 'Last 10 events',
+                  trend: stats?.blockedActions ? 'up' : 'neutral',
+                }}
                 icon={<XCircle size={24} />}
                 variant="error"
               />
@@ -195,11 +184,16 @@ export function Dashboard() {
                     </div>
                   ) : (
                     activity.map((item) => (
-                      <div key={item.id} className="p-4 hover:bg-dark-800 transition-all duration-200 cursor-pointer hover:pl-6">
+                      <div
+                        key={item.id}
+                        className="p-4 hover:bg-dark-800 transition-all duration-200 cursor-pointer hover:pl-6"
+                      >
                         <div className="flex items-start justify-between mb-2">
                           <div className="flex items-center gap-2">
                             <Badge status={item.category}>{item.action}</Badge>
-                            <span className="text-text-primary font-mono text-sm">{item.device}</span>
+                            <span className="text-text-primary font-mono text-sm">
+                              {item.device}
+                            </span>
                           </div>
                           <div className="flex items-center gap-1 text-text-tertiary">
                             <Clock size={14} />
@@ -228,7 +222,9 @@ export function Dashboard() {
                         className="flex items-center justify-between p-3 bg-dark-800 rounded-md transition-all duration-200 hover:bg-dark-700 cursor-pointer"
                       >
                         <div className="flex-1 min-w-0">
-                          <p className="text-text-primary font-mono text-sm truncate">{agent.name || agent.id}</p>
+                          <p className="text-text-primary font-mono text-sm truncate">
+                            {agent.name || agent.id}
+                          </p>
                           <p className="text-text-tertiary text-sm">
                             {agent.lastSeen ? timeAgo(agent.lastSeen) : 'Never seen'}
                           </p>
@@ -239,7 +235,12 @@ export function Dashboard() {
                   )}
                 </div>
                 <div className="mt-4 pt-4 border-t border-dark-600">
-                  <Button variant="secondary" size="sm" className="w-full" onClick={() => navigate('/devices')}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="w-full"
+                    onClick={() => navigate('/devices')}
+                  >
                     View All Devices
                   </Button>
                 </div>

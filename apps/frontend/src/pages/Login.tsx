@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Shield, AlertCircle, Loader2 } from 'lucide-react';
+import { APP_NAME, ApiError } from '../core/api/client';
+import { useAuth } from '../core/auth/AuthContext';
 
 export function Login() {
   const navigate = useNavigate();
+  const { login } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -15,43 +18,14 @@ export function Login() {
     setIsLoading(true);
 
     try {
-      const response = await fetch('http://localhost:8080/api/v1/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ email, password }),
-      });
-
-      const data = await response.json();
-      const token = data.token || (data.data && data.data.accessToken);
-
-      if (response.ok && token) {
-        localStorage.setItem('token', token);
-
-        // Fetch user profile to capture organizationId for org-scoped API calls
-        try {
-          const meRes = await fetch('http://localhost:8080/api/v1/users/me', {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (meRes.ok) {
-            const meData = await meRes.json();
-            const profile = meData.data || meData;
-            if (profile.organizationId) {
-              localStorage.setItem('orgId', profile.organizationId);
-            }
-            localStorage.setItem('user', JSON.stringify(profile));
-          }
-        } catch {
-          // Non-critical: dashboard will fall back gracefully
-        }
-
-        navigate('/dashboard');
-      } else {
-        setError(data.message || data.error || data.detail || 'Invalid credentials');
-      }
+      await login(email, password);
+      navigate('/dashboard');
     } catch (err) {
-      setError('Failed to connect to the server');
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else {
+        setError('Failed to connect to the control plane server.');
+      }
     } finally {
       setIsLoading(false);
     }
@@ -60,16 +34,14 @@ export function Login() {
   return (
     <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
       <div className="w-full max-w-md">
-        {/* Branding */}
         <div className="text-center mb-10">
           <div className="inline-flex items-center justify-center w-16 h-16 bg-slate-900 border border-slate-800 rounded-2xl mb-6 shadow-2xl">
             <Shield size={32} className="text-indigo-500" />
           </div>
-          <h1 className="text-3xl font-bold text-white mb-2 tracking-tight">Veyonix</h1>
+          <h1 className="text-3xl font-bold text-white mb-2 tracking-tight">{APP_NAME}</h1>
           <p className="text-slate-400 font-medium">Welcome back, please sign in</p>
         </div>
 
-        {/* Login Card */}
         <div className="bg-slate-900/50 backdrop-blur-xl border border-slate-800 rounded-2xl p-8 shadow-2xl">
           {error && (
             <div className="mb-6 p-4 bg-red-500/10 border border-red-500/20 rounded-xl flex items-start gap-3">
@@ -89,7 +61,7 @@ export function Login() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full px-4 py-3 bg-slate-950 border border-slate-800 text-white rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 transition-all placeholder:text-slate-600"
-                placeholder="name@company.com"
+                placeholder="name@organization.com"
                 required
               />
             </div>
@@ -123,6 +95,16 @@ export function Login() {
                 'Sign In'
               )}
             </button>
+
+            <div className="text-center pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/register')}
+                className="text-sm text-indigo-400 hover:text-indigo-300 transition-colors"
+              >
+                Need an account? Create an organization
+              </button>
+            </div>
           </form>
         </div>
       </div>
