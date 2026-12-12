@@ -5,6 +5,10 @@ import type Redis from 'ioredis';
 import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import { createApp } from '../../../src/app';
+import {
+  authenticateAgentWithEd25519,
+  generateTestEd25519Identity,
+} from '../../helpers/ed25519-agent';
 
 const ALL_PERMISSIONS = [
   'users.read',
@@ -193,6 +197,7 @@ describe('Phase 2A — Fastify 5.12.8 Platform, Security & Concurrency E2E (T-01
       expect(tokenRes.statusCode).toBe(201);
       const rawEnrollToken = tokenRes.json().data.token as string;
 
+      const identity = generateTestEd25519Identity();
       const enrollRes = await app.inject({
         method: 'POST',
         url: '/api/v1/agent/enroll',
@@ -203,20 +208,20 @@ describe('Phase 2A — Fastify 5.12.8 Platform, Security & Concurrency E2E (T-01
           os: 'Windows 11',
           architecture: 'x64',
           agentVersion: '2.0.0',
+          ed25519PublicKey: identity.publicKeyHex,
         },
       });
       expect(enrollRes.statusCode).toBe(201);
       const deviceId = enrollRes.json().data.deviceId as string;
-      const deviceSecret = enrollRes.json().data.deviceSecret as string;
 
-      const authRes = await app.inject({
-        method: 'POST',
-        url: '/api/v1/agent/auth',
-        remoteAddress: nextIp(),
-        payload: { deviceId, deviceSecret },
-      });
+      const authRes = await authenticateAgentWithEd25519(
+        app,
+        deviceId,
+        identity.privateKey,
+        nextIp(),
+      );
       expect(authRes.statusCode).toBe(200);
-      const deviceToken = authRes.json().data.accessToken as string;
+      const deviceToken = authRes.accessToken!;
 
       const assignRes = await app.inject({
         method: 'POST',
@@ -815,6 +820,7 @@ describe('Phase 2A — Fastify 5.12.8 Platform, Security & Concurrency E2E (T-01
             os: 'Windows 11',
             architecture: 'x64',
             agentVersion: '2.0.0',
+            ed25519PublicKey: generateTestEd25519Identity().publicKeyHex,
           },
         }),
       ),

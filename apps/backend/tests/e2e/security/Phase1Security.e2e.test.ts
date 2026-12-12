@@ -5,6 +5,11 @@ import type Redis from 'ioredis';
 import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import { createApp } from '../../../src/app';
+import {
+  authenticateAgentWithEd25519,
+  generateTestEd25519Identity,
+  type TestEd25519Identity,
+} from '../../helpers/ed25519-agent';
 
 const ALL_PERMISSIONS = [
   'users.read',
@@ -62,7 +67,7 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
   let orgBId: string;
   let adminBToken: string;
   let deviceBId: string;
-  let deviceBSecret: string;
+  let deviceBIdentity: TestEd25519Identity;
   let deviceBToken: string;
   let policyBId: string;
 
@@ -304,6 +309,7 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
     expect(tokenBRes.statusCode).toBe(201);
     const enrollTokenB = tokenBRes.json().data.token as string;
 
+    deviceBIdentity = generateTestEd25519Identity();
     const enrollBRes = await app.inject({
       method: 'POST',
       url: '/api/v1/agent/enroll',
@@ -314,11 +320,12 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
         os: 'Windows 11 Enterprise',
         architecture: 'x64',
         agentVersion: '0.2.0',
+        ed25519PublicKey: deviceBIdentity.publicKeyHex,
       },
     });
     expect(enrollBRes.statusCode).toBe(201);
+    expect(enrollBRes.json().data.deviceSecret).toBeUndefined();
     deviceBId = enrollBRes.json().data.deviceId as string;
-    deviceBSecret = enrollBRes.json().data.deviceSecret as string;
 
     // Verify single-use enrollment token cannot be reused
     const reuseEnrollRes = await app.inject({
@@ -331,18 +338,19 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
         os: 'Windows 11 Enterprise',
         architecture: 'x64',
         agentVersion: '0.2.0',
+        ed25519PublicKey: generateTestEd25519Identity().publicKeyHex,
       },
     });
     expect(reuseEnrollRes.statusCode).toBe(400);
 
-    const authBRes = await app.inject({
-      method: 'POST',
-      url: '/api/v1/agent/auth',
-      remoteAddress: nextIp(),
-      payload: { deviceId: deviceBId, deviceSecret: deviceBSecret },
-    });
+    const authBRes = await authenticateAgentWithEd25519(
+      app,
+      deviceBId,
+      deviceBIdentity.privateKey,
+      nextIp(),
+    );
     expect(authBRes.statusCode).toBe(200);
-    deviceBToken = authBRes.json().data.accessToken as string;
+    deviceBToken = authBRes.accessToken!;
   });
 
   afterAll(async () => {
@@ -782,12 +790,12 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
       });
       expect(policyAfter.statusCode).toBe(401);
 
-      const reAuthAfter = await app.inject({
-        method: 'POST',
-        url: '/api/v1/agent/auth',
-        remoteAddress: nextIp(),
-        payload: { deviceId: deviceBId, deviceSecret: deviceBSecret },
-      });
+      const reAuthAfter = await authenticateAgentWithEd25519(
+        app,
+        deviceBId,
+        deviceBIdentity.privateKey,
+        nextIp(),
+      );
       expect(reAuthAfter.statusCode).toBe(403);
     });
   });

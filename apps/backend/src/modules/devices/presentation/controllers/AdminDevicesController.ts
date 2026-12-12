@@ -1,7 +1,18 @@
 import * as crypto from 'node:crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import type { Device } from '@/generated/prisma/client';
+import type Redis from 'ioredis';
+import {
+  CommandStatus,
+  CommandType,
+  type Device,
+  type Prisma,
+  type PrismaClient,
+} from '@/generated/prisma/client';
 import { z } from 'zod';
+import { env } from '@config/index';
+import { dispatchAgentCommand } from '@/queues';
+import { RedisConnectionRegistry } from '@/websocket/redis-registry.adapter';
+import { veyonixMetrics } from '../../../metrics/metrics.registry';
 import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
 import type { IEnrollmentTokenRepository } from '../../infrastructure/repositories/PrismaEnrollmentTokenRepository';
 import type { IDeviceAssignmentRepository } from '../../infrastructure/repositories/PrismaDeviceAssignmentRepository';
@@ -20,6 +31,12 @@ const GenerateTokenBodySchema = z.object({
 const AssignDeviceBodySchema = z.object({
   userId: z.string().uuid(),
 });
+const IssueCommandBodySchema = z.object({
+  type: z.nativeEnum(CommandType),
+  payload: z.record(z.unknown()).optional().default({}),
+  idempotencyKey: z.string().min(1).max(128).optional(),
+  ttlSecs: z.coerce.number().int().min(30).max(86400).optional(),
+});
 
 export interface PublicDeviceDto {
   id: string;
@@ -30,6 +47,11 @@ export interface PublicDeviceDto {
   architecture: string;
   status: string;
   publicKey: string | null;
+  ed25519PublicKey: string | null;
+  keyFingerprint: string | null;
+  keyVersion: number;
+  lastPolicyHash: string | null;
+  revokedAt: string | null;
   agentVersion: string;
   enrollmentStatus: string;
   enrollmentMethod: string;
@@ -52,6 +74,11 @@ function toPublicDeviceDto(device: Device): PublicDeviceDto {
     architecture: device.architecture,
     status: device.status,
     publicKey: device.publicKey,
+    ed25519PublicKey: device.ed25519PublicKey,
+    keyFingerprint: device.keyFingerprint,
+    keyVersion: device.keyVersion,
+    lastPolicyHash: device.lastPolicyHash,
+    revokedAt: device.revokedAt ? device.revokedAt.toISOString() : null,
     agentVersion: device.agentVersion,
     enrollmentStatus: device.enrollmentStatus,
     enrollmentMethod: device.enrollmentMethod,
@@ -62,6 +89,8 @@ function toPublicDeviceDto(device: Device): PublicDeviceDto {
 }
 
 export interface AdminDevicesControllerDeps {
+  prisma: PrismaClient;
+  redis: Redis;
   deviceRepository: IDeviceRepository;
   enrollmentTokenRepository: IEnrollmentTokenRepository;
   deviceAssignmentRepository: IDeviceAssignmentRepository;
@@ -178,6 +207,13 @@ export class AdminDevicesController {
 
     const revoked = await this.deps.deviceRepository.revoke(device.id);
     await this.deps.sessionCache.markDeviceRevoked(device.id);
+    // Broadcast forced WebSocket disconnect across all API nodes
+    await this.deps.redis
+      .publish(
+        RedisConnectionRegistry.getBroadcastChannel(),
+        JSON.stringify({ type: 'session.revoke', deviceId: device.id, reason: 'DEVICE_REVOKED' }),
+      )
+      .catch(() => undefined);
 
     await this.deps.auditLogger.log({
       action: 'DEVICE_REVOKED',
@@ -195,5 +231,124 @@ export class AdminDevicesController {
       success: true,
       data: toPublicDeviceDto(revoked),
     });
+  }
+
+  async issueCommand(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const { orgId, deviceId } = DeviceParamsSchema.parse(request.params);
+    const dto = IssueCommandBodySchema.parse(request.body);
+
+    const device = await this.deps.deviceRepository.findByIdInOrganization(deviceId, orgId);
+    if (!device) {
+      throw new DeviceNotFoundError(deviceId);
+    }
+
+    // Idempotency key deduplication
+    if (dto.idempotencyKey) {
+      const existing = await this.deps.prisma.deviceCommand.findUnique({
+        where: {
+          organizationId_idempotencyKey: {
+            organizationId: orgId,
+            idempotencyKey: dto.idempotencyKey,
+          },
+        },
+      });
+      if (existing) {
+        await reply.status(200).send({ success: true, data: existing });
+        return;
+      }
+    }
+
+    const ttlSecs = dto.ttlSecs ?? env.AGENT_COMMAND_DEFAULT_TTL_SECS;
+    const expiresAt = new Date(Date.now() + ttlSecs * 1000);
+
+    // PostgreSQL is the durable source of truth — always persist BEFORE attempting Redis dispatch
+    const command = await this.deps.prisma.deviceCommand.create({
+      data: {
+        organizationId: orgId,
+        deviceId: device.id,
+        issuedByUserId: request.user.id,
+        type: dto.type,
+        payload: dto.payload as Prisma.InputJsonValue,
+        status: CommandStatus.PENDING,
+        idempotencyKey: dto.idempotencyKey ?? null,
+        expiresAt,
+      },
+    });
+
+    veyonixMetrics.commandsIssuedTotal.inc({ type: dto.type, status: 'PENDING' });
+
+    // Best-effort async dispatch via BullMQ + direct node Pub/Sub if device is connected
+    const connectionRegistry = new RedisConnectionRegistry({ redis: this.deps.redis });
+    const nodeAddress = await connectionRegistry.getAgentNode(device.id).catch(() => null);
+    if (nodeAddress) {
+      await this.deps.redis
+        .publish(
+          RedisConnectionRegistry.getNodeChannel(nodeAddress),
+          JSON.stringify({
+            type: 'command.dispatch',
+            deviceId: device.id,
+            payload: {
+              commandId: command.id,
+              type: command.type,
+              payload: command.payload ?? {},
+              expiresAt: command.expiresAt.toISOString(),
+            },
+          }),
+        )
+        .catch(() => undefined);
+    } else {
+      await dispatchAgentCommand({
+        deviceId: device.id,
+        commandId: command.id,
+        type: command.type,
+        payload: command.payload,
+      }).catch(() => undefined);
+    }
+
+    await this.deps.auditLogger.log({
+      action: 'COMMAND_ISSUED',
+      actorId: request.user.id,
+      targetId: device.id,
+      organizationId: orgId,
+      source: 'WEB',
+      severity: 'INFO',
+      correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+      ipAddress: request.ip,
+      details: { commandId: command.id, type: command.type },
+    });
+
+    await reply.status(201).send({ success: true, data: command });
+  }
+
+  async listCommands(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const { orgId, deviceId } = DeviceParamsSchema.parse(request.params);
+    const device = await this.deps.deviceRepository.findByIdInOrganization(deviceId, orgId);
+    if (!device) {
+      throw new DeviceNotFoundError(deviceId);
+    }
+
+    const commands = await this.deps.prisma.deviceCommand.findMany({
+      where: { organizationId: orgId, deviceId: device.id },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+
+    await reply.status(200).send({ success: true, data: commands });
   }
 }

@@ -34,35 +34,101 @@ export async function deviceRoutes(
   const requireDeviceAuth = createRequireDeviceAuth(deps.deviceAuthMiddlewareDeps);
   const enrollRateLimit = { rateLimit: securityConfig.rateLimit.agentEnroll };
 
-  // ── Agent API ───────────────────────────────────────────────────────────
+  // ── Canonical Agent v1 API (Ed25519-only — no shared-secret auth fallback) ──
   fastify.post(
     '/api/v1/agent/enroll',
     {
       config: enrollRateLimit,
-      schema: { tags: ['Agent'], summary: 'Enroll a new endpoint device' },
+      schema: { tags: ['Agent'], summary: 'Enroll a new endpoint device with Ed25519 identity' },
     },
     (req, reply) => deps.agentApiController.enroll(req, reply),
   );
 
   fastify.post(
-    '/api/v1/agent/auth',
+    '/api/v1/agent/auth/challenge',
     {
       config: enrollRateLimit,
-      schema: { tags: ['Agent'], summary: 'Authenticate an enrolled endpoint device' },
+      schema: { tags: ['Agent'], summary: 'Request a single-use Ed25519 auth challenge' },
     },
-    (req, reply) => deps.agentApiController.auth(req, reply),
+    (req, reply) => deps.agentApiController.authChallenge(req, reply),
+  );
+
+  fastify.post(
+    '/api/v1/agent/auth/verify',
+    {
+      config: enrollRateLimit,
+      schema: {
+        tags: ['Agent'],
+        summary: 'Verify Ed25519 challenge signature and issue device JWT',
+      },
+    },
+    (req, reply) => deps.agentApiController.authVerify(req, reply),
   );
 
   fastify.post(
     '/api/v1/agent/heartbeat',
     {
       preHandler: [requireDeviceAuth],
-      schema: { tags: ['Agent'], summary: 'Send device heartbeat' },
+      schema: { tags: ['Agent'], summary: 'Send device heartbeat and posture metrics' },
     },
     (req, reply) => deps.agentApiController.heartbeat(req, reply),
   );
 
-  // ── Admin Devices API ───────────────────────────────────────────────────
+  fastify.get(
+    '/api/v1/agent/policy',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Fetch compiled device policy with ETag caching' },
+    },
+    (req, reply) => deps.agentApiController.getPolicy(req, reply),
+  );
+
+  fastify.post(
+    '/api/v1/agent/telemetry/batch',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Ingest idempotent device telemetry batch' },
+    },
+    (req, reply) => deps.agentApiController.ingestTelemetryBatch(req, reply),
+  );
+
+  fastify.get(
+    '/api/v1/agent/commands/pending',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Poll pending durable commands (REST fallback)' },
+    },
+    (req, reply) => deps.agentApiController.getPendingCommands(req, reply),
+  );
+
+  fastify.post(
+    '/api/v1/agent/commands/:commandId/ack',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Acknowledge receipt of a device command' },
+    },
+    (req, reply) => deps.agentApiController.ackCommand(req, reply),
+  );
+
+  fastify.post(
+    '/api/v1/agent/commands/:commandId/result',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Report final execution result of a device command' },
+    },
+    (req, reply) => deps.agentApiController.reportCommandResult(req, reply),
+  );
+
+  fastify.get(
+    '/api/v1/agent/updates/check',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: { tags: ['Agent'], summary: 'Check for signed agent updates' },
+    },
+    (req, reply) => deps.agentApiController.checkUpdates(req, reply),
+  );
+
+  // ── Admin Devices & Durable Commands API ────────────────────────────────
   fastify.post(
     '/api/v1/organizations/:orgId/devices/tokens',
     {
@@ -110,8 +176,37 @@ export async function deviceRoutes(
         requireOrgScope('orgId'),
         requirePermission('devices.manage', 'orgId'),
       ],
-      schema: { tags: ['Devices'], summary: 'Revoke a device and invalidate its credentials' },
+      schema: {
+        tags: ['Devices'],
+        summary: 'Revoke a device and force-disconnect active sessions',
+      },
     },
     (req, reply) => deps.adminDevicesController.revokeDevice(req, reply),
+  );
+
+  fastify.post(
+    '/api/v1/organizations/:orgId/devices/:deviceId/commands',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('devices.manage', 'orgId'),
+      ],
+      schema: { tags: ['Devices'], summary: 'Issue a durable command to a managed device' },
+    },
+    (req, reply) => deps.adminDevicesController.issueCommand(req, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:orgId/devices/:deviceId/commands',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('devices.read', 'orgId'),
+      ],
+      schema: { tags: ['Devices'], summary: 'List durable commands issued to a device' },
+    },
+    (req, reply) => deps.adminDevicesController.listCommands(req, reply),
   );
 }

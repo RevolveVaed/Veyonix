@@ -109,6 +109,10 @@ const envSchema = z.object({
   AGENT_OFFLINE_THRESHOLD_MS: z.coerce.number().int().default(120000),
   AGENT_MAX_CONNECTIONS: z.coerce.number().int().default(10000),
   AGENT_JWT_CERTIFICATE_TTL_DAYS: z.coerce.number().int().default(365),
+  AGENT_AUTH_CHALLENGE_TTL_SECS: z.coerce.number().int().min(10).max(300).default(60),
+  AGENT_POLICY_SYNC_INTERVAL_SECS: z.coerce.number().int().min(10).default(300),
+  AGENT_TELEMETRY_FLUSH_INTERVAL_SECS: z.coerce.number().int().min(10).default(60),
+  AGENT_COMMAND_DEFAULT_TTL_SECS: z.coerce.number().int().min(30).default(3600),
 
   // Logging
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),

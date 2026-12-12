@@ -9,6 +9,7 @@ import { notificationRoutes } from '@modules/notifications/presentation/routes';
 import { analyticsRoutes } from '@modules/analytics/presentation/routes';
 import { registerIdentityRoutes } from '@modules/identity/presentation/routes';
 import { registerOrganizationRoutes } from '@modules/organizations/presentation/routes';
+import { registerWebSocketGateway } from '@/websocket/gateway';
 
 import type { AuthController } from '@modules/identity/presentation/controllers/AuthController';
 import type { IdentityUsersController } from '@modules/identity/presentation/controllers/UsersController';
@@ -96,8 +97,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       await v1.register(
         async (analyticsApp) => {
           await analyticsRoutes(analyticsApp, {
-            analyticsController:
-              app.container.resolve<AnalyticsController>('analyticsController'),
+            analyticsController: app.container.resolve<AnalyticsController>('analyticsController'),
             authMiddlewareDeps,
             permissionMiddlewareDeps,
             deviceAuthMiddlewareDeps,
@@ -118,19 +118,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // ── Organizations module routes (self-prefixed at /api/v1/organizations)
   await registerOrganizationRoutes(app, {
-    organizationsController:
-      app.container.resolve<OrganizationsController>('organizationsV2Controller'),
+    organizationsController: app.container.resolve<OrganizationsController>(
+      'organizationsV2Controller',
+    ),
     authMiddlewareDeps,
     permissionMiddlewareDeps,
   });
 
   // ── Devices & Agent routes (self-prefixed at /api/v1/agent & /api/v1/organizations/:orgId/devices)
   await deviceRoutes(app, {
-    adminDevicesController:
-      app.container.resolve<AdminDevicesController>('adminDevicesController'),
+    adminDevicesController: app.container.resolve<AdminDevicesController>('adminDevicesController'),
     agentApiController: app.container.resolve<AgentApiController>('agentApiController'),
     authMiddlewareDeps,
     permissionMiddlewareDeps,
     deviceAuthMiddlewareDeps,
   });
+
+  // ── Real-Time Authenticated Agent WebSocket Gateway (/ws/v1/agent)
+  await registerWebSocketGateway(app);
 }
