@@ -137,18 +137,11 @@ async fn cmd_run(args: RunArgs) -> Result<()> {
     info!(data_dir = %data_dir.display(), "encrypted storage engine loaded");
 
     // 6. Build the shared agent context.
+    // NOTE: Normal service shutdown MUST NOT call `engine.rollback_all()` — active
+    // enforcement remains intact across restarts and only rolls back on explicit unenroll/uninstall.
     let ctx = AgentContext::new(cfg.clone());
 
-    // 7. Spawn a task that rolls back all enforcers on clean shutdown.
-    let engine_clone = engine.clone();
-    let mut shutdown_rx = ctx.shutdown_receiver();
-    tokio::spawn(async move {
-        let _ = shutdown_rx.recv().await;
-        info!("enforcement engine: rolling back all active restrictions");
-        engine_clone.rollback_all().await;
-    });
-
-    // 8. Spawn the Agent Orchestrator to run all background sync/web socket loops
+    // 7. Spawn the Agent Orchestrator to run all background sync/web socket loops
     let orchestrator = orchestrator::AgentOrchestrator::new(cfg, storage, engine)?;
     let shutdown_rx_orchestrator = ctx.shutdown_receiver();
     tokio::spawn(async move {
@@ -166,12 +159,12 @@ async fn cmd_run(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// Helper to get or generate the database encryption key.
+/// Helper to get or generate the DPAPI-protected (Windows) / mode-0600 (Unix) database encryption key.
 fn get_or_create_storage_key(data_dir: &std::path::Path) -> Result<[u8; 32]> {
-    let key_path = data_dir.join("storage.key");
+    let key_path = data_dir.join("storage.key.dpapi");
     if key_path.exists() {
-        let key_bytes = std::fs::read(&key_path)
-            .context("failed to read storage encryption key")?;
+        let key_bytes = veyonix_crypto::read_protected_file(&key_path)
+            .context("failed to read protected storage encryption key")?;
         if key_bytes.len() != 32 {
             anyhow::bail!("invalid storage key length: expected 32 bytes");
         }
@@ -182,8 +175,8 @@ fn get_or_create_storage_key(data_dir: &std::path::Path) -> Result<[u8; 32]> {
         use rand::RngCore;
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        std::fs::write(&key_path, &key)
-            .context("failed to write storage encryption key")?;
+        veyonix_crypto::write_protected_file(&key_path, &key)
+            .context("failed to write protected storage encryption key")?;
         Ok(key)
     }
 }

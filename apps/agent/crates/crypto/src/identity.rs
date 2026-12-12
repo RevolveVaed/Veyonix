@@ -1,68 +1,96 @@
-//! P-256 device identity key generation.
+//! Ed25519 device identity keypair generation and challenge signing via `ring`.
 
-use p256::{
-    ecdsa::SigningKey,
-    pkcs8::{EncodePrivateKey, LineEnding},
+use ring::{
+    rand::SystemRandom,
+    signature::{self, Ed25519KeyPair, KeyPair},
 };
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
 
-/// A P-256 ECDSA device identity containing the raw private key bytes
-/// (zeroized on drop) and the DER-encoded public key in PEM format.
+/// Canonical Ed25519 authentication signing prefix matching the Veyonix control plane.
+pub const AUTH_CHALLENGE_PREFIX: &str = "veyonix-auth-v1";
+
+/// An Ed25519 device identity storing the PKCS#8 private key bytes (zeroized on drop)
+/// and the raw 32-byte public key encoded as 64 lowercase hex characters.
 #[derive(Serialize, Deserialize)]
 pub struct DeviceIdentity {
-    /// Raw 32-byte private scalar, wrapped in `Zeroizing` so memory is
-    /// cleared when this value is dropped.
+    /// PKCS#8 v2 encoded Ed25519 keypair bytes, zeroized automatically on drop.
     #[serde(with = "zeroizing_bytes_serde")]
-    pub private_key_bytes: Zeroizing<Vec<u8>>,
+    pub pkcs8_bytes: Zeroizing<Vec<u8>>,
 
-    /// PKCS#8 PEM-encoded public key (SubjectPublicKeyInfo).
-    pub public_key_pem: String,
+    /// Raw 32-byte Ed25519 public key encoded as lowercase hex (64 chars).
+    pub public_key_hex: String,
+
+    /// SHA-256 hex fingerprint of the raw 32-byte public key.
+    pub key_fingerprint: String,
 }
 
-/// Generate a fresh P-256 ECDSA keypair for device identity.
-///
-/// # Errors
-/// Returns [`CryptoError::KeyGeneration`] if the keypair cannot be created or
-/// if PEM encoding fails.
+impl DeviceIdentity {
+    /// Generate a fresh Ed25519 device identity using the OS CSPRNG.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|e| CryptoError::KeyGeneration(e.to_string()))?;
+
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|e| CryptoError::KeyGeneration(e.to_string()))?;
+
+        let pub_bytes = key_pair.public_key().as_ref();
+        let public_key_hex = hex::encode(pub_bytes);
+        let key_fingerprint = hex::encode(Sha256::digest(pub_bytes));
+
+        Ok(Self {
+            pkcs8_bytes: Zeroizing::new(pkcs8.as_ref().to_vec()),
+            public_key_hex,
+            key_fingerprint,
+        })
+    }
+
+    /// Sign arbitrary bytes using this device's Ed25519 private key and return a
+    /// 64-byte signature encoded as 128 lowercase hex characters.
+    pub fn sign_bytes(&self, message: &[u8]) -> Result<String, CryptoError> {
+        let key_pair = Ed25519KeyPair::from_pkcs8(self.pkcs8_bytes.as_slice())
+            .map_err(|e| CryptoError::SigningError(e.to_string()))?;
+        let sig = key_pair.sign(message);
+        Ok(hex::encode(sig.as_ref()))
+    }
+
+    /// Sign the canonical v1 challenge message:
+    /// `"veyonix-auth-v1:{device_id}:{challenge_id}:{nonce}"`.
+    pub fn sign_auth_challenge(
+        &self,
+        device_id: &str,
+        challenge_id: &str,
+        nonce: &str,
+    ) -> Result<String, CryptoError> {
+        let canonical = format!("{AUTH_CHALLENGE_PREFIX}:{device_id}:{challenge_id}:{nonce}");
+        self.sign_bytes(canonical.as_bytes())
+    }
+
+    /// Verify an Ed25519 hex signature against a 32-byte hex public key.
+    pub fn verify_signature(
+        public_key_hex: &str,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> Result<bool, CryptoError> {
+        let pub_bytes = hex::decode(public_key_hex)
+            .map_err(|e| CryptoError::Serialisation(format!("invalid public key hex: {e}")))?;
+        let sig_bytes = hex::decode(signature_hex)
+            .map_err(|e| CryptoError::Serialisation(format!("invalid signature hex: {e}")))?;
+
+        let verifier = signature::UnparsedPublicKey::new(&signature::ED25519, pub_bytes);
+        Ok(verifier.verify(message, &sig_bytes).is_ok())
+    }
+}
+
+/// Convenience free function matching historical module API.
 pub fn generate() -> Result<DeviceIdentity, CryptoError> {
-    let signing_key = SigningKey::random(&mut OsRng);
-
-    // Encode private key to PKCS#8 PEM so we store a stable, portable format.
-    let private_key_pem = signing_key
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|e| CryptoError::KeyGeneration(e.to_string()))?;
-
-    // Keep the raw 32-byte scalar as Zeroizing bytes for downstream use.
-    let private_key_bytes: Zeroizing<Vec<u8>> =
-        Zeroizing::new(signing_key.to_bytes().to_vec());
-
-    // Derive the verifying (public) key and encode as PKCS#8 PEM.
-    let verifying_key = signing_key.verifying_key();
-    let public_key_pem = {
-        use p256::pkcs8::EncodePublicKey;
-        verifying_key
-            .to_public_key_pem(LineEnding::LF)
-            .map_err(|e| CryptoError::KeyGeneration(e.to_string()))?
-    };
-
-    // Explicitly drop the PEM string to clear it from memory; we only keep
-    // the raw scalar bytes.
-    drop(private_key_pem);
-
-    Ok(DeviceIdentity {
-        private_key_bytes,
-        public_key_pem,
-    })
+    DeviceIdentity::generate()
 }
 
-// ---------------------------------------------------------------------------
-// Private serde helper so Zeroizing<Vec<u8>> round-trips through JSON as a
-// base64 string without exposing the raw bytes in a plain Vec.
-// ---------------------------------------------------------------------------
 mod zeroizing_bytes_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use zeroize::Zeroizing;
@@ -71,7 +99,6 @@ mod zeroizing_bytes_serde {
     where
         S: Serializer,
     {
-        // Encode as hex so it survives JSON round-trips cleanly.
         hex::encode(val.as_slice()).serialize(s)
     }
 
@@ -82,5 +109,50 @@ mod zeroizing_bytes_serde {
         let hex_str = String::deserialize(d)?;
         let bytes = hex::decode(&hex_str).map_err(serde::de::Error::custom)?;
         Ok(Zeroizing::new(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ed25519_generate_sign_and_verify_roundtrip() {
+        let identity = DeviceIdentity::generate().expect("ed25519 keygen must succeed");
+        assert_eq!(identity.public_key_hex.len(), 64);
+        assert_eq!(identity.key_fingerprint.len(), 64);
+
+        let device_id = "0195f2c0-0000-7000-8000-000000000001";
+        let challenge_id = "0195f2c0-0000-7000-8000-000000000002";
+        let nonce = "deadbeef0123456789";
+
+        let sig = identity
+            .sign_auth_challenge(device_id, challenge_id, nonce)
+            .expect("signing must succeed");
+        assert_eq!(sig.len(), 128);
+
+        let canonical = format!("{AUTH_CHALLENGE_PREFIX}:{device_id}:{challenge_id}:{nonce}");
+        assert!(
+            DeviceIdentity::verify_signature(&identity.public_key_hex, canonical.as_bytes(), &sig)
+                .unwrap()
+        );
+        assert!(
+            !DeviceIdentity::verify_signature(&identity.public_key_hex, b"tampered", &sig).unwrap()
+        );
+    }
+
+    #[test]
+    fn ed25519_json_roundtrip_preserves_signing_capability() {
+        let id = DeviceIdentity::generate().unwrap();
+        let json = serde_json::to_string(&id).unwrap();
+        let restored: DeviceIdentity = serde_json::from_str(&json).unwrap();
+        assert_eq!(id.public_key_hex, restored.public_key_hex);
+        assert_eq!(id.key_fingerprint, restored.key_fingerprint);
+
+        let sig = restored.sign_bytes(b"hello-veyonix").unwrap();
+        assert!(
+            DeviceIdentity::verify_signature(&restored.public_key_hex, b"hello-veyonix", &sig)
+                .unwrap()
+        );
     }
 }

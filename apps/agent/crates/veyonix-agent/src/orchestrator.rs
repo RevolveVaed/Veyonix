@@ -1,30 +1,31 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{error, info, warn};
 
-use veyonix_config::AgentConfig;
-use veyonix_crypto::challenge::sign_hmac;
-use veyonix_storage::{namespaces, StorageEngine};
-use veyonix_network::ApiClient;
-use veyonix_policy::{PolicyStore, PolicySyncer, PolicySyncOutcome};
-use veyonix_enforcement::{EnforcementEngine, PolicyRule};
-use veyonix_websocket::{run_with_reconnect, ReconnectPolicy, MsgType, WireMessage};
 use veyonix_commands::dispatch;
+use veyonix_config::AgentConfig;
+use veyonix_crypto::DeviceIdentity;
+use veyonix_enforcement::{EnforcementEngine, PolicyRule};
 use veyonix_heartbeat::sender::HeartbeatSender;
-use veyonix_scheduler::registry::AgentScheduler;
-use veyonix_telemetry::{TelemetryQueue, TelemetryFlusher, SystemCollector};
+use veyonix_network::ApiClient;
+use veyonix_policy::{PolicyStore, PolicySyncOutcome, PolicySyncer};
+use veyonix_storage::{namespaces, StorageEngine};
+use veyonix_telemetry::{SystemCollector, TelemetryFlusher, TelemetryQueue};
+use veyonix_websocket::{run_with_reconnect, MsgType, ReconnectPolicy, WireMessage};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize)]
 struct DeviceCredentials {
     device_id: String,
-    device_secret: String,
     organization_id: String,
+    identity: DeviceIdentity,
 }
 
-/// Orchestrates the entire lifecycle of the agent background loops.
+/// Orchestrates the full lifecycle of the Veyonix endpoint agent using Ed25519
+/// identity, config-driven intervals, encrypted storage, and ACK-gated telemetry.
 pub struct AgentOrchestrator {
     config: AgentConfig,
     storage: Arc<StorageEngine>,
@@ -39,7 +40,10 @@ impl AgentOrchestrator {
         storage: Arc<StorageEngine>,
         engine: Arc<EnforcementEngine>,
     ) -> Result<Self> {
-        let api_client = Arc::new(ApiClient::new(&config.server.base_url)?);
+        let api_client = Arc::new(ApiClient::new_with_tls(
+            &config.server.base_url,
+            config.server.tls_verify,
+        )?);
         let policy_store = Arc::new(RwLock::new(PolicyStore::new()));
 
         Ok(Self {
@@ -51,18 +55,18 @@ impl AgentOrchestrator {
         })
     }
 
-    /// Run the enrollment, auth, initial sync, and spawn all background tasks.
     pub async fn run(self, mut shutdown_rx: broadcast::Receiver<()>) -> Result<()> {
-        // 1. Enrollment & Authentication
+        // 1. Ed25519 Enrollment & Challenge-Response Authentication
         let creds = self.ensure_enrollment_and_auth().await?;
         info!(
             device_id = %creds.device_id,
             org_id = %creds.organization_id,
-            "Agent authenticated successfully"
+            key_fingerprint = %creds.identity.key_fingerprint,
+            "Agent authenticated via Ed25519 challenge-response"
         );
 
         // 2. Policy Synchronization Setup
-        let token_lock = Arc::new(RwLock::new(Some(self.get_cached_token().await.unwrap_or_default())));
+        let token_lock = Arc::new(RwLock::new(self.get_cached_token().await));
         let mut policy_syncer = PolicySyncer::new(
             &creds.device_id,
             &self.config.server.base_url,
@@ -71,7 +75,8 @@ impl AgentOrchestrator {
 
         // 3. Initial Policy Sync and Application
         info!("Performing initial policy synchronization...");
-        self.sync_and_apply_policy(&creds.device_id, &mut policy_syncer).await?;
+        self.sync_and_apply_policy(&creds.device_id, &mut policy_syncer)
+            .await?;
 
         // 4. WebSocket Client Connection Loop
         let ws_api_url = self.config.server.ws_url.clone();
@@ -80,16 +85,10 @@ impl AgentOrchestrator {
 
         tokio::spawn(async move {
             info!(ws_url = %ws_api_url, "Starting background WebSocket task...");
-            run_with_reconnect(
-                ws_api_url,
-                ws_token,
-                ws_tx,
-                ReconnectPolicy::default(),
-            )
-            .await;
+            run_with_reconnect(ws_api_url, ws_token, ws_tx, ReconnectPolicy::default()).await;
         });
 
-        // 5. Spawn WebSocket Command Pump
+        // 5. WebSocket Event & Command Pump
         let device_id_clone = creds.device_id.clone();
         let store_clone = self.policy_store.clone();
         let engine_clone = self.engine.clone();
@@ -97,42 +96,36 @@ impl AgentOrchestrator {
         let token_lock_clone = token_lock.clone();
 
         tokio::spawn(async move {
-            let mut syncer = PolicySyncer::new(
-                &device_id_clone,
-                &config_url_clone,
-                token_lock_clone,
-            );
+            let mut syncer = PolicySyncer::new(&device_id_clone, &config_url_clone, token_lock_clone);
 
             while let Some(msg) = ws_rx.recv().await {
                 info!(msg_id = %msg.id, msg_type = ?msg.msg_type, "Received WebSocket message");
 
                 match msg.msg_type {
                     MsgType::PolicyInvalidated => {
-                        info!("Policy invalidation triggered via WebSocket");
                         let mut store_guard = store_clone.write().await;
                         match syncer.check_and_sync(&mut store_guard).await {
                             Ok(PolicySyncOutcome::Updated { new_hash }) => {
-                                info!(hash = %new_hash, "Policy updated successfully via WebSocket invalidation");
+                                info!(hash = %new_hash, "Policy updated via WebSocket invalidation");
                                 if let Some(policy) = store_guard.current() {
                                     let rules = map_policy_to_rules(policy);
-                                    engine_clone.apply_policy(&rules, &device_id_clone, policy.version).await;
+                                    engine_clone
+                                        .apply_policy(&rules, &device_id_clone, policy.version)
+                                        .await;
                                 }
                             }
-                            Ok(PolicySyncOutcome::UpToDate) => {
-                                info!("Policy already up to date");
-                            }
+                            Ok(PolicySyncOutcome::UpToDate) => info!("Policy already up to date"),
                             Ok(PolicySyncOutcome::Error(e)) => {
-                                error!(error = ?e, "Policy sync reported inner error");
+                                error!(error = ?e, "Policy sync reported error")
                             }
-                            Err(e) => {
-                                error!(error = %e, "Failed to sync policy following invalidation");
-                            }
+                            Err(e) => error!(error = %e, "Failed to sync policy"),
                         }
                     }
                     MsgType::Command => {
-                        if let Ok(cmd) = serde_json::from_value::<veyonix_commands::Command>(msg.payload) {
+                        if let Ok(cmd) =
+                            serde_json::from_value::<veyonix_commands::Command>(msg.payload)
+                        {
                             let result = dispatch(cmd).await;
-                            // Optionally send acknowledgement/result back to the backend
                             info!(outcome = ?result, "Command execution outcome");
                         }
                     }
@@ -141,81 +134,82 @@ impl AgentOrchestrator {
             }
         });
 
-        // 6. Setup Telemetry Queue & Flusher
+        // 6. Config-Driven Background Loops (no hardcoded cron schedules!)
         let telemetry_queue = Arc::new(TelemetryQueue::new(self.storage.clone()));
-        let telemetry_flusher = TelemetryFlusher::new(telemetry_queue.clone(), self.api_client.clone());
-
-        // 7. Setup Heartbeat Sender
+        let telemetry_flusher =
+            TelemetryFlusher::new(telemetry_queue.clone(), self.api_client.clone());
         let heartbeat_sender = HeartbeatSender::new(self.api_client.clone(), creds.device_id.clone());
 
-        // 8. Register and Start Cron Scheduler
-        let scheduler = AgentScheduler::new().await.context("failed to init scheduler")?;
+        let mut heartbeat_ticker =
+            tokio::time::interval(Duration::from_secs(self.config.heartbeat.interval_secs));
+        let mut collect_ticker =
+            tokio::time::interval(Duration::from_secs(self.config.telemetry.collect_interval_secs));
+        let mut flush_ticker =
+            tokio::time::interval(Duration::from_secs(self.config.telemetry.flush_interval_secs));
 
-        // Heartbeat Job (every 30s)
-        let heartbeat_sender_clone = heartbeat_sender.clone();
-        let store_clone = self.policy_store.clone();
-        scheduler.register_job("*/30 * * * * *", "heartbeat", move || {
-            let sender = heartbeat_sender_clone.clone();
-            let store = store_clone.clone();
-            tokio::spawn(async move {
-                let hash = {
-                    let guard = store.read().await;
-                    guard.current_hash().map(|h| h.to_string())
-                };
-                if let Err(e) = sender.send_ping("ONLINE", hash.as_deref()).await {
-                    warn!(error = %e, "Heartbeat ping failed");
+        info!(
+            heartbeat_secs = self.config.heartbeat.interval_secs,
+            collect_secs = self.config.telemetry.collect_interval_secs,
+            flush_secs = self.config.telemetry.flush_interval_secs,
+            "Starting config-driven background loops"
+        );
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    info!("Orchestrator shutting down cleanly...");
+                    break;
                 }
-            });
-        }).await.context("failed to register heartbeat job")?;
-
-        // Telemetry Collection Job (every 60s)
-        let telemetry_queue_clone = telemetry_queue.clone();
-        scheduler.register_job("0 * * * * *", "telemetry_collection", move || {
-            let queue = telemetry_queue_clone.clone();
-            let cpu_event = SystemCollector::collect_cpu();
-            let mem_event = SystemCollector::collect_memory();
-            if let Err(e) = queue.push(&cpu_event) {
-                error!(error = %e, "Failed to queue CPU telemetry");
-            }
-            if let Err(e) = queue.push(&mem_event) {
-                error!(error = %e, "Failed to queue memory telemetry");
-            }
-        }).await.context("failed to register telemetry collection job")?;
-
-        // Telemetry Flush Job (every 5 minutes / 300s)
-        // For development/MVP we can flush every 2 minutes ("0 */2 * * * *")
-        let telemetry_flusher_clone = telemetry_flusher;
-        scheduler.register_job("0 */2 * * * *", "telemetry_flush", move || {
-            let flusher = telemetry_flusher_clone.clone();
-            tokio::spawn(async move {
-                if let Err(e) = flusher.flush().await {
-                    error!(error = %e, "Telemetry flush failed");
+                _ = heartbeat_ticker.tick() => {
+                    let hash = {
+                        let guard = self.policy_store.read().await;
+                        guard.current_hash().map(|h| h.to_string())
+                    };
+                    if let Err(e) = heartbeat_sender.send_ping("ONLINE", hash.as_deref()).await {
+                        warn!(error = %e, "Heartbeat ping failed");
+                    }
                 }
-            });
-        }).await.context("failed to register telemetry flush job")?;
+                _ = collect_ticker.tick() => {
+                    let cpu_event = SystemCollector::collect_cpu();
+                    let mem_event = SystemCollector::collect_memory();
+                    if let Err(e) = telemetry_queue.push(&cpu_event) {
+                        error!(error = %e, "Failed to queue CPU telemetry");
+                    }
+                    if let Err(e) = telemetry_queue.push(&mem_event) {
+                        error!(error = %e, "Failed to queue memory telemetry");
+                    }
+                }
+                _ = flush_ticker.tick() => {
+                    if let Err(e) = telemetry_flusher.flush().await {
+                        warn!(error = %e, "Telemetry flush deferred — WAL preserved");
+                    }
+                }
+            }
+        }
 
-        info!("Starting agent background scheduler...");
-        scheduler.start().await.context("failed to start scheduler")?;
-
-        // 9. Block until shutdown signal is received
-        let _ = shutdown_rx.recv().await;
-        info!("Orchestrator shutting down...");
         Ok(())
     }
 
-    /// Retrieve existing credentials or perform enrollment + auth.
     async fn ensure_enrollment_and_auth(&self) -> Result<DeviceCredentials> {
-        if let Some(creds) = self.storage.get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials")? {
-            // Credentials exist; authenticate to get a fresh token.
+        if let Some(creds) = self
+            .storage
+            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")?
+        {
             let token = self.authenticate(&creds).await?;
             self.api_client.set_token(token);
             Ok(creds)
         } else {
-            // Credentials not found; enroll and authenticate.
-            info!("Device credentials not found. Initiating enrollment...");
-            let enroll_token = self.config.enrollment.token.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("Enrollment token missing from configuration")
-            })?;
+            info!("Device Ed25519 identity not found. Generating keypair and enrolling...");
+            let enroll_token = self
+                .config
+                .enrollment
+                .token
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Enrollment token missing from configuration"))?;
+
+            let identity =
+                DeviceIdentity::generate().context("failed to generate Ed25519 identity")?;
 
             let hostname = sysinfo::System::host_name()
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
@@ -225,22 +219,32 @@ impl AgentOrchestrator {
             let arch = std::env::consts::ARCH.to_string();
             let agent_version = env!("CARGO_PKG_VERSION");
 
-            let response = self.api_client.enroll(
-                enroll_token,
-                &hostname,
-                &os,
-                &arch,
-                agent_version,
-            ).await.context("enrollment request failed")?;
+            let response = self
+                .api_client
+                .enroll(
+                    enroll_token,
+                    &hostname,
+                    &os,
+                    &arch,
+                    agent_version,
+                    &identity.public_key_hex,
+                )
+                .await
+                .context("Ed25519 enrollment request failed")?;
 
             let creds = DeviceCredentials {
                 device_id: response.device_id,
-                device_secret: response.device_secret,
                 organization_id: response.organization_id,
+                identity,
             };
 
-            self.storage.set_json(namespaces::IDENTITY, "credentials", &creds)?;
-            info!(device_id = %creds.device_id, "Device enrolled and credentials saved");
+            self.storage
+                .set_json(namespaces::IDENTITY, "credentials_ed25519", &creds)?;
+            info!(
+                device_id = %creds.device_id,
+                key_fingerprint = %creds.identity.key_fingerprint,
+                "Device enrolled with Ed25519 identity"
+            );
 
             let token = self.authenticate(&creds).await?;
             self.api_client.set_token(token);
@@ -248,33 +252,39 @@ impl AgentOrchestrator {
         }
     }
 
-    /// Authenticates via HMAC challenge response.
+    /// Zero-trust Ed25519 challenge-response authentication (no shared secrets).
     async fn authenticate(&self, creds: &DeviceCredentials) -> Result<String> {
-        info!(device_id = %creds.device_id, "Requesting auth challenge...");
-        let challenge = self.api_client.auth_challenge(&creds.device_id)
-            .await.context("auth challenge request failed")?.challenge;
+        info!(device_id = %creds.device_id, "Requesting Ed25519 auth challenge...");
+        let challenge = self
+            .api_client
+            .auth_challenge(&creds.device_id)
+            .await
+            .context("auth challenge request failed")?;
 
-        let signature = sign_hmac(creds.device_secret.as_bytes(), challenge.as_bytes())
-            .context("failed to compute challenge signature")?;
+        let signature = creds
+            .identity
+            .sign_auth_challenge(&creds.device_id, &challenge.challenge_id, &challenge.nonce)
+            .context("failed to sign Ed25519 auth challenge")?;
 
-        info!("Verifying challenge signature...");
-        let response = self.api_client.auth_verify(&creds.device_id, &signature)
-            .await.context("auth verification failed")?;
+        let response = self
+            .api_client
+            .auth_verify(&creds.device_id, &challenge.challenge_id, &signature)
+            .await
+            .context("Ed25519 auth verification failed")?;
 
-        // Cache the token locally in memory / storage
-        self.storage.set(namespaces::IDENTITY, "token", response.token.as_bytes())?;
-        Ok(response.token)
+        self.storage
+            .set(namespaces::IDENTITY, "token", response.access_token.as_bytes())?;
+        Ok(response.access_token)
     }
 
-    /// Get current cached token.
     async fn get_cached_token(&self) -> Option<String> {
-        self.storage.get(namespaces::IDENTITY, "token")
+        self.storage
+            .get(namespaces::IDENTITY, "token")
             .ok()
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     }
 
-    /// Synchronize the policy and apply rules.
     async fn sync_and_apply_policy(&self, device_id: &str, syncer: &mut PolicySyncer) -> Result<()> {
         let mut store_guard = self.policy_store.write().await;
         match syncer.check_and_sync(&mut store_guard).await {
@@ -293,31 +303,22 @@ impl AgentOrchestrator {
                 }
             }
             Ok(PolicySyncOutcome::Error(e)) => {
-                warn!(error = ?e, "Policy sync reported inner error — using cached values if available");
-                if let Some(policy) = store_guard.current() {
-                    let rules = map_policy_to_rules(policy);
-                    self.engine.apply_policy(&rules, device_id, policy.version).await;
-                }
+                warn!(error = ?e, "Policy sync reported error — retaining cached enforcement");
             }
             Err(e) => {
-                warn!(error = %e, "Initial policy sync failed — using cached values if available");
-                if let Some(policy) = store_guard.current() {
-                    let rules = map_policy_to_rules(policy);
-                    self.engine.apply_policy(&rules, device_id, policy.version).await;
-                }
+                warn!(error = %e, "Initial policy sync failed — retaining cached enforcement");
             }
         }
         Ok(())
     }
 }
 
-/// Helper to map EffectivePolicy.configuration key-values to Enforcement PolicyRules.
 fn map_policy_to_rules(policy: &veyonix_policy::EffectivePolicy) -> Vec<PolicyRule> {
     let mut rules = Vec::new();
     if let Some(obj) = policy.configuration.as_object() {
         for (module_name, payload) in obj {
             rules.push(PolicyRule {
-                id: format!("{}-rule", module_name),
+                id: format!("{module_name}-rule"),
                 module: module_name.clone(),
                 payload: payload.clone(),
                 enabled: true,

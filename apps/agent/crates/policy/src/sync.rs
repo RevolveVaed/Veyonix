@@ -94,11 +94,25 @@ impl PolicySyncer {
                 Ok(PolicySyncOutcome::UpToDate)
             }
             200 => {
-                let body: serde_json::Value = response.json().await.map_err(|e| {
+                let raw_body: serde_json::Value = response.json().await.map_err(|e| {
                     PolicyError::SyncFailed(format!("failed to parse policy response body: {e}"))
                 })?;
 
-                let (_policy, new_hash) = store.load_from_json(body).map_err(|e| {
+                // Unwrap canonical `{ success: true, data: { version, modules } }` envelope if present
+                let normalized = if let Some(data) = raw_body.get("data") {
+                    if data.get("modules").is_some() {
+                        serde_json::json!({
+                            "version": data.get("version").cloned().unwrap_or(serde_json::json!(0)),
+                            "configuration": data.get("modules").cloned().unwrap_or(serde_json::json!({}))
+                        })
+                    } else {
+                        data.clone()
+                    }
+                } else {
+                    raw_body
+                };
+
+                let (_policy, new_hash) = store.load_from_json(normalized).map_err(|e| {
                     PolicyError::SyncFailed(format!("failed to load policy into store: {e}"))
                 })?;
 

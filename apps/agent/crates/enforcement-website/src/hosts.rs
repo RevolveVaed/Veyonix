@@ -15,6 +15,7 @@ const MANAGED_END: &str = "# --- VEYONIX-MANAGED END ---";
 
 /// Return the platform-specific path to the OS hosts file.
 pub fn hosts_path() -> PathBuf {
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Ok(test_path) = std::env::var("VEYONIX_TEST_HOSTS_PATH") {
         return PathBuf::from(test_path);
     }

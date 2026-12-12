@@ -1,18 +1,20 @@
 //! `veyonix-crypto` — cryptographic primitives for the Veyonix agent.
 //!
 //! Provides:
-//! - P-256 device identity key generation
-//! - HMAC-SHA256 challenge signing
+//! - Ed25519 device identity key generation, signing & verification
+//! - Windows DPAPI (and restricted Unix envelope) secret protection
 //! - HKDF-SHA256 key derivation
 //! - AES-256-GCM authenticated encryption / decryption
 
 pub mod aead;
 pub mod challenge;
+pub mod dpapi;
 pub mod identity;
 pub mod storage_key;
 
 pub use aead::{decrypt, encrypt};
 pub use challenge::sign_hmac;
+pub use dpapi::{protect_secret, read_protected_file, unprotect_secret, write_protected_file};
 pub use identity::{generate, DeviceIdentity};
 pub use storage_key::derive_key;
 
@@ -23,6 +25,9 @@ use thiserror::Error;
 pub enum CryptoError {
     #[error("key generation failed: {0}")]
     KeyGeneration(String),
+
+    #[error("Ed25519 signing failed: {0}")]
+    SigningError(String),
 
     #[error("HMAC signing failed: {0}")]
     HmacError(String),

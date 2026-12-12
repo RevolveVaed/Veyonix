@@ -1,15 +1,15 @@
 # Veyonix Agent — Default Configuration
-# All values here are the lowest-priority defaults.
-# Override via a user config file or VEYONIX_* environment variables.
+# Override via a user config file or VEYONIX_* environment variables
+# (e.g. VEYONIX_SERVER__BASE_URL, VEYONIX_SERVER__WS_URL, VEYONIX_STORAGE__DATA_DIR).
 
 [server]
-base_url       = "https://api.veyonix.io"
-ws_url         = "wss://api.veyonix.io/ws"
+base_url       = "http://127.0.0.1:3000"
+ws_url         = "ws://127.0.0.1:3000/ws/v1/agent"
 tls_verify     = true
 
 [logging]
 level            = "info"
-log_dir          = "/var/log/veyonix"
+log_dir          = ""
 max_file_size_mb = 100
 json_output      = false
 
@@ -21,7 +21,7 @@ max_retries = 5
 interval_secs = 30
 
 [policy]
-sync_interval_secs  = 60
+sync_interval_secs  = 300
 max_versions_cached = 5
 
 [telemetry]
@@ -30,4 +30,4 @@ max_queue_size        = 10000
 collect_interval_secs = 10
 
 [storage]
-data_dir = "/var/lib/veyonix"
+data_dir = ""

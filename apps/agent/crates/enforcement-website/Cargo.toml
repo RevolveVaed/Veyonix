@@ -3,6 +3,9 @@ name = "veyonix-enforcement-website"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+test-hooks = []
+
 [dependencies]
 tokio.workspace = true
 serde.workspace = true

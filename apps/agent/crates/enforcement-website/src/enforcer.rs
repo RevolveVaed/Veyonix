@@ -11,6 +11,32 @@ use veyonix_enforcement::{
 use crate::hosts::{hosts_path, read_unmanaged, write_with_block};
 use crate::rule::WebsiteFilterRule;
 
+/// Strictly validate an RFC 1123 hostname before writing to the OS hosts file.
+/// Prevents newline injection, whitespace splitting, comment injection, and malformed entries.
+pub fn is_valid_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || !domain.contains('.') {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Enforcer that blocks domains by injecting `0.0.0.0` entries into the OS
 /// hosts file.
 pub struct WebsiteFilterEnforcer;
@@ -42,11 +68,13 @@ impl Enforcer for WebsiteFilterEnforcer {
                 Ok(wf_rule) => {
                     for domain in &wf_rule.domains {
                         let d = domain.trim().to_lowercase();
-                        if !d.is_empty() {
-                            domains.insert(d.clone());
-                            if wf_rule.also_block_www && !d.starts_with("www.") {
-                                domains.insert(format!("www.{}", d));
-                            }
+                        if !is_valid_domain(&d) {
+                            warn!(domain = %domain, rule_id = %rule.id, "rejecting invalid domain in website_filter rule");
+                            continue;
+                        }
+                        domains.insert(d.clone());
+                        if wf_rule.also_block_www && !d.starts_with("www.") {
+                            domains.insert(format!("www.{}", d));
                         }
                     }
                 }
@@ -108,5 +136,24 @@ impl Enforcer for WebsiteFilterEnforcer {
         write_with_block(&path, &before, &[], &after)?;
         tracing::info!("website filter: hosts file block removed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_rfc1123_domains_and_blocks_hosts_injection() {
+        assert!(is_valid_domain("youtube.com"));
+        assert!(is_valid_domain("sub-domain.example.co.uk"));
+
+        // Reject newline/hosts-file injections, comments, whitespace, and malformed labels
+        assert!(!is_valid_domain("evil.com\n127.0.0.1 bank.com"));
+        assert!(!is_valid_domain("evil.com 127.0.0.1"));
+        assert!(!is_valid_domain("#comment.com"));
+        assert!(!is_valid_domain("-bad.com"));
+        assert!(!is_valid_domain("localhost"));
+        assert!(!is_valid_domain(""));
     }
 }

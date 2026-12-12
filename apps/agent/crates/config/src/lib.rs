@@ -154,6 +154,34 @@ pub struct AgentConfig {
 /// # Errors
 ///
 /// Returns [`ConfigError`] when the config cannot be parsed or validation fails.
+/// Return OS-appropriate default data directory when `storage.data_dir` is empty.
+pub fn default_data_dir() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        format!("{root}\\Veyonix\\data")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("VEYONIX_DATA_DIR").unwrap_or_else(|_| "/var/lib/veyonix".to_string())
+    }
+}
+
+/// Return OS-appropriate default log directory when `logging.log_dir` is empty.
+pub fn default_log_dir() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        format!("{root}\\Veyonix\\logs")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("VEYONIX_LOG_DIR").unwrap_or_else(|_| "/var/log/veyonix".to_string())
+    }
+}
+
+const EMBEDDED_DEFAULT_TOML: &str = include_str!("../../../config/agent.default.toml");
+
 pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
     // Resolve the default-config path relative to the running binary.
     let default_path = {
@@ -180,30 +208,50 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
     debug!(path = %default_path.display(), "loading default configuration");
 
     let mut builder = Config::builder()
-        // 1. Defaults
-        .add_source(File::from(default_path).required(false))
-        // 3. Env vars (always applied last so they take highest precedence)
-        .add_source(
-            Environment::with_prefix("VEYONIX")
-                .separator("__")
-                .try_parsing(true),
-        );
+        // 0. Compiled-in fallback defaults so standalone binaries always boot cleanly
+        .add_source(config::File::from_str(
+            EMBEDDED_DEFAULT_TOML,
+            config::FileFormat::Toml,
+        ))
+        // 1. On-disk default config (if present next to binary)
+        .add_source(File::from(default_path).required(false));
 
     // 2. Optional user-supplied config file
     if let Some(path) = config_path {
         debug!(path = %path.display(), "layering user configuration file");
         builder = builder.add_source(File::from(path).required(true));
-        // Re-add env source so it remains the highest priority layer.
-        builder = builder.add_source(
-            Environment::with_prefix("VEYONIX")
-                .separator("__")
-                .try_parsing(true),
-        );
     }
 
+    // 3. Environment variables always applied last (highest precedence)
+    builder = builder.add_source(
+        Environment::with_prefix("VEYONIX")
+            .separator("__")
+            .try_parsing(true),
+    );
+
     let raw = builder.build()?;
-    let cfg: AgentConfig = raw.try_deserialize()?;
+    let mut cfg: AgentConfig = raw.try_deserialize()?;
+    if cfg.storage.data_dir.trim().is_empty() {
+        cfg.storage.data_dir = default_data_dir();
+    }
+    if cfg.logging.log_dir.trim().is_empty() {
+        cfg.logging.log_dir = default_log_dir();
+    }
     cfg.validate()?;
 
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_embedded_defaults_with_os_paths() {
+        let cfg = load(None).expect("embedded default config must load and validate");
+        assert!(!cfg.storage.data_dir.is_empty());
+        assert!(!cfg.logging.log_dir.is_empty());
+        assert!(cfg.server.base_url.starts_with("http"));
+        assert!(cfg.server.ws_url.starts_with("ws"));
+    }
 }

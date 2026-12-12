@@ -78,7 +78,10 @@ impl PolicyStore {
             self.versions.len()
         );
 
-        let policy = compile(&self.versions);
+        // Compile strictly from the latest authoritative snapshot so deleted policy
+        // keys are never resurrected from older history versions.
+        let latest_slice = std::slice::from_ref(self.versions.last().unwrap());
+        let policy = compile(latest_slice);
         let hash = policy.hash.clone();
 
         info!(
@@ -120,7 +123,10 @@ impl PolicyStore {
             "rolling back policy to previous version"
         );
 
-        let policy = compile(&self.versions);
+        // Compile strictly from the latest authoritative snapshot so deleted policy
+        // keys are never resurrected from older history versions.
+        let latest_slice = std::slice::from_ref(self.versions.last().unwrap());
+        let policy = compile(latest_slice);
         let hash = policy.hash.clone();
 
         info!(
@@ -208,6 +214,18 @@ mod tests {
         store.load_from_json(valid_payload(1, "k", json!("v"))).unwrap();
         let err = store.rollback().unwrap_err();
         assert!(matches!(err, PolicyError::RollbackFailed(_)));
+    }
+
+    #[test]
+    fn newer_snapshot_replaces_deleted_keys_without_resurrecting_older_history() {
+        let mut store = PolicyStore::new();
+        store.load_from_json(valid_payload(1, "legacyKey", json!(true))).unwrap();
+        store.load_from_json(valid_payload(2, "newKey", json!("active"))).unwrap();
+
+        let current = store.current().unwrap();
+        assert_eq!(current.version, 2);
+        assert!(current.configuration.get("legacyKey").is_none());
+        assert_eq!(current.configuration["newKey"], json!("active"));
     }
 
     #[test]

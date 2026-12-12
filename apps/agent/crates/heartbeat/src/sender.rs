@@ -1,8 +1,11 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 use tracing::debug;
-use sysinfo::{System, Disks};
-use veyonix_network::{ApiClient, NetworkError, models::HeartbeatRequest};
+use sysinfo::{Disks, System};
+use veyonix_network::{
+    models::{HeartbeatMetrics, HeartbeatRequest},
+    ApiClient, NetworkError,
+};
 
 #[derive(Debug, Error)]
 pub enum HeartbeatError {
@@ -29,40 +32,38 @@ impl HeartbeatSender {
 
     pub async fn send_ping(
         &self,
-        _status: &str,
-        _policy_hash: Option<&str>,
+        status: &str,
+        policy_hash: Option<&str>,
     ) -> Result<(), HeartbeatError> {
-        // Collect real system stats
         let sys_mutex = get_system();
-        let (cpu, mem, procs) = if let Ok(mut sys) = sys_mutex.lock() {
+        let (cpu, mem_used, mem_total) = if let Ok(mut sys) = sys_mutex.lock() {
             sys.refresh_all();
             let cpu = Some(sys.global_cpu_usage());
-            let mem = Some((sys.used_memory() as f64) / 1024.0 / 1024.0);
-            let procs = Some(sys.processes()
-                .values()
-                .map(|p| p.name().to_string_lossy().to_string())
-                .collect::<Vec<String>>());
-            (cpu, mem, procs)
+            let mem_used = Some((sys.used_memory() as f64) / 1024.0 / 1024.0);
+            let mem_total = Some((sys.total_memory() as f64) / 1024.0 / 1024.0);
+            (cpu, mem_used, mem_total)
         } else {
             (None, None, None)
         };
 
-        // Collect free disk space
         let disks = Disks::new_with_refreshed_list();
         let free_bytes: u64 = disks.iter().map(|d| d.available_space()).sum();
         let disk_free = Some((free_bytes as f64) / 1024.0 / 1024.0 / 1024.0);
 
         let body = HeartbeatRequest {
-            cpu_percent: cpu,
-            memory_mb: mem,
-            disk_free_gb: disk_free,
-            active_processes: procs,
+            agent_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            policy_hash: policy_hash.map(str::to_string),
+            status: Some(status.to_string()),
+            uptime_secs: Some(System::uptime()),
+            metrics: Some(HeartbeatMetrics {
+                cpu_percent: cpu,
+                memory_used_mb: mem_used,
+                memory_total_mb: mem_total,
+                disk_free_gb: disk_free,
+            }),
         };
 
-        self.api
-            .heartbeat(&body)
-            .await?;
-        
+        self.api.heartbeat(&body).await?;
         debug!(device_id = %self.device_id, "Heartbeat sent successfully with real system stats");
         Ok(())
     }
