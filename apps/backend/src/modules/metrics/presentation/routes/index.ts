@@ -27,8 +27,8 @@ export async function metricsRoutes(
       schema: {
         tags: ['System'],
         summary: 'Prometheus metrics',
-        description: 'Exposes Prometheus-compatible metrics for authorized operators/scrapers.',
-        produces: ['text/plain'],
+        description:
+          'Exposes Prometheus-compatible metrics (text/plain; version=0.0.4; charset=utf-8) for authorized operators/scrapers.',
       },
     },
     async (_request, reply) => {

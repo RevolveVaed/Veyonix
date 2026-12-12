@@ -93,6 +93,13 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
               timestamp: { type: 'string' },
             },
           },
+          503: {
+            type: 'object',
+            properties: {
+              status: { type: 'string' },
+              timestamp: { type: 'string' },
+            },
+          },
         },
       },
     },
@@ -104,7 +111,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       } catch {
         await reply.status(503).send({ status: 'starting', timestamp: new Date().toISOString() });
       }
-    }
+    },
   );
 
   // Overall health summary

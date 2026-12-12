@@ -30,8 +30,9 @@ const envSchema = z.object({
   JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
 
-  // CORS
+  // CORS & Proxy Trust
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
+  TRUST_PROXY: z.string().optional(),
 
   // Rate Limiting
   RATE_LIMIT_MAX: z.coerce.number().int().default(100),

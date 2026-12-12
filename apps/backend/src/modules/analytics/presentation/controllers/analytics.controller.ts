@@ -2,12 +2,16 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 
 import { LogTelemetryHandler } from '../../application/commands/LogTelemetry.handler';
-import { logTelemetrySchema } from '../../application/commands/LogTelemetry.command';
+import {
+  logTelemetrySchema,
+  MAX_TELEMETRY_BATCH_SIZE,
+} from '../../application/commands/LogTelemetry.command';
+import { AppError } from '@shared/errors/AppError';
 import type { AnalyticsRepository } from '../../domain/repositories/analytics.repository';
 import type { IDeviceRepository } from '@modules/devices/infrastructure/repositories/PrismaDeviceRepository';
 import { DeviceNotFoundError } from '@modules/devices/domain/errors/DeviceDomainError';
 import type { IRoleRepository } from '@modules/identity/domain/repositories/IRoleRepository';
-import { ok, noContent } from '@shared/response/envelope';
+import { ok } from '@shared/response/envelope';
 import { ForbiddenError, UnauthorizedError } from '@shared/errors/DomainError';
 
 const DeviceActivityParamsSchema = z.object({ deviceId: z.string().uuid() });
@@ -39,10 +43,23 @@ export class AnalyticsController {
       throw new UnauthorizedError('Agent authentication required.');
     }
 
+    // Pre-Zod length guard (mitigates CVE-2023-54404 before Zod $ZodArray iterates elements)
+    const rawBody = request.body as { visits?: unknown; appUsages?: unknown } | null | undefined;
+    if (
+      (Array.isArray(rawBody?.visits) && rawBody.visits.length > MAX_TELEMETRY_BATCH_SIZE) ||
+      (Array.isArray(rawBody?.appUsages) && rawBody.appUsages.length > MAX_TELEMETRY_BATCH_SIZE)
+    ) {
+      throw new AppError({
+        code: 'VALIDATION_ERROR',
+        message: `Telemetry batch size must not exceed ${MAX_TELEMETRY_BATCH_SIZE} items per collection.`,
+        statusCode: 422,
+      });
+    }
+
     const command = logTelemetrySchema.parse(request.body);
     await this.logTelemetryHandler.handle(device.id, device.organizationId, command);
 
-    await reply.status(204).send(noContent());
+    await reply.status(204).send();
   }
 
   async getDeviceActivity(request: FastifyRequest, reply: FastifyReply): Promise<void> {

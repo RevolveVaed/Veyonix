@@ -91,6 +91,71 @@ export function errorHandler(
     return;
   }
 
+  // ── Prisma Known Request Errors (P2002, P2025, P2003) ─────────────
+  const prismaError = asPrismaKnownRequestError(error);
+  if (prismaError) {
+    if (prismaError.code === 'P2002') {
+      request.log.warn(
+        { err: error, requestId, prismaCode: 'P2002' },
+        'Unique constraint conflict',
+      );
+      void reply.status(409).send({
+        success: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'A resource with the provided unique identifier already exists.',
+        },
+        type: `${baseUrl}/conflict`,
+        title: 'Conflict',
+        status: 409,
+        detail: 'A resource with the provided unique identifier already exists.',
+        instance: request.url,
+        requestId,
+      });
+      return;
+    }
+    if (prismaError.code === 'P2025') {
+      request.log.warn(
+        { err: error, requestId, prismaCode: 'P2025' },
+        'Requested record not found',
+      );
+      void reply.status(404).send({
+        success: false,
+        error: {
+          code: 'NOT_FOUND',
+          message: 'The requested resource was not found.',
+        },
+        type: `${baseUrl}/not-found`,
+        title: 'Not Found',
+        status: 404,
+        detail: 'The requested resource was not found.',
+        instance: request.url,
+        requestId,
+      });
+      return;
+    }
+    if (prismaError.code === 'P2003') {
+      request.log.warn(
+        { err: error, requestId, prismaCode: 'P2003' },
+        'Foreign key constraint violation',
+      );
+      void reply.status(400).send({
+        success: false,
+        error: {
+          code: 'INVALID_REFERENCE',
+          message: 'A referenced resource does not exist or is invalid.',
+        },
+        type: `${baseUrl}/invalid-reference`,
+        title: 'Bad Request',
+        status: 400,
+        detail: 'A referenced resource does not exist or is invalid.',
+        instance: request.url,
+        requestId,
+      });
+      return;
+    }
+  }
+
   // ── Fail-Closed Infrastructure Availability Errors (Redis/Store outage) ──
   if (isRedisConnectivityError(error)) {
     request.log.error(
@@ -114,30 +179,40 @@ export function errorHandler(
   }
 
   // ── Unexpected errors (500) ──────────────────────────────────────
-  request.log.error(
-    { err: error, requestId, stack: error.stack },
-    'Unhandled error',
-  );
+  const hideInternalDetails = env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
+  request.log.error({ err: error, requestId, stack: error.stack }, 'Unhandled error');
   void reply.status(500).send({
     success: false,
     error: {
       code: 'INTERNAL_SERVER_ERROR',
-      message:
-        env.NODE_ENV === 'production'
-          ? 'An unexpected error occurred. Our team has been notified.'
-          : error.message,
+      message: hideInternalDetails
+        ? 'An unexpected error occurred. Our team has been notified.'
+        : error.message,
     },
     type: `${baseUrl}/internal-server-error`,
     title: 'Internal Server Error',
     status: 500,
-    detail:
-      env.NODE_ENV === 'production'
-        ? 'An unexpected error occurred. Our team has been notified.'
-        : error.message,
+    detail: hideInternalDetails
+      ? 'An unexpected error occurred. Our team has been notified.'
+      : error.message,
     instance: request.url,
     requestId,
-    ...(env.NODE_ENV !== 'production' && { stack: error.stack }),
+    ...(!hideInternalDetails && { stack: error.stack }),
   });
+}
+
+function asPrismaKnownRequestError(error: unknown): { code: string; name: string } | null {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string' &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'PrismaClientKnownRequestError'
+  ) {
+    return error as { code: string; name: string };
+  }
+  return null;
 }
 
 function isZodError(error: unknown): error is ZodError {

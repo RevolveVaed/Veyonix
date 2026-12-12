@@ -36,10 +36,15 @@ const connection: ConnectionOptions = buildBullMqConnection();
 
 // ── Queue factory ──────────────────────────────────────────────
 function createQueue<T = unknown>(name: string): Queue<T> {
-  return new Queue<T>(name, {
+  const queue = new Queue<T>(name, {
     connection,
     defaultJobOptions: queueConfig.defaultJobOptions,
   });
+  // Attach error listener so transient Redis disconnects do not trigger unhandled error noise
+  queue.on('error', () => {
+    // Redis availability is actively monitored by health probes and fail-closed middleware
+  });
+  return queue;
 }
 
 // ── Queue instances (Singletons) ──────────────────────────────
@@ -51,6 +56,93 @@ export const reportsQueue = createQueue(QueueNames.REPORTS);
 export const cleanupQueue = createQueue(QueueNames.CLEANUP);
 export const policySyncQueue = createQueue(QueueNames.POLICY_SYNC);
 export const webhooksQueue = createQueue(QueueNames.WEBHOOKS);
+
+/**
+ * Authoritative list of all BullMQ Queue producer instances owned by this module.
+ *
+ * NOTE: Independently instantiated BullMQ `Worker` instances (e.g.,
+ * `startCommandDispatcherWorker` in `src/websocket/workers/command-dispatcher.worker.ts`)
+ * own separate blocking Redis connections and MUST be closed by their owning
+ * worker runtime (`await worker.close()`), NOT assumed closed by `closeAllQueues()`.
+ */
+const MANAGED_QUEUES: readonly Queue[] = [
+  analyticsQueue,
+  emailQueue,
+  notificationsQueue,
+  agentQueue,
+  reportsQueue,
+  cleanupQueue,
+  policySyncQueue,
+  webhooksQueue,
+];
+
+export interface QueueCloseFailure {
+  queue: string;
+  error: Error;
+}
+
+export interface QueueShutdownReport {
+  closedCount: number;
+  failures: QueueCloseFailure[];
+  alreadyClosed: boolean;
+}
+
+let queuesClosed = false;
+let activeClosePromise: Promise<QueueShutdownReport> | null = null;
+
+export function getManagedQueueNames(): readonly string[] {
+  return MANAGED_QUEUES.map((q) => q.name);
+}
+
+export function isQueuesClosed(): boolean {
+  return queuesClosed;
+}
+
+/**
+ * Explicitly closes all 8 managed BullMQ Queue connections.
+ *
+ * - Idempotent: repeated calls after completion return immediately without error.
+ * - Concurrency-safe: concurrent callers share the in-flight shutdown promise.
+ * - Fault-tolerant: attempts to close EVERY queue via `Promise.allSettled`,
+ *   aggregating any failures rather than aborting remaining queue closes.
+ */
+export async function closeAllQueues(): Promise<QueueShutdownReport> {
+  if (queuesClosed) {
+    return { closedCount: 0, failures: [], alreadyClosed: true };
+  }
+  if (activeClosePromise) {
+    return activeClosePromise;
+  }
+
+  activeClosePromise = (async (): Promise<QueueShutdownReport> => {
+    const results = await Promise.allSettled(
+      MANAGED_QUEUES.map(async (queue) => {
+        await queue.close();
+        return queue.name;
+      }),
+    );
+
+    const failures: QueueCloseFailure[] = [];
+    let closedCount = 0;
+
+    results.forEach((result, idx) => {
+      const queueName = MANAGED_QUEUES[idx]?.name ?? `unknown-${idx}`;
+      if (result.status === 'fulfilled') {
+        closedCount += 1;
+      } else {
+        const err =
+          result.reason instanceof Error ? result.reason : new Error(String(result.reason));
+        failures.push({ queue: queueName, error: err });
+      }
+    });
+
+    queuesClosed = true;
+    activeClosePromise = null;
+    return { closedCount, failures, alreadyClosed: false };
+  })();
+
+  return activeClosePromise;
+}
 
 // ── Queue job types ───────────────────────────────────────────
 export interface EmailJobData {

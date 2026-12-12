@@ -1,17 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import {
-  createContainer,
-  InjectionMode,
-  asValue,
-  asClass,
-  asFunction,
-  aliasTo,
-} from 'awilix';
+import { createContainer, InjectionMode, asValue, asClass, asFunction, aliasTo } from 'awilix';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
 
 import { env } from '@config/index';
 import { redisUrl, redisConfig } from '@config/redis';
+import { closeAllQueues } from '@/queues';
 
 // Shared Infrastructure
 import { LocalStorageAdapter } from '@shared/storage/local-storage.adapter';
@@ -91,10 +85,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
 
   // ── Infrastructure ────────────────────────────────────────────────────
   const prisma = new PrismaClient({
-    log:
-      env.NODE_ENV === 'development'
-        ? ['query', 'info', 'warn', 'error']
-        : ['warn', 'error'],
+    log: env.NODE_ENV === 'development' ? ['query', 'info', 'warn', 'error'] : ['warn', 'error'],
   });
 
   await prisma.$connect();
@@ -204,16 +195,66 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   // Attach container to Fastify instance for request access
   app.decorate('container', container);
 
+  // Pre-decorate per-request DI container slot (avoids V8 hidden-class deopt)
+  app.decorateRequest('container', null as unknown as ReturnType<typeof createContainer>);
+
   // Make container scoped per request
   app.addHook('onRequest', (request, _reply, done) => {
     request.container = container.createScope();
     done();
   });
 
-  // Cleanup on close
+  // Idempotent per-request DI scope disposal helper
+  const disposeRequestScope = async (request: import('fastify').FastifyRequest): Promise<void> => {
+    const scope = request.container;
+    if (scope) {
+      request.container = null as unknown as ReturnType<typeof createContainer>;
+      await scope.dispose();
+    }
+  };
+
+  // Dispose per-request DI scope after the response lifecycle completes OR on premature client abort
+  app.addHook('onResponse', async (request) => {
+    await disposeRequestScope(request);
+  });
+  app.addHook('onRequestAbort', async (request) => {
+    await disposeRequestScope(request);
+  });
+
+  // Cleanup all application-owned resources on close (BullMQ queues → Prisma → Redis)
   app.addHook('onClose', async () => {
+    const queueReport = await closeAllQueues();
+    if (queueReport.failures.length > 0) {
+      app.log.error(
+        {
+          closedCount: queueReport.closedCount,
+          failures: queueReport.failures.map((f) => ({
+            queue: f.queue,
+            message: f.error.message,
+          })),
+        },
+        'One or more BullMQ queues reported errors during shutdown',
+      );
+    } else if (!queueReport.alreadyClosed) {
+      app.log.info({ closedCount: queueReport.closedCount }, 'BullMQ queues closed');
+    }
+
     await prisma.$disconnect();
     app.log.info('PostgreSQL disconnected');
+
+    if (redis.status === 'ready' || redis.status === 'connect') {
+      try {
+        await Promise.race([
+          redis.quit(),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 2000);
+            t.unref();
+          }),
+        ]);
+      } catch {
+        // Fallback to immediate disconnect below
+      }
+    }
     redis.disconnect();
     app.log.info('Redis disconnected');
   });

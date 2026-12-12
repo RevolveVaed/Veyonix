@@ -23,7 +23,8 @@ Authorization: Bearer <access_token>
 
 ### Rate Limiting
 - **Global**: 100 requests / 60s per IP
-- **Auth endpoints**: 10 requests / 60s per IP
+- **Auth endpoints**: 10 requests / 15m per IP
+- **Agent enrollment/auth**: 5 requests / 60s per IP
 
 ### Error Format (RFC 7807)
 All errors follow the Problem Details format:
@@ -50,9 +51,8 @@ All errors follow the Problem Details format:
     },
     servers: [
       {
-        url: `${env.APP_BASE_URL}/api/v1`,
-        description:
-          env.NODE_ENV === 'production' ? 'Production' : 'Development',
+        url: env.APP_BASE_URL,
+        description: env.NODE_ENV === 'production' ? 'Production' : 'Development',
       },
     ],
     components: {
@@ -61,6 +61,12 @@ All errors follow the Problem Details format:
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'JWT',
+        },
+        AgentAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+          description: 'Short-lived device agent JWT obtained from POST /api/v1/agent/auth',
         },
         ApiKeyAuth: {
           type: 'apiKey',

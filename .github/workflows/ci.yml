@@ -105,7 +105,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U veyonix -d veyonix_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -149,10 +149,30 @@ jobs:
         env:
           NODE_ENV: test
           DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          TEST_DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
           REDIS_URL: 'redis://localhost:6379'
           JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
           JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
           JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+
+      - name: Build shared packages & backend for compiled-server E2E
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+          pnpm backend:build
+
+      - name: Run E2E tests (PostgreSQL 17 + Redis 7)
+        run: pnpm --filter=@veyonix/backend test:e2e
+        env:
+          NODE_ENV: test
+          LOG_LEVEL: error
+          DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          TEST_DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          REDIS_URL: 'redis://localhost:6379'
+          JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
+          JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
+          JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+          METRICS_TOKEN: 'ci-metrics-token-0123456789'
 
   # ── Build ────────────────────────────────────────────────────
   build:
@@ -184,6 +204,13 @@ jobs:
 
       - name: Build backend
         run: pnpm backend:build
+
+      - name: Verify production CommonJS bundle & path aliases
+        run: |
+          test -f apps/backend/dist/server.js
+          ! grep -rnE 'require\(["'\'']@(config|modules|shared|)(/|["'\''])' apps/backend/dist/ --include='*.js'
+          ! grep -rnE 'from ["'\'']@(config|modules|shared|)(/|["'\''])' apps/backend/dist/ --include='*.d.ts'
+          node -e "for (const m of ['fastify','@fastify/cookie','@fastify/cors','@fastify/helmet','@fastify/multipart','@fastify/rate-limit','@fastify/swagger','@fastify/swagger-ui','@fastify/websocket','@veyonix/shared-config','@veyonix/shared-types']) { require(require.resolve(m, { paths: ['./apps/backend'] })); }"
 
       - name: Validate Prisma schema
         run: pnpm --filter=@veyonix/backend prisma validate

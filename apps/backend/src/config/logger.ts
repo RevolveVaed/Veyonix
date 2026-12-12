@@ -6,7 +6,7 @@ import type { LoggerOptions } from 'pino';
 const isDev = process.env['NODE_ENV'] === 'development';
 
 export const loggerConfig: LoggerOptions = {
-  level: isDev ? 'debug' : 'info',
+  level: process.env['LOG_LEVEL'] || (isDev ? 'debug' : 'info'),
   ...(isDev && {
     transport: {
       target: 'pino-pretty',
@@ -44,7 +44,10 @@ export const loggerConfig: LoggerOptions = {
       'req.headers.authorization',
       'req.headers.cookie',
       'req.headers["x-metrics-token"]',
+      'req.headers["x-api-key"]',
       'body.password',
+      'body.newPassword',
+      'body.currentPassword',
       'body.passwordHash',
       'body.token',
       'body.refreshToken',
@@ -52,6 +55,9 @@ export const loggerConfig: LoggerOptions = {
       'body.enrollmentToken',
       'body.rawToken',
       'body.invitationToken',
+      '*.password',
+      '*.newPassword',
+      '*.currentPassword',
       '*.passwordHash',
       '*.deviceSecret',
       '*.deviceSecretHash',

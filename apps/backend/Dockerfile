@@ -50,13 +50,18 @@ RUN addgroup --system --gid 1001 veyonix && \
 
 WORKDIR /app
 
-# Copy only what's needed
-COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/dist ./dist
-COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/prisma ./prisma
-COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/package.json ./package.json
+# Copy workspace runtime artifacts preserving pnpm symlink geometry
 COPY --from=builder --chown=veyonix:veyonix /app/node_modules ./node_modules
+COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-types/package.json ./packages/shared-types/package.json
+COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-types/dist ./packages/shared-types/dist
+COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-config/package.json ./packages/shared-config/package.json
+COPY --from=builder --chown=veyonix:veyonix /app/packages/shared-config/dist ./packages/shared-config/dist
+COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/dist ./apps/backend/dist
+COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/prisma ./apps/backend/prisma
+COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/package.json ./apps/backend/package.json
 COPY --from=builder --chown=veyonix:veyonix /app/apps/backend/node_modules ./apps/backend/node_modules
 
+WORKDIR /app/apps/backend
 USER veyonix
 
 EXPOSE 3000
@@ -68,5 +73,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
 # Use dumb-init to handle signals properly
 ENTRYPOINT ["dumb-init", "--"]
 
-# Run migrations then start
-CMD ["sh", "-c", "node -e \"require('@prisma/client')\" && node dist/server.js"]
+# Verify Prisma client availability then replace shell with Node so SIGTERM reaches Node directly via dumb-init
+CMD ["sh", "-c", "node -e \"require('@prisma/client')\" && exec node dist/server.js"]

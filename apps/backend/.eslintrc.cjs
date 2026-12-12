@@ -23,4 +23,21 @@ module.exports = {
     'no-process-exit': 'off',
   },
   ignorePatterns: ['dist/', 'node_modules/', 'coverage/', '*.js', '*.cjs'],
+  overrides: [
+    {
+      files: ['tests/**/*.ts'],
+      extends: ['plugin:@typescript-eslint/disable-type-checked'],
+      parserOptions: {
+        project: null,
+      },
+      rules: {
+        '@typescript-eslint/no-explicit-any': 'off',
+        '@typescript-eslint/no-unused-vars': [
+          'error',
+          { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
+        ],
+        'no-console': 'off',
+      },
+    },
+  ],
 };

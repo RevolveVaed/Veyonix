@@ -43,12 +43,18 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
       } else if (env.NODE_ENV === 'development') {
         callback(null, true); // Permissive in dev
       } else {
-        callback(new Error('CORS policy: origin not allowed'), false);
+        callback(null, false);
       }
     },
     credentials: securityConfig.cors.credentials,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Request-ID', 'X-Metrics-Token'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-API-Key',
+      'X-Request-ID',
+      'X-Metrics-Token',
+    ],
   });
 
   // ── Distributed Redis-Backed Rate Limiting ──────────────────────────

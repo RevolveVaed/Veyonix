@@ -34,7 +34,20 @@
     "prettier": "^3.2.0"
   },
   "lint-staged": {
-    "**/*.{ts,tsx,js,jsx}": ["prettier --write", "eslint --fix"],
-    "**/*.{json,md,yaml,yml}": ["prettier --write"]
+    "**/*.{ts,tsx,js,jsx}": [
+      "prettier --write",
+      "eslint --fix"
+    ],
+    "**/*.{json,md,yaml,yml}": [
+      "prettier --write"
+    ]
+  },
+  "pnpm": {
+    "overrides": {
+      "ws@^8.0.0": "^8.23.2",
+      "@fastify/busboy@^3.0.0": "^3.2.7",
+      "fast-uri@^3.0.0": "^3.1.9",
+      "fast-copy@^3.0.0": "^3.1.0"
+    }
   }
 }
