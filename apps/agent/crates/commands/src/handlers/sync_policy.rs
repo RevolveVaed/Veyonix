@@ -1,14 +1,14 @@
-use tracing::info;
+use tracing::warn;
 
 use crate::types::CommandResult;
 
-/// Async stub for syncing the agent policy.
-///
-/// In production this will fetch the latest policy document from the backend
-/// and apply it to the running agent.  For now it logs and returns success.
+/// Standalone policy-sync handler cannot access PolicySyncer/EnforcementEngine;
+/// the orchestrator handles `REFRESH_POLICY` directly. Fails explicitly here (DEF-014).
 pub async fn handle_sync_policy() -> CommandResult {
-    info!("Syncing policy...");
-    CommandResult::Success {
-        message: "Policy sync completed (stub)".to_string(),
+    warn!("REFRESH_POLICY invoked on standalone dispatcher without PolicySyncer context");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "REFRESH_POLICY requires the orchestrator PolicySyncer runtime context"
+            .to_string(),
     }
 }

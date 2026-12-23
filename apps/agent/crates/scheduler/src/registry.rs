@@ -30,7 +30,7 @@ impl AgentScheduler {
     {
         let name_owned = name.to_string();
         let action_arc = Arc::new(action);
-        
+
         let job = Job::new_async(cron_expr, move |_uuid, _l| {
             let action_clone = action_arc.clone();
             Box::pin(async move {

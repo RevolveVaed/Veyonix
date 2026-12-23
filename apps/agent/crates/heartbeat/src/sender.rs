@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
+use sysinfo::{Disks, System};
 use thiserror::Error;
 use tracing::debug;
-use sysinfo::{Disks, System};
 use veyonix_network::{
-    models::{HeartbeatMetrics, HeartbeatRequest},
+    models::{HeartbeatMetrics, HeartbeatRequest, HeartbeatResponse},
     ApiClient, NetworkError,
 };
 
@@ -34,7 +34,7 @@ impl HeartbeatSender {
         &self,
         status: &str,
         policy_hash: Option<&str>,
-    ) -> Result<(), HeartbeatError> {
+    ) -> Result<HeartbeatResponse, HeartbeatError> {
         let sys_mutex = get_system();
         let (cpu, mem_used, mem_total) = if let Ok(mut sys) = sys_mutex.lock() {
             sys.refresh_all();
@@ -63,8 +63,12 @@ impl HeartbeatSender {
             }),
         };
 
-        self.api.heartbeat(&body).await?;
-        debug!(device_id = %self.device_id, "Heartbeat sent successfully with real system stats");
-        Ok(())
+        let resp = self.api.heartbeat(&body).await?;
+        debug!(
+            device_id = %self.device_id,
+            has_pending_commands = resp.has_pending_commands,
+            "Heartbeat sent successfully with real system stats"
+        );
+        Ok(resp)
     }
 }

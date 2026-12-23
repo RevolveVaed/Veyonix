@@ -2547,6 +2547,7 @@ name = "veyonix-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "rand 0.8.7",
  "serde",
@@ -2572,6 +2573,7 @@ dependencies = [
  "veyonix-telemetry",
  "veyonix-websocket",
  "windows-service",
+ "zeroize",
 ]
 
 [[package]]

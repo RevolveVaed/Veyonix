@@ -7,6 +7,14 @@ pub enum WsError {
     #[error("WebSocket connect error: {0}")]
     Connect(String),
 
+    /// Authentication token rejected or expired (HTTP 401 or WS close 4401).
+    #[error("WebSocket unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Device was explicitly revoked (HTTP 403, WS close 4403, or `session.revoke`).
+    #[error("WebSocket device revoked: {0}")]
+    Revoked(String),
+
     /// Failed to parse an incoming message.
     #[error("WebSocket parse error: {0}")]
     Parse(String),

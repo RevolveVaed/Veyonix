@@ -1,6 +1,6 @@
 use crate::models::{EffectivePolicy, StoredVersion};
-use sha2::{Digest, Sha256};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 /// Recursively deep-merges two JSON objects.
 ///
@@ -33,7 +33,13 @@ fn serialize_sorted(value: &Value) -> String {
             sorted.sort_by_key(|(k, _)| *k);
             let pairs: Vec<String> = sorted
                 .iter()
-                .map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap(), serialize_sorted(v)))
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap(),
+                        serialize_sorted(v)
+                    )
+                })
                 .collect();
             format!("{{{}}}", pairs.join(","))
         }

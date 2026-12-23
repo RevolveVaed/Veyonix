@@ -1,27 +1,24 @@
-use tracing::info;
+use tracing::warn;
 
 use crate::types::CommandResult;
 
-/// Async stub — enables focus mode for an optional number of seconds.
-pub async fn handle_enable_focus_mode(duration_secs: Option<u64>) -> CommandResult {
-    match duration_secs {
-        Some(secs) => info!(duration_secs = secs, "Enabling focus mode for fixed duration"),
-        None => info!("Enabling focus mode indefinitely"),
-    }
-    CommandResult::Success {
-        message: format!(
-            "Focus mode enabled{}",
-            duration_secs
-                .map(|s| format!(" for {s}s"))
-                .unwrap_or_default()
-        ),
+/// Standalone focus-mode command handler is not wired to the enforcement engine yet;
+/// fails explicitly rather than claiming fake success (DEF-014).
+pub async fn handle_enable_focus_mode(_duration_secs: Option<u64>) -> CommandResult {
+    warn!("ENABLE_FOCUS_MODE requested via standalone dispatcher (not implemented)");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "ENABLE_FOCUS_MODE command execution is not yet wired to enforcement runtime"
+            .to_string(),
     }
 }
 
-/// Async stub — disables focus mode immediately.
+/// Standalone focus-mode disable handler fails explicitly rather than claiming fake success (DEF-014).
 pub async fn handle_disable_focus_mode() -> CommandResult {
-    info!("Disabling focus mode");
-    CommandResult::Success {
-        message: "Focus mode disabled".to_string(),
+    warn!("DISABLE_FOCUS_MODE requested via standalone dispatcher (not implemented)");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "DISABLE_FOCUS_MODE command execution is not yet wired to enforcement runtime"
+            .to_string(),
     }
 }

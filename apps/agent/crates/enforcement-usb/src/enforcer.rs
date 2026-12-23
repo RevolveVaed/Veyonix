@@ -3,13 +3,9 @@
 
 use tracing::{info, warn};
 
-use veyonix_enforcement::{
-    EnforcementContext, EnforcementError, EnforcementResult, Enforcer,
-};
+use veyonix_enforcement::{EnforcementContext, EnforcementError, EnforcementResult, Enforcer};
 
-use crate::registry::{
-    read_usbstor_start, write_usbstor_start, START_DISABLED, START_MANUAL,
-};
+use crate::registry::{read_usbstor_start, write_usbstor_start, START_DISABLED, START_MANUAL};
 use crate::rule::UsbBlockRule;
 
 /// Enforcer that controls USB mass-storage access by toggling the Windows
@@ -104,11 +100,12 @@ impl Enforcer for UsbBlockEnforcer {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use veyonix_enforcement::types::PolicyRule;
 
+    #[cfg(not(windows))]
     fn make_ctx(block_all: bool) -> EnforcementContext {
         EnforcementContext {
             device_id: "test-device-001".into(),
@@ -122,6 +119,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn make_ctx_disabled_rule() -> EnforcementContext {
         EnforcementContext {
             device_id: "test-device-002".into(),
@@ -143,7 +141,10 @@ mod tests {
         let enforcer = UsbBlockEnforcer::new();
         let ctx = make_ctx(true);
         let result = enforcer.apply(&ctx).await;
-        assert!(result.is_ok(), "apply with block_all=true should succeed on stub");
+        assert!(
+            result.is_ok(),
+            "apply with block_all=true should succeed on stub"
+        );
     }
 
     #[cfg(not(windows))]
@@ -152,7 +153,10 @@ mod tests {
         let enforcer = UsbBlockEnforcer::new();
         let ctx = make_ctx(false);
         let result = enforcer.apply(&ctx).await;
-        assert!(result.is_ok(), "apply with block_all=false should succeed on stub");
+        assert!(
+            result.is_ok(),
+            "apply with block_all=false should succeed on stub"
+        );
     }
 
     #[cfg(not(windows))]
@@ -163,7 +167,10 @@ mod tests {
         let result = enforcer.apply(&ctx).await.unwrap();
         // A disabled rule should result in "allow" which is a no-change
         // since the stub read always returns START_MANUAL.
-        assert_eq!(result.rules_applied, 0, "disabled rule must not apply a block");
+        assert_eq!(
+            result.rules_applied, 0,
+            "disabled rule must not apply a block"
+        );
     }
 
     #[cfg(not(windows))]

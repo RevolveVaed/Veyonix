@@ -18,10 +18,7 @@ pub fn is_focus_active(rule: &FocusModeRule) -> bool {
 }
 
 /// Testable variant that accepts an explicit `DateTime`.
-pub fn is_focus_active_at<Tz>(
-    rule: &FocusModeRule,
-    now: chrono::DateTime<Tz>,
-) -> bool
+pub fn is_focus_active_at<Tz>(rule: &FocusModeRule, now: chrono::DateTime<Tz>) -> bool
 where
     Tz: chrono::TimeZone,
 {
@@ -76,9 +73,7 @@ mod tests {
         let utc_offset = FixedOffset::east_opt(0).unwrap();
         let naive = NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .unwrap()
-            .and_time(
-                chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").unwrap(),
-            );
+            .and_time(chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").unwrap());
         utc_offset.from_local_datetime(&naive).unwrap()
     }
 
@@ -114,14 +109,20 @@ mod tests {
     fn inactive_on_weekend_when_not_allowed() {
         let r = rule("08:00", "16:00", false);
         let t = make_time("2024-01-20", "10:00:00"); // Saturday 10:00
-        assert!(!is_focus_active_at(&r, t), "must be inactive on Saturday when allow_weekends=false");
+        assert!(
+            !is_focus_active_at(&r, t),
+            "must be inactive on Saturday when allow_weekends=false"
+        );
     }
 
     #[test]
     fn active_on_weekend_when_allowed() {
         let r = rule("08:00", "16:00", true);
         let t = make_time("2024-01-20", "10:00:00"); // Saturday 10:00
-        assert!(is_focus_active_at(&r, t), "must be active on Saturday when allow_weekends=true");
+        assert!(
+            is_focus_active_at(&r, t),
+            "must be active on Saturday when allow_weekends=true"
+        );
     }
 
     #[test]

@@ -1,22 +1,23 @@
-use tracing::info;
+use tracing::warn;
 
 use crate::types::CommandResult;
 
-/// Async stub — initiates a graceful agent restart.
-///
-/// In production this will drain in-flight work, persist state, and then
-/// exec the agent binary again (or signal the supervisor to do so).
+/// Direct restart handler is not wired to SCM/process supervisor yet;
+/// fails explicitly rather than claiming fake success (DEF-014).
 pub async fn handle_restart_agent() -> CommandResult {
-    info!("Restarting agent (stub)...");
-    CommandResult::Success {
-        message: "Agent restart initiated (stub)".to_string(),
+    warn!("RESTART_AGENT requested but supervisor restart hook is not yet implemented");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "RESTART_AGENT is not yet implemented on this agent version".to_string(),
     }
 }
 
-/// Async stub — initiates a graceful agent shutdown.
+/// Direct shutdown handler is not wired to SCM/orchestrator shutdown token yet;
+/// fails explicitly rather than claiming fake success (DEF-014).
 pub async fn handle_shutdown_agent() -> CommandResult {
-    info!("Shutting down agent (stub)...");
-    CommandResult::Success {
-        message: "Agent shutdown initiated (stub)".to_string(),
+    warn!("SHUTDOWN_AGENT requested but orchestrator shutdown hook is not yet implemented");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "SHUTDOWN_AGENT is not yet implemented on this standalone dispatcher".to_string(),
     }
 }

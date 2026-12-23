@@ -99,11 +99,17 @@ pub struct StorageEngine {
 impl StorageEngine {
     /// Open (or create) a `sled` database at `path` encrypted with `enc_key`.
     pub fn open(path: &Path, enc_key: [u8; 32]) -> Result<StorageEngine, StorageError> {
+        Self::open_zeroizing(path, Zeroizing::new(enc_key))
+    }
+
+    /// Open (or create) a `sled` database taking ownership of a [`Zeroizing`] key directly
+    /// without creating an unzeroized stack copy.
+    pub fn open_zeroizing(
+        path: &Path,
+        enc_key: Zeroizing<[u8; 32]>,
+    ) -> Result<StorageEngine, StorageError> {
         let db = sled::open(path)?;
-        Ok(StorageEngine {
-            db,
-            enc_key: Zeroizing::new(enc_key),
-        })
+        Ok(StorageEngine { db, enc_key })
     }
 
     // -----------------------------------------------------------------------
@@ -127,7 +133,8 @@ impl StorageEngine {
     /// Encrypt and persist a raw byte slice.
     pub fn set(&self, namespace: &str, key: &str, value: &[u8]) -> Result<(), StorageError> {
         let encrypted = aes_encrypt(&self.enc_key, value)?;
-        self.db.insert(Self::composite_key(namespace, key), encrypted)?;
+        self.db
+            .insert(Self::composite_key(namespace, key), encrypted)?;
         Ok(())
     }
 
@@ -144,12 +151,7 @@ impl StorageEngine {
     }
 
     /// Serialise `val` as JSON, encrypt, and persist.
-    pub fn set_json<T: Serialize>(
-        &self,
-        ns: &str,
-        key: &str,
-        val: &T,
-    ) -> Result<(), StorageError> {
+    pub fn set_json<T: Serialize>(&self, ns: &str, key: &str, val: &T) -> Result<(), StorageError> {
         let bytes = serde_json::to_vec(val)?;
         self.set(ns, key, &bytes)
     }
@@ -173,6 +175,12 @@ impl StorageEngine {
     /// Remove a key from storage.  No-op if the key does not exist.
     pub fn delete(&self, namespace: &str, key: &str) -> Result<(), StorageError> {
         self.db.remove(Self::composite_key(namespace, key))?;
+        Ok(())
+    }
+
+    /// Flush all buffered sled writes durably to disk.
+    pub fn flush(&self) -> Result<(), StorageError> {
+        self.db.flush()?;
         Ok(())
     }
 

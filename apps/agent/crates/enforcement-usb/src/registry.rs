@@ -37,19 +37,19 @@ pub fn read_usbstor_start() -> Result<u32, EnforcementError> {
     use winreg::RegKey;
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = hklm.open_subkey(USBSTOR_KEY).map_err(|e| {
-        EnforcementError::ModuleFailed {
+    let key = hklm
+        .open_subkey(USBSTOR_KEY)
+        .map_err(|e| EnforcementError::ModuleFailed {
             module: "usb_block",
             reason: format!("failed to open USBSTOR registry key: {}", e),
-        }
-    })?;
+        })?;
 
-    let start: u32 = key.get_value(START_VALUE).map_err(|e| {
-        EnforcementError::ModuleFailed {
+    let start: u32 = key
+        .get_value(START_VALUE)
+        .map_err(|e| EnforcementError::ModuleFailed {
             module: "usb_block",
             reason: format!("failed to read USBSTOR Start value: {}", e),
-        }
-    })?;
+        })?;
 
     Ok(start)
 }
@@ -65,17 +65,18 @@ pub fn write_usbstor_start(value: u32) -> Result<(), EnforcementError> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let key = hklm
         .open_subkey_with_flags(USBSTOR_KEY, KEY_WRITE)
-        .map_err(|e| EnforcementError::PermissionDenied(format!(
-            "cannot open USBSTOR key for writing (run as Administrator): {}",
-            e
-        )))?;
+        .map_err(|e| {
+            EnforcementError::PermissionDenied(format!(
+                "cannot open USBSTOR key for writing (run as Administrator): {}",
+                e
+            ))
+        })?;
 
-    key.set_value(START_VALUE, &value).map_err(|e| {
-        EnforcementError::ModuleFailed {
+    key.set_value(START_VALUE, &value)
+        .map_err(|e| EnforcementError::ModuleFailed {
             module: "usb_block",
             reason: format!("failed to write USBSTOR Start = {}: {}", value, e),
-        }
-    })?;
+        })?;
 
     Ok(())
 }

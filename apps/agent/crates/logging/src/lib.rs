@@ -74,13 +74,9 @@ pub struct LogGuard {
 /// set.
 pub fn init(config: &LogConfig) -> Result<LogGuard, LogError> {
     // ── File appender (daily rotation) ──────────────────────────────────────
-    let log_dir_str = config
-        .log_dir
-        .to_str()
-        .ok_or(LogError::InvalidDirectory)?;
+    let log_dir_str = config.log_dir.to_str().ok_or(LogError::InvalidDirectory)?;
 
-    let file_appender =
-        tracing_appender::rolling::daily(log_dir_str, "veyonix-agent.log");
+    let file_appender = tracing_appender::rolling::daily(log_dir_str, "veyonix-agent.log");
     let (non_blocking_file, file_guard) = tracing_appender::non_blocking(file_appender);
 
     // ── Stdout appender ──────────────────────────────────────────────────────

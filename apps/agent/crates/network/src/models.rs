@@ -109,6 +109,21 @@ pub struct HeartbeatRequest {
     pub metrics: Option<HeartbeatMetrics>,
 }
 
+/// Successful data payload from `POST /api/v1/agent/heartbeat`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatResponse {
+    pub status: String,
+    #[serde(default)]
+    pub server_time: Option<String>,
+    #[serde(default)]
+    pub latest_policy_hash: Option<String>,
+    #[serde(default)]
+    pub has_pending_commands: bool,
+    #[serde(default)]
+    pub update_available: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Idempotent Telemetry Batch
 // ---------------------------------------------------------------------------
@@ -170,4 +185,76 @@ pub enum PolicySyncResult {
         payload: serde_json::Value,
         etag: String,
     },
+}
+
+// ---------------------------------------------------------------------------
+// Durable C2 Commands (REST polling fallback + ACK + Result)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCommandItem {
+    pub command_id: String,
+    #[serde(rename = "type")]
+    pub command_type: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub issued_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCommandsResponse {
+    pub commands: Vec<PendingCommandItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandAckRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandStatusResponse {
+    pub command_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResultRequest {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_payload: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Signed Agent Updates
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReleaseInfo {
+    pub version: String,
+    pub artifact_url: String,
+    pub sha256: String,
+    pub ed25519_signature: String,
+    pub mandatory: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResponse {
+    pub update_available: bool,
+    #[serde(default)]
+    pub release: Option<UpdateReleaseInfo>,
 }

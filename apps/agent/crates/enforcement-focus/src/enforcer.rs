@@ -27,6 +27,9 @@ struct FocusState {
     rules: Vec<FocusModeRule>,
     /// Whether restrictions are currently enforced.
     currently_active: bool,
+    /// Whether delegate website/app enforcers were actually invoked for the active session.
+    had_website_rules: bool,
+    had_app_rules: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -48,11 +51,8 @@ impl FocusModeEnforcer {
         let website = Arc::new(WebsiteFilterEnforcer::new());
         let app = Arc::new(AppBlockEnforcer::new());
 
-        let monitor = Self::spawn_monitor(
-            Arc::clone(&state),
-            Arc::clone(&website),
-            Arc::clone(&app),
-        );
+        let monitor =
+            Self::spawn_monitor(Arc::clone(&state), Arc::clone(&website), Arc::clone(&app));
 
         Self {
             state,
@@ -87,7 +87,7 @@ impl FocusModeEnforcer {
                 }
 
                 // Determine if *any* rule wants focus active right now.
-                let should_be_active = rules.iter().any(|r| is_focus_active(r));
+                let should_be_active = rules.iter().any(is_focus_active);
 
                 if should_be_active == currently_active {
                     debug!(active = currently_active, "focus_mode: state unchanged");
@@ -148,21 +148,31 @@ impl Enforcer for FocusModeEnforcer {
         for rule in ctx.rules.iter().filter(|r| r.enabled) {
             match serde_json::from_value::<FocusModeRule>(rule.payload.clone()) {
                 Ok(r) if r.is_valid() => rules.push(r),
-                Ok(_) => warn!(rule_id = %rule.id, "focus_mode: rule has invalid time format — skipping"),
-                Err(e) => warn!(rule_id = %rule.id, error = %e, "focus_mode: failed to parse rule — skipping"),
+                Ok(_) => {
+                    warn!(rule_id = %rule.id, "focus_mode: rule has invalid time format — skipping")
+                }
+                Err(e) => {
+                    warn!(rule_id = %rule.id, error = %e, "focus_mode: failed to parse rule — skipping")
+                }
             }
         }
 
         let count = rules.len();
 
-        // Store updated rules; the background task picks them up on next tick.
-        {
+        // Store updated rules and snapshot whether focus mode was previously active.
+        let (was_active, prev_had_website, prev_had_app) = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let prev = (
+                guard.currently_active,
+                guard.had_website_rules,
+                guard.had_app_rules,
+            );
             guard.rules = rules.clone();
-        }
+            prev
+        };
 
         // Also do an immediate check so there's no up-to-60s delay after policy push.
-        let should_be_active = rules.iter().any(|r| is_focus_active(r));
+        let should_be_active = rules.iter().any(is_focus_active);
         if should_be_active {
             info!(
                 device_id = %ctx.device_id,
@@ -171,11 +181,36 @@ impl Enforcer for FocusModeEnforcer {
             );
             let w_ctx = build_website_ctx(&rules);
             let a_ctx = build_app_ctx(&rules);
-            let _ = self.website.apply(&w_ctx).await;
-            let _ = self.app.apply(&a_ctx).await;
+            let has_web = !rules.iter().all(|r| r.blocked_domains.is_empty());
+            let has_app = !rules.iter().all(|r| r.blocked_executables.is_empty());
+            if has_web {
+                self.website.apply(&w_ctx).await?;
+            }
+            if has_app {
+                self.app.apply(&a_ctx).await?;
+            }
 
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard.currently_active = true;
+            guard.had_website_rules = has_web;
+            guard.had_app_rules = has_app;
+        } else if was_active {
+            // T0G-C2-001: Immediately roll back restrictions when focus rules are cleared or window closes
+            info!(
+                device_id = %ctx.device_id,
+                policy_version = ctx.policy_version,
+                "focus_mode: lifting previously active focus restrictions immediately"
+            );
+            if prev_had_website {
+                self.website.rollback().await?;
+            }
+            if prev_had_app {
+                self.app.rollback().await?;
+            }
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.currently_active = false;
+            guard.had_website_rules = false;
+            guard.had_app_rules = false;
         } else {
             info!(
                 device_id = %ctx.device_id,
@@ -190,7 +225,11 @@ impl Enforcer for FocusModeEnforcer {
             summary: Some(format!(
                 "{} focus rule(s) loaded; currently {}",
                 count,
-                if should_be_active { "active" } else { "inactive" }
+                if should_be_active {
+                    "active"
+                } else {
+                    "inactive"
+                }
             )),
         })
     }
@@ -336,8 +375,14 @@ mod tests {
         let result = enforcer.rollback().await;
         assert!(result.is_ok(), "rollback should succeed");
         let guard = enforcer.state.read().unwrap();
-        assert!(guard.rules.is_empty(), "rules should be cleared after rollback");
-        assert!(!guard.currently_active, "should not be active after rollback");
+        assert!(
+            guard.rules.is_empty(),
+            "rules should be cleared after rollback"
+        );
+        assert!(
+            !guard.currently_active,
+            "should not be active after rollback"
+        );
         let _ = std::fs::remove_file(&tmp_path);
     }
 
@@ -362,7 +407,11 @@ mod tests {
         let ctx = build_website_ctx(&rules);
         let payload = &ctx.rules[0].payload;
         let domains = payload["domains"].as_array().unwrap();
-        assert_eq!(domains.len(), 3, "should aggregate all domains from all rules");
+        assert_eq!(
+            domains.len(),
+            3,
+            "should aggregate all domains from all rules"
+        );
     }
 
     #[test]
@@ -375,7 +424,9 @@ mod tests {
             blocked_executables: vec!["steam.exe".into(), "discord.exe".into()],
         }];
         let ctx = build_app_ctx(&rules);
-        let exes = ctx.rules[0].payload["blocked_executables"].as_array().unwrap();
+        let exes = ctx.rules[0].payload["blocked_executables"]
+            .as_array()
+            .unwrap();
         assert_eq!(exes.len(), 2);
     }
 }

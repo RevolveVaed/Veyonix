@@ -150,7 +150,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn valid_payload(version: u64, extra_key: &str, extra_val: serde_json::Value) -> serde_json::Value {
+    fn valid_payload(
+        version: u64,
+        extra_key: &str,
+        extra_val: serde_json::Value,
+    ) -> serde_json::Value {
         json!({
             "version": version,
             "configuration": { extra_key: extra_val }
@@ -179,7 +183,9 @@ mod tests {
     #[test]
     fn rejects_invalid_payload() {
         let mut store = PolicyStore::new();
-        let err = store.load_from_json(json!({ "bad": "payload" })).unwrap_err();
+        let err = store
+            .load_from_json(json!({ "bad": "payload" }))
+            .unwrap_err();
         assert!(matches!(err, PolicyError::InvalidSchema(_)));
     }
 
@@ -187,7 +193,9 @@ mod tests {
     fn evicts_oldest_when_at_capacity() {
         let mut store = PolicyStore::new();
         for i in 1u64..=(MAX_VERSIONS as u64 + 1) {
-            store.load_from_json(valid_payload(i, "v", json!(i))).unwrap();
+            store
+                .load_from_json(valid_payload(i, "v", json!(i)))
+                .unwrap();
         }
         // Should never exceed MAX_VERSIONS.
         assert_eq!(store.version_count(), MAX_VERSIONS);
@@ -196,8 +204,12 @@ mod tests {
     #[test]
     fn rollback_restores_previous() {
         let mut store = PolicyStore::new();
-        store.load_from_json(valid_payload(1, "timeout", json!(10))).unwrap();
-        let (_, hash_v2) = store.load_from_json(valid_payload(2, "timeout", json!(60))).unwrap();
+        store
+            .load_from_json(valid_payload(1, "timeout", json!(10)))
+            .unwrap();
+        let (_, hash_v2) = store
+            .load_from_json(valid_payload(2, "timeout", json!(60)))
+            .unwrap();
 
         // Current should reflect v2.
         assert_eq!(store.current_hash(), Some(hash_v2.as_str()));
@@ -211,7 +223,9 @@ mod tests {
     #[test]
     fn rollback_fails_with_single_version() {
         let mut store = PolicyStore::new();
-        store.load_from_json(valid_payload(1, "k", json!("v"))).unwrap();
+        store
+            .load_from_json(valid_payload(1, "k", json!("v")))
+            .unwrap();
         let err = store.rollback().unwrap_err();
         assert!(matches!(err, PolicyError::RollbackFailed(_)));
     }
@@ -219,8 +233,12 @@ mod tests {
     #[test]
     fn newer_snapshot_replaces_deleted_keys_without_resurrecting_older_history() {
         let mut store = PolicyStore::new();
-        store.load_from_json(valid_payload(1, "legacyKey", json!(true))).unwrap();
-        store.load_from_json(valid_payload(2, "newKey", json!("active"))).unwrap();
+        store
+            .load_from_json(valid_payload(1, "legacyKey", json!(true)))
+            .unwrap();
+        store
+            .load_from_json(valid_payload(2, "newKey", json!("active")))
+            .unwrap();
 
         let current = store.current().unwrap();
         assert_eq!(current.version, 2);

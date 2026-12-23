@@ -1,14 +1,13 @@
-use tracing::info;
+use tracing::warn;
 
 use crate::types::CommandResult;
 
-/// Async stub — collects and uploads diagnostic data.
-///
-/// In production this will gather system metrics, logs, and configuration
-/// snapshots and upload them to the backend diagnostics endpoint.
+/// Diagnostic upload is not yet implemented; fails explicitly rather than
+/// claiming fake success (DEF-014).
 pub async fn handle_collect_diagnostics() -> CommandResult {
-    info!("Collecting diagnostics...");
-    CommandResult::Success {
-        message: "Diagnostics collected and uploaded (stub)".to_string(),
+    warn!("COLLECT_DIAGNOSTICS requested but handler is not yet implemented");
+    CommandResult::Failure {
+        code: "UNSUPPORTED_CAPABILITY".to_string(),
+        message: "COLLECT_DIAGNOSTICS is not yet implemented on this agent version".to_string(),
     }
 }

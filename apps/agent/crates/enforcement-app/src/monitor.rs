@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 /// Start the background monitor task.
 ///
@@ -41,6 +41,7 @@ pub fn start_monitor(
 #[cfg(windows)]
 fn kill_blocked_processes(blocked: &HashSet<String>) {
     use sysinfo::{ProcessesToUpdate, System};
+    use tracing::{info, warn};
 
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);

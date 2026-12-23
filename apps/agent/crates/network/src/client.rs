@@ -13,9 +13,10 @@ use tracing::{debug, instrument};
 use crate::{
     error::NetworkError,
     models::{
-        ApiEnvelope, AuthResponse, ChallengeRequest, ChallengeResponse, EnrollRequest,
-        EnrollResponse, HeartbeatRequest, PolicySyncResult, TelemetryBatchRequest,
-        TelemetryBatchResponse, VerifyRequest,
+        ApiEnvelope, AuthResponse, ChallengeRequest, ChallengeResponse, CommandAckRequest,
+        CommandResultRequest, CommandStatusResponse, EnrollRequest, EnrollResponse,
+        HeartbeatRequest, HeartbeatResponse, PendingCommandsResponse, PolicySyncResult,
+        TelemetryBatchRequest, TelemetryBatchResponse, UpdateCheckResponse, VerifyRequest,
     },
     retry::{with_retry, RetryConfig},
 };
@@ -55,7 +56,17 @@ impl ApiClient {
         })
     }
 
-    /// Store a JWT bearer token so subsequent requests include it.
+    /// Store a JWT bearer token asynchronously (safe on any Tokio runtime flavor).
+    pub async fn set_token_async(&self, token: String) {
+        *self.token.write().await = Some(token);
+    }
+
+    /// Expose the shared bearer token handle so PolicySyncer and WebSocket share refreshed JWTs.
+    pub fn token_handle(&self) -> Arc<RwLock<Option<String>>> {
+        self.token.clone()
+    }
+
+    /// Store a JWT bearer token synchronously (retained for legacy callers).
     pub fn set_token(&self, token: String) {
         let token_arc = self.token.clone();
         tokio::task::block_in_place(|| {
@@ -112,6 +123,39 @@ impl ApiClient {
         Ok(envelope.data)
     }
 
+    async fn get_json_enveloped<R>(&self, path: &str) -> Result<R, NetworkError>
+    where
+        R: serde::de::DeserializeOwned,
+    {
+        let url = format!("{}{}", self.base_url, path);
+        let headers = self.auth_headers().await;
+
+        debug!(url = %url, "GET");
+
+        let response = self
+            .client
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(NetworkError::Transport)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            return Err(NetworkError::Http {
+                status: status.as_u16(),
+                body: body_text,
+            });
+        }
+
+        let envelope = response
+            .json::<ApiEnvelope<R>>()
+            .await
+            .map_err(NetworkError::Deserialisation)?;
+        Ok(envelope.data)
+    }
+
     /// Enroll this device using its Ed25519 public key (`POST /api/v1/agent/enroll`).
     #[instrument(skip(self, token, ed25519_public_key), fields(hostname))]
     pub async fn enroll(
@@ -134,17 +178,16 @@ impl ApiClient {
         let config = self.retry_config.clone();
         let client = self.clone();
         with_retry(&config, "enroll", || async {
-            client.post_json_enveloped("/api/v1/agent/enroll", &body).await
+            client
+                .post_json_enveloped("/api/v1/agent/enroll", &body)
+                .await
         })
         .await
     }
 
     /// Request a single-use Ed25519 challenge (`POST /api/v1/agent/auth/challenge`).
     #[instrument(skip(self), fields(device_id))]
-    pub async fn auth_challenge(
-        &self,
-        device_id: &str,
-    ) -> Result<ChallengeResponse, NetworkError> {
+    pub async fn auth_challenge(&self, device_id: &str) -> Result<ChallengeResponse, NetworkError> {
         let body = ChallengeRequest { device_id };
         let config = self.retry_config.clone();
         let client = self.clone();
@@ -179,31 +222,74 @@ impl ApiClient {
         .await
     }
 
-    /// Send a heartbeat (`POST /api/v1/agent/heartbeat`).
+    /// Send a heartbeat (`POST /api/v1/agent/heartbeat`) and return server posture signals.
     #[instrument(skip(self, body))]
-    pub async fn heartbeat(&self, body: &HeartbeatRequest) -> Result<(), NetworkError> {
-        let url = format!("{}/api/v1/agent/heartbeat", self.base_url);
-        let headers = self.auth_headers().await;
-        debug!(url = %url, "POST heartbeat");
-
-        let response = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(body)
-            .send()
+    pub async fn heartbeat(
+        &self,
+        body: &HeartbeatRequest,
+    ) -> Result<HeartbeatResponse, NetworkError> {
+        self.post_json_enveloped("/api/v1/agent/heartbeat", body)
             .await
-            .map_err(NetworkError::Transport)?;
+    }
 
-        let status_code = response.status();
-        if !status_code.is_success() {
-            let body_text = response.text().await.unwrap_or_default();
-            return Err(NetworkError::Http {
-                status: status_code.as_u16(),
-                body: body_text,
-            });
-        }
-        Ok(())
+    /// Poll pending durable C2 commands (`GET /api/v1/agent/commands/pending`).
+    #[instrument(skip(self))]
+    pub async fn get_pending_commands(
+        &self,
+        limit: usize,
+    ) -> Result<PendingCommandsResponse, NetworkError> {
+        let clamped = limit.clamp(1, 100);
+        self.get_json_enveloped(&format!("/api/v1/agent/commands/pending?limit={clamped}"))
+            .await
+    }
+
+    /// Acknowledge receipt of a command (`POST /api/v1/agent/commands/:commandId/ack`).
+    #[instrument(skip(self), fields(command_id))]
+    pub async fn ack_command(
+        &self,
+        command_id: &str,
+    ) -> Result<CommandStatusResponse, NetworkError> {
+        let body = CommandAckRequest { received_at: None };
+        self.post_json_enveloped(&format!("/api/v1/agent/commands/{command_id}/ack"), &body)
+            .await
+    }
+
+    /// Report durable command completion (`POST /api/v1/agent/commands/:commandId/result`).
+    #[instrument(skip(self, result_payload), fields(command_id, status))]
+    pub async fn report_command_result(
+        &self,
+        command_id: &str,
+        status: &str,
+        result_payload: Option<serde_json::Value>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<CommandStatusResponse, NetworkError> {
+        let body = CommandResultRequest {
+            status: status.to_string(),
+            result_payload,
+            error_code: error_code.map(str::to_string),
+            error_message: error_message.map(str::to_string),
+        };
+        self.post_json_enveloped(
+            &format!("/api/v1/agent/commands/{command_id}/result"),
+            &body,
+        )
+        .await
+    }
+
+    /// Check for signed agent updates (`GET /api/v1/agent/updates/check`).
+    #[instrument(skip(self))]
+    pub async fn check_updates(
+        &self,
+        channel: &str,
+        os: &str,
+        arch: &str,
+        current_version: &str,
+    ) -> Result<UpdateCheckResponse, NetworkError> {
+        let path = format!(
+            "/api/v1/agent/updates/check?channel={channel}&os={os}&arch={arch}&currentVersion={current_version}"
+        );
+        self.get_json_enveloped(&path).await
     }
 
     /// Submit an idempotent telemetry batch (`POST /api/v1/agent/telemetry/batch`).

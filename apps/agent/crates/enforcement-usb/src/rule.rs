@@ -14,18 +14,12 @@ use serde::{Deserialize, Serialize};
 /// When `block_all` is `true` the USBSTOR driver is disabled so no USB mass
 /// storage device can mount.  When `false` (or when the rule is disabled /
 /// absent) the driver is restored to its default manual-start state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsbBlockRule {
     /// Block all USB mass-storage devices when `true`.
     /// Restores normal operation when `false`.
     #[serde(default)]
     pub block_all: bool,
-}
-
-impl Default for UsbBlockRule {
-    fn default() -> Self {
-        Self { block_all: false }
-    }
 }
 
 // ---------------------------------------------------------------------------

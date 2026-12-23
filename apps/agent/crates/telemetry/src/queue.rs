@@ -15,13 +15,17 @@ impl TelemetryQueue {
 
     pub fn push(&self, event: &TelemetryEvent) -> Result<(), TelemetryError> {
         let data = serde_json::to_vec(event)?;
-        self.storage.set(namespaces::TELEMETRY_QUEUE, &event.id, &data)?;
+        self.storage
+            .set(namespaces::TELEMETRY_QUEUE, &event.id, &data)?;
         Ok(())
     }
 
     /// Peek up to `max_items` queued telemetry events WITHOUT deleting them.
     /// Callers MUST invoke [`Self::ack_batch`] only after the control plane returns HTTP 200 ACK.
-    pub fn peek_batch(&self, max_items: usize) -> Result<Vec<(String, TelemetryEvent)>, TelemetryError> {
+    pub fn peek_batch(
+        &self,
+        max_items: usize,
+    ) -> Result<Vec<(String, TelemetryEvent)>, TelemetryError> {
         let mut events = Vec::new();
         let keys = self.storage.scan_keys(namespaces::TELEMETRY_QUEUE)?;
 

@@ -14,8 +14,14 @@ pub enum EnforcementError {
     PermissionDenied(String),
 
     #[error("enforcer '{module}' failed: {reason}")]
-    ModuleFailed { module: &'static str, reason: String },
+    ModuleFailed {
+        module: &'static str,
+        reason: String,
+    },
 
     #[error("rollback failed for '{module}': {reason}")]
-    RollbackFailed { module: &'static str, reason: String },
+    RollbackFailed {
+        module: &'static str,
+        reason: String,
+    },
 }

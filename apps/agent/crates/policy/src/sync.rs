@@ -84,9 +84,10 @@ impl PolicySyncer {
             request = request.header("If-None-Match", hash.as_str());
         }
 
-        let response = request.send().await.map_err(|e| {
-            PolicyError::SyncFailed(format!("HTTP request failed: {e}"))
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| PolicyError::SyncFailed(format!("HTTP request failed: {e}")))?;
 
         match response.status().as_u16() {
             304 => {

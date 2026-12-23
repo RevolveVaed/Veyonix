@@ -11,5 +11,8 @@ pub mod handlers;
 pub mod types;
 
 // Convenience re-exports for downstream crates.
-pub use dispatcher::dispatch;
-pub use types::{Command, CommandResult};
+pub use dispatcher::{
+    dispatch, dispatch_future_with_timeout, dispatch_with_timeout, reported_capabilities,
+    resolve_lock_session_action, CommandCapability, CommandSupportStatus, LockSessionAction,
+};
+pub use types::{Command, CommandResult, DispatchedCommand};

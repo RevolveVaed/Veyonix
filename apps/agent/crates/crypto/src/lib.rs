@@ -14,8 +14,12 @@ pub mod storage_key;
 
 pub use aead::{decrypt, encrypt};
 pub use challenge::sign_hmac;
-pub use dpapi::{protect_secret, read_protected_file, unprotect_secret, write_protected_file};
-pub use identity::{generate, DeviceIdentity};
+pub use dpapi::{
+    ensure_restricted_directory, protect_secret, read_protected_file, unprotect_secret,
+    validate_windows_dacl_sddl, verify_restricted_file_permissions, write_protected_file,
+    WINDOWS_RESTRICTED_SDDL,
+};
+pub use identity::{generate, sha256_hex, DeviceIdentity};
 pub use storage_key::derive_key;
 
 use thiserror::Error;

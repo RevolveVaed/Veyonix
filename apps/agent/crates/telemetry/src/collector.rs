@@ -1,5 +1,5 @@
-use std::sync::{Mutex, OnceLock};
 use serde_json::json;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::System;
 
 use crate::models::{TelemetryEvent, TelemetryType};

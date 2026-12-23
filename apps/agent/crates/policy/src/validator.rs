@@ -15,9 +15,7 @@ use serde_json::Value;
 pub fn validate(payload: &Value) -> Result<(), PolicyError> {
     // 1. Top-level must be an object.
     let obj = payload.as_object().ok_or_else(|| {
-        PolicyError::InvalidSchema(
-            "payload must be a JSON object at the top level".to_string(),
-        )
+        PolicyError::InvalidSchema("payload must be a JSON object at the top level".to_string())
     })?;
 
     // 2. Must contain a `version` key that is a valid u64.

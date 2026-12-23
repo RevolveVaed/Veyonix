@@ -5,9 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use tracing::{info, warn};
 
-use veyonix_enforcement::{
-    EnforcementContext, EnforcementError, EnforcementResult, Enforcer,
-};
+use veyonix_enforcement::{EnforcementContext, EnforcementError, EnforcementResult, Enforcer};
 
 use crate::monitor::start_monitor;
 use crate::rule::AppBlockRule;

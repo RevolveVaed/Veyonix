@@ -91,6 +91,11 @@ pub fn generate() -> Result<DeviceIdentity, CryptoError> {
     DeviceIdentity::generate()
 }
 
+/// Computes lowercase hex SHA-256 digest of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 mod zeroizing_bytes_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use zeroize::Zeroizing;
@@ -132,10 +137,12 @@ mod tests {
         assert_eq!(sig.len(), 128);
 
         let canonical = format!("{AUTH_CHALLENGE_PREFIX}:{device_id}:{challenge_id}:{nonce}");
-        assert!(
-            DeviceIdentity::verify_signature(&identity.public_key_hex, canonical.as_bytes(), &sig)
-                .unwrap()
-        );
+        assert!(DeviceIdentity::verify_signature(
+            &identity.public_key_hex,
+            canonical.as_bytes(),
+            &sig
+        )
+        .unwrap());
         assert!(
             !DeviceIdentity::verify_signature(&identity.public_key_hex, b"tampered", &sig).unwrap()
         );

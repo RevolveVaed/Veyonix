@@ -4,9 +4,7 @@ use std::collections::HashSet;
 
 use tracing::{info, warn};
 
-use veyonix_enforcement::{
-    EnforcementContext, EnforcementError, EnforcementResult, Enforcer,
-};
+use veyonix_enforcement::{EnforcementContext, EnforcementError, EnforcementResult, Enforcer};
 
 use crate::hosts::{hosts_path, read_unmanaged, write_with_block};
 use crate::rule::WebsiteFilterRule;

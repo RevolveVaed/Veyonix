@@ -2,8 +2,14 @@
 use anyhow::Result;
 
 #[cfg(windows)]
-pub fn run_as_service(_args: crate::RunArgs) -> Result<()> {
+static SERVICE_CONFIG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn run_as_service(args: crate::RunArgs) -> Result<()> {
     use std::ffi::OsString;
+    use std::time::Duration;
+    use tracing::{error, info};
     use windows_service::{
         define_windows_service,
         service::{
@@ -13,17 +19,15 @@ pub fn run_as_service(_args: crate::RunArgs) -> Result<()> {
         service_control_handler::{self, ServiceControlHandlerResult},
         service_dispatcher,
     };
-    use std::time::Duration;
-    use tracing::{error, info};
-    use veyonix_core::AgentContext;
 
     const SERVICE_NAME: &str = "VeyonixAgent";
+    let _ = SERVICE_CONFIG_PATH.set(args.config);
 
     define_windows_service!(ffi_service_main, my_service_main);
 
     pub fn my_service_main(arguments: Vec<OsString>) {
         if let Err(e) = run_service(arguments) {
-            error!("Service failed: {:?}", e);
+            error!("VeyonixAgent Windows Service failed: {:?}", e);
         }
     }
 
@@ -32,8 +36,8 @@ pub fn run_as_service(_args: crate::RunArgs) -> Result<()> {
 
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
             match control_event {
-                ServiceControl::Stop => {
-                    let _ = shutdown_tx.blocking_send(());
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    let _ = shutdown_tx.try_send(());
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -43,50 +47,109 @@ pub fn run_as_service(_args: crate::RunArgs) -> Result<()> {
 
         let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
 
-        let set_status = |state, accepts| {
+        let set_status = |state, accepts, exit_code, checkpoint, wait_hint| {
             status_handle
                 .set_service_status(ServiceStatus {
                     service_type: ServiceType::OWN_PROCESS,
                     current_state: state,
                     controls_accepted: accepts,
-                    exit_code: ServiceExitCode::Win32(0),
-                    checkpoint: 0,
-                    wait_hint: Duration::default(),
+                    exit_code,
+                    checkpoint,
+                    wait_hint,
                     process_id: None,
                 })
                 .map_err(|e| anyhow::anyhow!("Failed to set service status: {:?}", e))
         };
 
-        set_status(ServiceState::Running, ServiceControlAccept::STOP)?;
+        set_status(
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            1,
+            Duration::from_secs(15),
+        )?;
 
-        // Spin up the async runtime
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(async {
-            // Re-parse or pass down the config here
-            // In a real scenario, we load config from default location
-            let cfg = veyonix_config::load(None).expect("Failed to load config");
-            
-            // Set up log (we might need a dedicated log setup for service, 
-            // but we'll use the default for now)
-            
-            let ctx = AgentContext::new(cfg);
-            
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    info!("Service stop requested, shutting down context");
-                    ctx.shutdown();
-                }
-                res = ctx.run() => {
-                    if let Err(e) = res {
-                        error!("Agent runloop exited with error: {:?}", e);
-                    }
-                }
+        // Wrap ALL initialization and runtime execution so ANY early failure
+        // (config, logging, DPAPI/ACL storage, orchestrator) unconditionally
+        // transitions Windows SCM to ServiceState::Stopped with a non-zero exit code.
+        let run_result: Result<()> = (|| -> Result<()> {
+            let cfg_path = SERVICE_CONFIG_PATH.get().and_then(|p| p.as_deref());
+            let cfg = veyonix_config::load(cfg_path)?;
+
+            let log_config = veyonix_logging::LogConfig {
+                level: cfg.logging.level.clone(),
+                log_dir: cfg.logging.log_dir.clone().into(),
+                max_file_size_mb: cfg.logging.max_file_size_mb,
+                json_output: cfg.logging.json_output,
+            };
+            let _log_guard = veyonix_logging::init(&log_config)?;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+
+            // Complete ALL runtime initialization (enforcement modules, DPAPI/ACL
+            // storage key verification, encrypted sled DB, orchestrator setup)
+            // BEFORE reporting ServiceState::Running to Windows SCM.
+            let runtime = crate::InitializedAgentRuntime::initialize(cfg)?;
+
+            // Honor an early Stop/Shutdown control event received during initialization
+            if shutdown_rx.try_recv().is_ok() {
+                info!("Windows SCM stop received before entering Running state — exiting cleanly");
+                return Ok(());
             }
-        });
 
-        set_status(ServiceState::Stopped, ServiceControlAccept::empty())?;
+            set_status(
+                ServiceState::Running,
+                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                ServiceExitCode::Win32(0),
+                0,
+                Duration::default(),
+            )?;
 
-        Ok(())
+            let exec_res = rt.block_on(async {
+                info!("Starting full VeyonixAgent runtime inside Windows Service");
+                // DEF-015: Report StopPending to Windows SCM IMMEDIATELY upon receiving
+                // Stop/Shutdown control signal — BEFORE draining orchestrator tasks.
+                let stop_pending_handle = status_handle;
+                runtime
+                    .run(
+                        Some(shutdown_rx),
+                        Some(Box::new(move || {
+                            let _ = stop_pending_handle.set_service_status(ServiceStatus {
+                                service_type: ServiceType::OWN_PROCESS,
+                                current_state: ServiceState::StopPending,
+                                controls_accepted: ServiceControlAccept::empty(),
+                                exit_code: ServiceExitCode::Win32(0),
+                                checkpoint: 1,
+                                wait_hint: Duration::from_secs(15),
+                                process_id: None,
+                            });
+                        })),
+                    )
+                    .await
+            });
+
+            exec_res
+        })();
+
+        let exit_code = match &run_result {
+            Ok(()) => ServiceExitCode::Win32(0),
+            Err(e) => {
+                error!(error = ?e, "VeyonixAgent service terminated with error");
+                ServiceExitCode::ServiceSpecific(1)
+            }
+        };
+
+        let _ = set_status(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            exit_code,
+            0,
+            Duration::default(),
+        );
+
+        run_result
     }
 
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
