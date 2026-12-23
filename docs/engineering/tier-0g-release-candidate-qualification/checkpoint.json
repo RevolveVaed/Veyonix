@@ -1,0 +1,294 @@
+{
+  "missionId": "VEYONIX-T0G-RELEASE-CANDIDATE-QUALIFICATION",
+  "status": "COMPLETED",
+  "verdict": "RELEASE CANDIDATE PARTIALLY QUALIFIED — EXTERNAL GATES REMAIN",
+  "startedAtUtc": "2026-12-23T06:06:00Z",
+  "updatedAtUtc": "2026-12-23T06:24:00Z",
+  "branch": "feat/hardening-and-roadmap",
+  "head": "b7adc887ecc87611b4efaf32596fd13c556bfd57",
+  "initialGitState": {
+    "branch": "feat/hardening-and-roadmap",
+    "head": "b7adc887ecc87611b4efaf32596fd13c556bfd57",
+    "main": "43d011b14243550f08dff9e78a3cd767947a2465",
+    "phase2a": "11627238d982dc357b678ce7c121c86aecbf35b9",
+    "originMain": "fa434793480eb170bbbea6a47cd06384fac55416",
+    "staged": 0,
+    "modifiedTracked": 167,
+    "untrackedRoots": 28,
+    "diffCheckClean": true,
+    "licenseUntouched": true
+  },
+  "currentGitState": {
+    "branch": "feat/hardening-and-roadmap",
+    "head": "b7adc887ecc87611b4efaf32596fd13c556bfd57",
+    "main": "43d011b14243550f08dff9e78a3cd767947a2465",
+    "phase2a": "11627238d982dc357b678ce7c121c86aecbf35b9",
+    "originMain": "fa434793480eb170bbbea6a47cd06384fac55416",
+    "staged": 0,
+    "commitsCreated": 0,
+    "pushesExecuted": 0,
+    "releaseTagsCreated": 0,
+    "diffCheckClean": true,
+    "licenseUntouched": true,
+    "historicalReportsUntouched": true
+  },
+  "baselineVerification": {
+    "tier0FReportedTotalPassed": 295,
+    "tier0GVerifiedTotalPassed": 307,
+    "tier0GVerifiedFailed": 0,
+    "tier0GVerifiedIgnored": 1,
+    "backendUnit": { "files": 13, "passed": 85, "failed": 0 },
+    "backendIntegration": { "files": 3, "passed": 23, "failed": 0, "rlsEnforced": true },
+    "backendE2E": { "files": 9, "passed": 78, "failed": 0, "rlsEnforced": true },
+    "frontendRuntime": { "files": 1, "passed": 12, "failed": 0, "mocks": 0, "sourceMaps": 0 },
+    "rustWorkspace": {
+      "passed": 109,
+      "failed": 0,
+      "ignored": 1,
+      "linuxClippyWarnings": 0,
+      "windowsGnuClippyWarnings": 0,
+      "windowsGnuPe32Linked": true
+    },
+    "prodDependencyAdvisories": { "critical": 0, "high": 0, "moderate": 3 }
+  },
+  "completedWorkstreams": [
+    "PHASE_1_PRESERVATION_AND_BASELINE",
+    "WORKSTREAM_A_INDEPENDENT_RBAC_SECURITY_AUDIT",
+    "WORKSTREAM_B_MIGRATION_11_AND_12_DATABASE_INTEGRITY_AUDIT",
+    "WORKSTREAM_C_PRIVACY_SANITIZATION_AND_DATA_LIFECYCLE_AUDIT",
+    "WORKSTREAM_D_WINDOWS_UPDATER_AND_MSI_SECURITY_AUDIT",
+    "WORKSTREAM_E_C2_COMMAND_CONTRACT_AND_ENDPOINT_AUDIT",
+    "WORKSTREAM_F_FRONTEND_RELEASE_CANDIDATE_AUDIT",
+    "WORKSTREAM_G_EXTERNAL_INFRASTRUCTURE_QUALIFICATION",
+    "WORKSTREAM_H_INTEGRATED_SYSTEM_AND_FAILURE_INJECTION",
+    "WORKSTREAM_I_BACKUP_RESTORE_AND_RECOVERY_REVALIDATION",
+    "WORKSTREAM_J_OBSERVABILITY_AND_INCIDENT_RESPONSE",
+    "WORKSTREAM_K_REPRODUCIBLE_RELEASE_CANDIDATE_MANIFEST",
+    "WORKSTREAM_L_INDEPENDENT_RELEASE_SECURITY_AUDIT"
+  ],
+  "activeWorkstream": "NONE_COMPLETED",
+  "findings": [
+    {
+      "id": "T0G-SEC-001",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "Scoped admin leakage in OrganizationsController (/sites, /groups, /audit-logs, /dashboard-stats, /scoped-roles)"
+    },
+    {
+      "id": "T0G-SEC-002",
+      "severity": "P0",
+      "status": "CLOSED",
+      "summary": "Explicit DENY fallback bypass in AdminDevicesController.issueCommand, cross-site token smuggling, siteId:null detach, unaudited device telemetry"
+    },
+    {
+      "id": "T0G-SEC-003",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "Cross-device command disclosure via org-wide idempotencyKey reuse"
+    },
+    {
+      "id": "T0G-SEC-004",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "300s stale legacy UserRole Redis cache window & inactive user/org check in HierarchicalAuthorizationService"
+    },
+    {
+      "id": "T0G-SEC-005",
+      "severity": "P0",
+      "status": "CLOSED",
+      "summary": "GROUP_ADMIN tampering with ORGANIZATION-wide policies via PATCH/POST versions/DELETE"
+    },
+    {
+      "id": "T0G-SEC-006",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "TelemetrySanitizer global regex lastIndex bypass, percent-encoded query smuggling, unsafe schemes, prototype keys, case-sensitive URL keys"
+    },
+    {
+      "id": "T0G-SEC-007",
+      "severity": "P0",
+      "status": "CLOSED",
+      "summary": "USER privacy export leaked entire org telemetry/commands; listRequests leaked org requests & artifactPath; USER erasure missed Redis session eviction"
+    },
+    {
+      "id": "T0G-SEC-008",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "Migration 11 trigger blocked revoking scoped roles after target soft-delete (fixed additively in Migration 12)"
+    },
+    {
+      "id": "T0G-SEC-009",
+      "severity": "P0",
+      "status": "CLOSED",
+      "summary": "Rust updater SemVer path traversal, missing symlink checks, fail-open empty publisher allowlist, newline canonicalization injection"
+    },
+    {
+      "id": "T0G-WIN-001",
+      "severity": "P0",
+      "status": "CLOSED_IN_SOURCE_WINDOWS_VM_BLOCKED",
+      "summary": "WiX v4 MSI ServiceInstall Arguments missing required `run` subcommand before `--service`"
+    },
+    {
+      "id": "T0G-WIN-002",
+      "severity": "P1",
+      "status": "CLOSED_IN_SOURCE_WINDOWS_VM_BLOCKED",
+      "summary": "build-and-sign-msi.ps1 referenced nonexistent crates/config/agent.default.toml instead of config/agent.default.toml"
+    },
+    {
+      "id": "T0G-C2-001",
+      "severity": "P0",
+      "status": "CLOSED",
+      "summary": "ENABLE_FOCUS_MODE sent incompatible camelCase JSON (0 rules applied), dropped errors, wiped baseline policies, and DISABLE_FOCUS_MODE failed immediate rollback"
+    },
+    {
+      "id": "T0G-OBS-001",
+      "severity": "P1",
+      "status": "CLOSED",
+      "summary": "Pino req serializer logged raw query strings and omitted REDIS/artifactPath/key redaction paths"
+    }
+  ],
+  "remediations": [
+    "Added additive Migration 12 (20261223000000_tier0g_security_hardening) without mutating Migration 11",
+    "Hardened HierarchicalAuthorizationService, requirePermission middleware, OrganizationsController, AdminDevicesController, AdminPolicyController",
+    "Hardened TelemetrySanitizer, PrivacyGovernanceService (strict USER export device scoping + Redis session eviction), PrivacyController, and Pino logger",
+    "Hardened Rust updater.rs (SemVer 2.0.0, symlink/traversal guards, fail-closed publisher pinning, canonical field validation), FocusModeEnforcer, orchestrator.rs, veyonix-agent.wxs, and build-and-sign-msi.ps1"
+  ],
+  "testsPassed": 307,
+  "testsFailed": 0,
+  "testsBlocked": 1,
+  "readinessScores": {
+    "tier0F": {
+      "mvpEngineeringCompletionPct": 95.25,
+      "controlledPilotReadinessPct": 60.0,
+      "fullInstitutionalReadinessPct": 65.75
+    },
+    "tier0G": {
+      "mvpEngineeringCompletionPct": 96.2,
+      "controlledPilotReadinessPct": 60.45,
+      "fullInstitutionalReadinessPct": 67.4
+    },
+    "delta": {
+      "mvpEngineeringCompletionPts": 0.95,
+      "controlledPilotReadinessPts": 0.45,
+      "fullInstitutionalReadinessPts": 1.65
+    }
+  },
+  "externalQualificationStates": {
+    "dockerEngineAndCompose": "BLOCKED",
+    "postgres17AndRedis7Exact": "BLOCKED",
+    "githubActionsLiveRun": "BLOCKED",
+    "nativeWindows10_11Vm": "BLOCKED",
+    "productionAuthenticodeCertificate": "BLOCKED",
+    "externalEmailSmtpResend": "BLOCKED",
+    "telemetrySoak5MinStaging": "NOT RUN",
+    "telemetrySoak15MinStaging": "NOT RUN",
+    "institutionalPrivacyDpoSignOff": "BLOCKED"
+  },
+  "credentialsOrInfrastructureRequired": [
+    "Docker Engine + Docker Compose daemon",
+    "PostgreSQL 17 and Redis 7 container/host instances",
+    "Owner authorization for structured local commits and non-main branch push to trigger GitHub Actions CI",
+    "Disposable Windows 10/11 VM with MSVC toolchain & WiX v4 CLI",
+    "Institutional EV/OV Authenticode signing certificate (HSM/Key Vault/Trusted Signing)",
+    "Authorized staging SMTP or Resend sandbox credentials with SPF/DKIM/DMARC",
+    "Staging environment for 5m and 15m sustained telemetry + WebSocket soaks & off-host WAL PITR drill",
+    "Institutional Legal Counsel & Data Protection Officer (DPO) sign-off"
+  ],
+  "filesModified": [
+    "apps/backend/src/config/logger.ts",
+    "apps/backend/src/modules/identity/application/services/HierarchicalAuthorizationService.ts",
+    "apps/backend/src/modules/identity/presentation/middlewares/requirePermission.middleware.ts",
+    "apps/backend/src/modules/devices/presentation/controllers/AdminDevicesController.ts",
+    "apps/backend/src/modules/policies/presentation/controllers/AdminPolicyController.ts",
+    "apps/backend/src/modules/organizations/presentation/controllers/OrganizationsController.ts",
+    "apps/backend/src/modules/privacy/domain/TelemetrySanitizer.ts",
+    "apps/backend/src/modules/privacy/application/PrivacyGovernanceService.ts",
+    "apps/backend/src/modules/privacy/presentation/controllers/PrivacyController.ts",
+    "apps/agent/crates/veyonix-agent/src/updater.rs",
+    "apps/agent/crates/veyonix-agent/src/orchestrator.rs",
+    "apps/agent/crates/enforcement-focus/src/enforcer.rs",
+    "apps/agent/installer/windows/veyonix-agent.wxs",
+    "apps/agent/installer/windows/build-and-sign-msi.ps1"
+  ],
+  "filesCreated": [
+    "apps/backend/prisma/migrations/20261223000000_tier0g_security_hardening/migration.sql",
+    "apps/backend/tests/unit/security/Tier0GSecurityHardening.test.ts",
+    "apps/backend/tests/e2e/security/Tier0GReleaseQualification.e2e.test.ts",
+    "docs/engineering/tier-0g-release-candidate-qualification/01_T0G_EXECUTIVE_RELEASE_QUALIFICATION.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/02_INDEPENDENT_RBAC_SECURITY_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/03_MIGRATION_11_DATABASE_INTEGRITY_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/04_PRIVACY_SANITIZATION_AND_DATA_LIFECYCLE_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/05_WINDOWS_UPDATER_AND_MSI_SECURITY_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/06_C2_COMMAND_CONTRACT_AND_ENDPOINT_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/07_FRONTEND_RELEASE_CANDIDATE_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/08_EXTERNAL_INFRASTRUCTURE_QUALIFICATION.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/09_INTEGRATED_SYSTEM_FAILURE_INJECTION.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/10_BACKUP_RESTORE_AND_RECOVERY_REVALIDATION.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/11_OBSERVABILITY_AND_INCIDENT_RESPONSE.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/12_REPRODUCIBLE_RELEASE_CANDIDATE_MANIFEST.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/13_INDEPENDENT_RELEASE_SECURITY_AUDIT.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/14_EXTERNAL_BLOCKERS_AND_REMEDIATION_REGISTER.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/15_FINAL_T0G_RELEASE_GATE_SIGNOFF.md",
+    "docs/engineering/tier-0g-release-candidate-qualification/checkpoint.json"
+  ],
+  "migrationState": {
+    "count": 12,
+    "latest": "20261223000000_tier0g_security_hardening",
+    "emptyDbVerifiedPg18_6": true,
+    "incrementalUpgrade1To10Then11Then12VerifiedPg18_6": true,
+    "doubleSeedIdempotent": true,
+    "backupRestorePostMigration12VerifiedPg18_6": true,
+    "exposedTelemetryPartitions": 0
+  },
+  "artifactInventory": [
+    {
+      "name": "backend-server-esm",
+      "path": "apps/backend/dist/server.js",
+      "sha256": "56ead5717a55edac3f587df86704669a7ac1685d29f17b422b257dd1a1df7457",
+      "deterministic": true,
+      "signed": false
+    },
+    {
+      "name": "backend-worker-esm",
+      "path": "apps/backend/dist/worker.js",
+      "sha256": "559fe8ce7f227cabe8d16120ff3d6aa84e443caa3de71a39cf2e01cd7ec444cc",
+      "deterministic": true,
+      "signed": false
+    },
+    {
+      "name": "frontend-index-html",
+      "path": "apps/frontend/dist/index.html",
+      "sha256": "5fb650e67ef5e8a93b07ff131f94fb3ad4331ac5b13351518f16b09d3f3e9c75",
+      "deterministic": true,
+      "signed": false
+    },
+    {
+      "name": "frontend-entry-js",
+      "path": "apps/frontend/dist/assets/index-CYTLbM3B.js",
+      "sha256": "027416ad9f31cae60b1d68a938d1cc06b889024ca364b217f21870bd76fca97f",
+      "deterministic": true,
+      "signed": false
+    },
+    {
+      "name": "windows-agent-gnu-debug-cross-exe",
+      "path": "apps/agent/target/x86_64-pc-windows-gnu/debug/veyonix-agent.exe",
+      "sha256": "bc5b38bb8dda564a5b0ffdf3535f1711afdf4774f5d7f41550e3efba70102465",
+      "deterministic": null,
+      "signed": false,
+      "note": "UNSIGNED GNU debug cross-compile only; NOT MSVC release / NOT production eligible"
+    }
+  ],
+  "releaseCandidateStatus": "PARTIALLY_QUALIFIED_EXTERNAL_GATES_REMAIN",
+  "nextExactCommands": [
+    "Authorize and execute the 6-commit structured plan in Report 14 on feat/hardening-and-roadmap",
+    "Push feat/hardening-and-roadmap (NOT main) to run all 7 jobs in .github/workflows/ci.yml (Docker, PG 17 + Redis 7, windows-latest MSVC)",
+    "On Windows 10/11 VM: pwsh apps/agent/installer/windows/build-and-sign-msi.ps1 -Version 0.1.0 -RequireSigning",
+    "Execute staging 5m & 15m telemetry soaks, external email sandbox delivery, off-host WAL PITR restore, and DPO review"
+  ],
+  "nextRecommendedActions": [
+    "Review all 11 closed Tier 0G security findings in Report 13",
+    "Authorize structured commits and CI execution on a staging branch",
+    "Close EXT-01 through EXT-06 before authorizing the 5-10 lab-device controlled pilot",
+    "Close EXT-07 through EXT-09 before any full institutional rollout"
+  ]
+}
