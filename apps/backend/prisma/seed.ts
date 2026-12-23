@@ -114,21 +114,51 @@ async function main() {
     `✅ Seeded EDUCATION Organization: ${educationOrg.name} (${educationOrg.productEdition})`,
   );
 
-  // 2. Define System Permissions
+  // 2. Define System Permissions (Hierarchical RBAC + C2 + Privacy)
   const permissionDefs = [
-    { key: 'users.read', description: 'Can read user profiles within the organization' },
-    { key: 'users.write', description: 'Can invite and manage users within the organization' },
-    { key: 'users.delete', description: 'Can deactivate or remove users within the organization' },
-    { key: 'roles.read', description: 'Can view roles' },
-    { key: 'roles.manage', description: 'Can assign roles within the organization' },
+    { key: 'users.read', description: 'Can read user profiles within the assigned scope' },
+    { key: 'users.write', description: 'Can invite and manage users within the assigned scope' },
+    {
+      key: 'users.delete',
+      description: 'Can deactivate or remove users within the assigned scope',
+    },
+    { key: 'roles.read', description: 'Can view roles and scoped role assignments' },
+    { key: 'roles.manage', description: 'Can assign and revoke roles within the assigned scope' },
     { key: 'organizations.read', description: 'Can view organization details and dashboard stats' },
     { key: 'organizations.manage', description: 'Can manage organization settings' },
-    { key: 'devices.read', description: 'Can view devices within the organization' },
-    { key: 'devices.manage', description: 'Can enroll, assign, and revoke devices' },
-    { key: 'policies.read', description: 'Can view organization policies' },
-    { key: 'policies.manage', description: 'Can create, update, assign, and delete policies' },
-    { key: 'analytics.read', description: 'Can view device telemetry and activity analytics' },
+    { key: 'sites.read', description: 'Can view sites within the organization' },
+    { key: 'sites.manage', description: 'Can create and manage sites within the organization' },
+    { key: 'groups.read', description: 'Can view device groups within the assigned scope' },
+    {
+      key: 'groups.manage',
+      description: 'Can create and manage device groups within the assigned scope',
+    },
+    { key: 'devices.read', description: 'Can view devices within the assigned scope' },
+    {
+      key: 'devices.manage',
+      description: 'Can enroll, assign, update, and revoke devices within scope',
+    },
+    {
+      key: 'commands.execute',
+      description: 'Can issue supported C2 commands to devices within scope',
+    },
+    { key: 'policies.read', description: 'Can view policies within the assigned scope' },
+    {
+      key: 'policies.manage',
+      description: 'Can create, update, assign, and delete policies within scope',
+    },
+    {
+      key: 'analytics.read',
+      description: 'Can view device telemetry and activity analytics within scope',
+    },
     { key: 'audit.read', description: 'Can view organization audit logs' },
+    { key: 'privacy.read', description: 'Can view retention policies and privacy requests' },
+    { key: 'privacy.export', description: 'Can request and download scoped privacy data exports' },
+    { key: 'privacy.erase', description: 'Can request and execute scoped privacy data erasures' },
+    {
+      key: 'privacy.retention.manage',
+      description: 'Can configure retention policies, legal holds, and retention runs',
+    },
   ];
 
   const permissionMap = new Map<string, string>();
@@ -157,6 +187,46 @@ async function main() {
     priority: 800,
   });
 
+  const siteAdminRole = await ensureSystemRole({
+    name: 'SITE_ADMIN',
+    description:
+      'Site administrator scoped strictly to assigned site(s), their groups, and devices',
+    isDefault: false,
+    priority: 600,
+  });
+
+  const groupAdminRole = await ensureSystemRole({
+    name: 'GROUP_ADMIN',
+    description:
+      'Group administrator scoped strictly to assigned device group(s) and their devices',
+    isDefault: false,
+    priority: 500,
+  });
+
+  const deviceOperatorRole = await ensureSystemRole({
+    name: 'DEVICE_OPERATOR',
+    description:
+      'Endpoint operator permitted to manage devices and issue commands within assigned scope',
+    isDefault: false,
+    priority: 400,
+  });
+
+  const supportOperatorRole = await ensureSystemRole({
+    name: 'SUPPORT_OPERATOR',
+    description:
+      'Support operator permitted read access, diagnostics, and non-destructive troubleshooting within scope',
+    isDefault: false,
+    priority: 300,
+  });
+
+  const readOnlyOperatorRole = await ensureSystemRole({
+    name: 'READ_ONLY_OPERATOR',
+    description:
+      'Read-only auditor/operator with visibility into devices, policies, analytics, and audit logs within scope',
+    isDefault: false,
+    priority: 200,
+  });
+
   const memberRole = await ensureSystemRole({
     name: 'MEMBER',
     description: 'Standard organization member with read-only visibility',
@@ -181,8 +251,88 @@ async function main() {
     { roleId: superAdminRole.id, keys: permissionDefs.map((p) => p.key) },
     { roleId: orgAdminRole.id, keys: permissionDefs.map((p) => p.key) },
     {
+      roleId: siteAdminRole.id,
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'groups.manage',
+        'devices.read',
+        'devices.manage',
+        'commands.execute',
+        'policies.read',
+        'policies.manage',
+        'analytics.read',
+        'audit.read',
+        'users.read',
+        'roles.read',
+        'privacy.read',
+        'privacy.export',
+      ],
+    },
+    {
+      roleId: groupAdminRole.id,
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'devices.read',
+        'devices.manage',
+        'commands.execute',
+        'policies.read',
+        'policies.manage',
+        'analytics.read',
+      ],
+    },
+    {
+      roleId: deviceOperatorRole.id,
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'devices.read',
+        'devices.manage',
+        'commands.execute',
+        'policies.read',
+        'analytics.read',
+      ],
+    },
+    {
+      roleId: supportOperatorRole.id,
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'devices.read',
+        'commands.execute',
+        'policies.read',
+        'analytics.read',
+        'audit.read',
+      ],
+    },
+    {
+      roleId: readOnlyOperatorRole.id,
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'devices.read',
+        'policies.read',
+        'analytics.read',
+        'audit.read',
+        'privacy.read',
+      ],
+    },
+    {
       roleId: memberRole.id,
-      keys: ['organizations.read', 'devices.read', 'policies.read', 'analytics.read'],
+      keys: [
+        'organizations.read',
+        'sites.read',
+        'groups.read',
+        'devices.read',
+        'policies.read',
+        'analytics.read',
+      ],
     },
     { roleId: studentRole.id, keys: [] },
   ];

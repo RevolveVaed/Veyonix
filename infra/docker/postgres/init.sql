@@ -10,6 +10,24 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pg_trgm";   -- For trigram text search
 CREATE EXTENSION IF NOT EXISTS "btree_gin"; -- For composite GIN indexes
 
+-- Provision least-privilege non-superuser, NOBYPASSRLS runtime and maintenance roles.
+-- Passwords MUST NEVER be hardcoded in committed SQL; they are injected at container
+-- initialization via 02-provision-roles.sh from environment/secrets management.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'veyonix_app') THEN
+    CREATE ROLE veyonix_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'veyonix_runtime') THEN
+    CREATE ROLE veyonix_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'veyonix_maintenance') THEN
+    CREATE ROLE veyonix_maintenance LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+  END IF;
+  GRANT veyonix_app TO veyonix_runtime;
+  REVOKE veyonix_app FROM veyonix_maintenance;
+END $$;
+
 -- Set timezone
 SET timezone = 'UTC';
 

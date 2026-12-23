@@ -65,6 +65,57 @@ enum IdentityAuditAction {
   SITE_CREATED
   GROUP_CREATED
   RELEASE_PUBLISHED
+  SCOPE_ROLE_ASSIGNED
+  SCOPE_ROLE_REVOKED
+  PRIVACY_EXPORT_REQUESTED
+  PRIVACY_EXPORT_COMPLETED
+  PRIVACY_ERASURE_REQUESTED
+  PRIVACY_ERASURE_COMPLETED
+  RETENTION_POLICY_UPDATED
+  RETENTION_RUN_EXECUTED
+  TELEMETRY_READ_AUDITED
+}
+
+enum RbacScopeType {
+  ORGANIZATION
+  SITE
+  GROUP
+  DEVICE
+}
+
+enum RbacAssignmentEffect {
+  ALLOW
+  DENY
+}
+
+enum PrivacyDataCategory {
+  TELEMETRY_ACTIVITY
+  TELEMETRY_HOST_METRICS
+  DEVICE_COMMANDS
+  AUDIT_LOGS
+  EXPORT_ARTIFACTS
+}
+
+enum PrivacyRequestType {
+  EXPORT
+  ERASURE
+  RETENTION_RUN
+}
+
+enum PrivacySubjectType {
+  USER
+  DEVICE
+  ORGANIZATION
+}
+
+enum PrivacyRequestStatus {
+  PENDING
+  DRY_RUN
+  APPROVED
+  RUNNING
+  COMPLETED
+  FAILED
+  BLOCKED_LEGAL_HOLD
 }
 
 // ================================================================
@@ -105,10 +156,13 @@ model Organization {
   sites            Site[]
   deviceGroups     DeviceGroup[]
   features         OrganizationFeature[]
-  deviceCommands   DeviceCommand[]
-  telemetryBatches TelemetryBatch[]
-  updateRollouts   DeviceUpdateRollout[]
-  createdAt        DateTime                 @default(now())
+  deviceCommands    DeviceCommand[]
+  telemetryBatches  TelemetryBatch[]
+  updateRollouts    DeviceUpdateRollout[]
+  scopedAssignments ScopedRoleAssignment[]
+  retentionPolicies OrganizationRetentionPolicy[]
+  privacyRequests   PrivacyDataRequest[]
+  createdAt         DateTime                 @default(now())
   updatedAt        DateTime                 @updatedAt
   deletedAt        DateTime?
 
@@ -159,13 +213,16 @@ model DeviceGroup {
 }
 
 model DeviceGroupMembership {
-  deviceId String      @db.Uuid
-  device   Device      @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  groupId  String      @db.Uuid
-  group    DeviceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  addedAt  DateTime    @default(now())
+  deviceId       String      @db.Uuid
+  device         Device      @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  groupId        String      @db.Uuid
+  group          DeviceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  tenantId       String?     @db.Uuid
+  organizationId String?     @db.Uuid
+  addedAt        DateTime    @default(now())
 
   @@id([deviceId, groupId])
+  @@index([tenantId, organizationId])
   @@index([groupId])
   @@map("device_group_memberships")
 }
@@ -207,9 +264,10 @@ model User {
   refreshTokens      RefreshToken[]
   sessions           Session[]
   emailVerifications EmailVerification[]
-  passwordResets     PasswordReset[]
-  auditLogs          AuditLog[]
-  createdAt          DateTime                 @default(now())
+  passwordResets    PasswordReset[]
+  auditLogs         AuditLog[]
+  scopedAssignments ScopedRoleAssignment[]
+  createdAt         DateTime                 @default(now())
   updatedAt          DateTime                 @updatedAt
   deletedAt          DateTime?
 
@@ -247,9 +305,10 @@ model Role {
   isDefault      Boolean          @default(false)
   priority       Int              @default(0) // Higher resolves conflicts
   version        Int              @default(1)
-  permissions    RolePermission[]
-  memberships    UserRole[]
-  invitations    Invitation[]
+  permissions       RolePermission[]
+  memberships       UserRole[]
+  scopedAssignments ScopedRoleAssignment[]
+  invitations       Invitation[]
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
   deletedAt      DateTime?
@@ -295,10 +354,11 @@ model UserRole {
 // ================================================================
 
 model Session {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId        String    @db.Uuid
-  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  deviceName    String?
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId         String    @db.Uuid
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String?   @db.Uuid
+  deviceName     String?
   deviceType    String?
   platform      String?
   browser       String?
@@ -312,6 +372,7 @@ model Session {
   refreshTokens RefreshToken[]
 
   @@index([userId])
+  @@index([organizationId])
   @@map("sessions")
 }
 
@@ -344,6 +405,7 @@ model Invitation {
   organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   email           String
   normalizedEmail String
+  tenantId        String?      @db.Uuid
   roleId          String?      @db.Uuid
   role            Role?        @relation(fields: [roleId], references: [id], onDelete: SetNull)
   tokenHash       String       @unique
@@ -352,6 +414,7 @@ model Invitation {
   acceptedAt      DateTime?
   createdAt       DateTime     @default(now())
 
+  @@index([tenantId, organizationId])
   @@index([organizationId])
   @@index([normalizedEmail])
   @@map("invitations")
@@ -362,15 +425,22 @@ model Invitation {
 // ================================================================
 
 model EmailVerification {
-  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId    String    @db.Uuid
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  tokenHash String    @unique
-  expiresAt DateTime
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String    @db.Uuid
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId   String?   @db.Uuid
+  tokenHash        String    @unique
+  tokenNonce       String?
+  deliveryStatus   String    @default("PENDING")
+  deliveryAttempts Int       @default(0)
+  deliveredAt      DateTime?
+  lastError        String?
+  expiresAt        DateTime
+  usedAt           DateTime?
+  createdAt        DateTime  @default(now())
 
   @@index([userId])
+  @@index([organizationId])
   @@map("email_verifications")
 }
 
@@ -462,14 +532,17 @@ model Device {
 }
 
 model DeviceAssignment {
-  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  deviceId   String    @db.Uuid
-  device     Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  userId     String?   @db.Uuid
-  assignedAt DateTime  @default(now())
-  assignedBy String    @db.Uuid
-  removedAt  DateTime?
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?   @db.Uuid
+  organizationId String?   @db.Uuid
+  deviceId       String    @db.Uuid
+  device         Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  userId         String?   @db.Uuid
+  assignedAt     DateTime  @default(now())
+  assignedBy     String    @db.Uuid
+  removedAt      DateTime?
 
+  @@index([tenantId, organizationId])
   @@index([deviceId])
   @@index([userId])
   @@map("device_assignments")
@@ -477,6 +550,7 @@ model DeviceAssignment {
 
 model EnrollmentToken {
   id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?      @db.Uuid
   organizationId String       @db.Uuid
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   siteId         String?      @db.Uuid
@@ -488,6 +562,7 @@ model EnrollmentToken {
   createdBy      String       @db.Uuid
   createdAt      DateTime     @default(now())
 
+  @@index([tenantId, organizationId])
   @@index([organizationId])
   @@map("enrollment_tokens")
 }
@@ -498,6 +573,7 @@ model EnrollmentToken {
 
 model AuditLog {
   id             String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?             @db.Uuid
   correlationId  String?
   requestId      String?
   source         AuditSource         @default(SYSTEM)
@@ -513,7 +589,9 @@ model AuditLog {
   userAgent      String?
   createdAt      DateTime            @default(now())
 
+  @@index([tenantId, organizationId])
   @@index([organizationId])
+  @@index([organizationId, createdAt])
   @@index([actorId])
   @@index([targetId])
   @@index([action])
@@ -555,28 +633,35 @@ model Policy {
 }
 
 model PolicyVersion {
-  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  policyId      String   @db.Uuid
-  policy        Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
-  versionNumber Int
-  configuration Json
-  createdBy     String   @db.Uuid
-  createdAt     DateTime @default(now())
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?  @db.Uuid
+  organizationId String?  @db.Uuid
+  policyId       String   @db.Uuid
+  policy         Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  versionNumber  Int
+  configuration  Json
+  createdBy      String   @db.Uuid
+  createdAt      DateTime @default(now())
 
   @@unique([policyId, versionNumber])
+  @@index([tenantId, organizationId])
   @@map("policy_versions")
 }
 
 model PolicyAssignment {
-  id         String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  policyId   String           @db.Uuid
-  policy     Policy           @relation(fields: [policyId], references: [id], onDelete: Cascade)
-  targetType PolicyTargetType
-  targetId   String           @db.Uuid
-  priority   Int              @default(0)
-  assignedBy String           @db.Uuid
-  createdAt  DateTime         @default(now())
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?          @db.Uuid
+  organizationId String?          @db.Uuid
+  policyId       String           @db.Uuid
+  policy         Policy           @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  targetType     PolicyTargetType
+  targetId       String           @db.Uuid
+  priority       Int              @default(0)
+  assignedBy     String           @db.Uuid
+  createdAt      DateTime         @default(now())
 
+  @@index([tenantId, organizationId])
+  @@index([organizationId])
   @@index([policyId])
   @@index([targetType, targetId])
   @@map("policy_assignments")
@@ -652,6 +737,7 @@ model DeviceCommand {
   @@unique([organizationId, idempotencyKey])
   @@index([tenantId, organizationId])
   @@index([deviceId, status, expiresAt])
+  @@index([status, expiresAt])
   @@map("device_commands")
 }
 
@@ -676,13 +762,16 @@ model TelemetryBatch {
 }
 
 model TelemetryEventDedup {
-  deviceId   String   @db.Uuid
-  device     Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  eventId    String   @db.Uuid
-  occurredAt DateTime
-  ingestedAt DateTime @default(now())
+  deviceId       String   @db.Uuid
+  device         Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  tenantId       String?  @db.Uuid
+  organizationId String?  @db.Uuid
+  eventId        String   @db.Uuid
+  occurredAt     DateTime
+  ingestedAt     DateTime @default(now())
 
   @@id([deviceId, eventId])
+  @@index([tenantId, organizationId])
   @@index([ingestedAt])
   @@map("telemetry_event_dedup")
 }
@@ -726,4 +815,84 @@ model DeviceUpdateRollout {
   @@index([tenantId, organizationId])
   @@index([releaseId])
   @@map("device_update_rollouts")
+}
+
+// ================================================================
+// HIERARCHICAL RBAC (ORGANIZATION -> SITE -> GROUP -> DEVICE)
+// ================================================================
+
+model ScopedRoleAssignment {
+  id             String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?              @db.Uuid
+  organizationId String               @db.Uuid
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String               @db.Uuid
+  user           User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId         String               @db.Uuid
+  role           Role                 @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  scopeType      RbacScopeType
+  scopeId        String               @db.Uuid
+  effect         RbacAssignmentEffect @default(ALLOW)
+  assignedBy     String               @db.Uuid
+  revokedAt      DateTime?
+  revokedBy      String?              @db.Uuid
+  revokedReason  String?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  @@index([tenantId, organizationId])
+  @@index([organizationId, userId, revokedAt])
+  @@index([organizationId, scopeType, scopeId])
+  @@map("scoped_role_assignments")
+}
+
+// ================================================================
+// PRIVACY, RETENTION, EXPORT & ERASURE GOVERNANCE
+// ================================================================
+
+model OrganizationRetentionPolicy {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String?             @db.Uuid
+  organizationId  String              @db.Uuid
+  organization    Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  category        PrivacyDataCategory
+  retentionDays   Int
+  legalHold       Boolean             @default(false)
+  legalHoldReason String?
+  legalHoldSetBy  String?             @db.Uuid
+  updatedBy       String?             @db.Uuid
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@unique([organizationId, category])
+  @@index([tenantId, organizationId])
+  @@map("organization_retention_policies")
+}
+
+model PrivacyDataRequest {
+  id             String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?              @db.Uuid
+  organizationId String               @db.Uuid
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  requestType    PrivacyRequestType
+  subjectType    PrivacySubjectType
+  subjectId      String               @db.Uuid
+  scopeType      RbacScopeType        @default(ORGANIZATION)
+  scopeId        String               @db.Uuid
+  status         PrivacyRequestStatus @default(PENDING)
+  categories     String[]             @default([])
+  dryRun         Boolean              @default(false)
+  requestedBy    String               @db.Uuid
+  approvedBy     String?              @db.Uuid
+  resultSummary  Json?
+  artifactPath   String?
+  expiresAt      DateTime?
+  errorMessage   String?
+  createdAt      DateTime             @default(now())
+  completedAt    DateTime?
+
+  @@index([tenantId, organizationId])
+  @@index([organizationId, requestType, createdAt])
+  @@index([organizationId, subjectType, subjectId])
+  @@map("privacy_data_requests")
 }
