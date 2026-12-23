@@ -3,6 +3,7 @@ import { uuidv7 } from 'uuidv7';
 export interface SessionProps {
   id: string;
   userId: string;
+  organizationId: string | null;
   deviceName: string | null;
   deviceType: string | null;
   platform: string | null;
@@ -25,6 +26,7 @@ export class SessionEntity {
 
   static create(data: {
     userId: string;
+    organizationId?: string | null;
     expiresAt: Date;
     deviceName?: string | null;
     deviceType?: string | null;
@@ -36,6 +38,7 @@ export class SessionEntity {
     return new SessionEntity({
       id: uuidv7(),
       userId: data.userId,
+      organizationId: data.organizationId ?? null,
       deviceName: data.deviceName ?? null,
       deviceType: data.deviceType ?? null,
       platform: data.platform ?? null,
@@ -54,19 +57,48 @@ export class SessionEntity {
     return new SessionEntity(props);
   }
 
-  get id(): string { return this.props.id; }
-  get userId(): string { return this.props.userId; }
-  get deviceName(): string | null { return this.props.deviceName; }
-  get deviceType(): string | null { return this.props.deviceType; }
-  get platform(): string | null { return this.props.platform; }
-  get browser(): string | null { return this.props.browser; }
-  get location(): string | null { return this.props.location; }
-  get ipAddress(): string | null { return this.props.ipAddress; }
-  get expiresAt(): Date { return this.props.expiresAt; }
-  get revokedAt(): Date | null { return this.props.revokedAt; }
-  get revokedReason(): string | null { return this.props.revokedReason; }
-  get createdAt(): Date { return this.props.createdAt; }
-  get lastActiveAt(): Date { return this.props.lastActiveAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get userId(): string {
+    return this.props.userId;
+  }
+  get organizationId(): string | null {
+    return this.props.organizationId;
+  }
+  get deviceName(): string | null {
+    return this.props.deviceName;
+  }
+  get deviceType(): string | null {
+    return this.props.deviceType;
+  }
+  get platform(): string | null {
+    return this.props.platform;
+  }
+  get browser(): string | null {
+    return this.props.browser;
+  }
+  get location(): string | null {
+    return this.props.location;
+  }
+  get ipAddress(): string | null {
+    return this.props.ipAddress;
+  }
+  get expiresAt(): Date {
+    return this.props.expiresAt;
+  }
+  get revokedAt(): Date | null {
+    return this.props.revokedAt;
+  }
+  get revokedReason(): string | null {
+    return this.props.revokedReason;
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
+  get lastActiveAt(): Date {
+    return this.props.lastActiveAt;
+  }
 
   isExpired(): boolean {
     return this.props.expiresAt < new Date();

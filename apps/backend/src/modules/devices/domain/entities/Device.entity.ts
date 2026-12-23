@@ -1,4 +1,5 @@
-export type DeviceStatus = 'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'REVOKED' | 'DECOMMISSIONED';
+export type DeviceStatus =
+  'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'QUARANTINED' | 'REVOKED' | 'DECOMMISSIONED';
 export type EnrollmentStatus = 'PENDING' | 'COMPLETED' | 'FAILED';
 export type EnrollmentMethod = 'MANUAL' | 'GPO' | 'INTUNE' | 'JAMF' | 'OTHER';
 
@@ -28,12 +29,22 @@ export class DeviceEntity {
     this.props = { ...props };
   }
 
-  get id() { return this.props.id; }
-  get organizationId() { return this.props.organizationId; }
-  get deviceSecretHash() { return this.props.deviceSecretHash; }
-  get status() { return this.props.status; }
-  get enrollmentStatus() { return this.props.enrollmentStatus; }
-  
+  get id() {
+    return this.props.id;
+  }
+  get organizationId() {
+    return this.props.organizationId;
+  }
+  get deviceSecretHash() {
+    return this.props.deviceSecretHash;
+  }
+  get status() {
+    return this.props.status;
+  }
+  get enrollmentStatus() {
+    return this.props.enrollmentStatus;
+  }
+
   updateHeartbeat(): void {
     this.props.lastSeenAt = new Date();
     this.props.updatedAt = new Date();

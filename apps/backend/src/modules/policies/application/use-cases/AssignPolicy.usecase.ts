@@ -7,7 +7,7 @@ import crypto from 'crypto';
 export class AssignPolicyUseCase {
   constructor(
     private assignmentRepo: IPolicyAssignmentRepository,
-    private policyRepo: IPolicyRepository
+    private policyRepo: IPolicyRepository,
   ) {}
 
   async execute(dto: AssignPolicyDTO): Promise<{ assignmentId: string }> {
@@ -17,7 +17,7 @@ export class AssignPolicyUseCase {
     }
 
     const assignmentId = crypto.randomUUID();
-    
+
     await this.assignmentRepo.createAssignment({
       id: assignmentId,
       policyId: dto.policyId,

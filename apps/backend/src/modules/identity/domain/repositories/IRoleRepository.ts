@@ -13,6 +13,9 @@ export interface IRoleRepository {
   findDefaultForOrganization(organizationId: string): Promise<RoleEntity | null>;
   findSystemRole(name: string): Promise<RoleEntity | null>;
   getPermissionsForUser(userId: string, organizationId?: string): Promise<string[]>;
-  getRolesForUserInOrganization?(userId: string, organizationId: string): Promise<UserRoleSummary[]>;
+  getRolesForUserInOrganization?(
+    userId: string,
+    organizationId: string,
+  ): Promise<UserRoleSummary[]>;
   isSuperAdmin?(userId: string): Promise<boolean>;
 }

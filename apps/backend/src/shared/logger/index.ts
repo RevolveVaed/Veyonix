@@ -1,6 +1,6 @@
 /**
  * Veyonix — Shared Logger Instances
- * 
+ *
  * Each logger is a child of the root Pino logger with a fixed
  * 'context' field so log streams can be filtered in Loki/Grafana.
  */

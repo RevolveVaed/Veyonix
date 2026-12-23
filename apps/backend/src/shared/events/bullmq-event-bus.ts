@@ -2,7 +2,13 @@ import type { Queue } from 'bullmq';
 
 import { EventBus } from './event-bus.interface';
 import { DomainEvent, DomainEventType } from './event-bus';
-import { analyticsQueue, emailQueue, notificationsQueue, policySyncQueue, agentQueue } from '@/queues';
+import {
+  analyticsQueue,
+  emailQueue,
+  notificationsQueue,
+  policySyncQueue,
+  agentQueue,
+} from '@/queues';
 
 type QueueName = 'analytics' | 'email' | 'notifications' | 'policy-sync' | 'agent';
 
@@ -37,7 +43,7 @@ export class BullMQEventBus implements EventBus {
       organizationId?: string;
       payload: T;
       metadata?: Record<string, unknown>;
-    }
+    },
   ): Promise<void> {
     const event: DomainEvent<T> = {
       type,
@@ -54,8 +60,8 @@ export class BullMQEventBus implements EventBus {
       routes.map((queueName) =>
         this.queueMap[queueName].add(type, event, {
           jobId: `${type}:${options.aggregateId}:${Date.now()}`,
-        })
-      )
+        }),
+      ),
     );
   }
 }

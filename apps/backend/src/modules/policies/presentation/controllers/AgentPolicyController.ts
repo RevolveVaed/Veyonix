@@ -1,9 +1,11 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import type { CompiledPolicy } from '@/generated/prisma/client';
+import type { CompiledPolicy, PrismaClient } from '@/generated/prisma/client';
+import { withDeviceContext } from '@/bootstrap/prisma';
 import type { RedisPolicyCache } from '../../infrastructure/redis/RedisPolicyCache';
 import type { PrismaCompiledPolicyRepository } from '../../infrastructure/prisma/PrismaCompiledPolicyRepository';
 
 export interface AgentPolicyControllerDeps {
+  prisma: PrismaClient;
   redisPolicyCache: RedisPolicyCache;
   compiledPolicyRepository: PrismaCompiledPolicyRepository;
 }
@@ -12,9 +14,10 @@ export class AgentPolicyController {
   constructor(private readonly deps: AgentPolicyControllerDeps) {}
 
   async fetchPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const deviceId = request.deviceId ?? request.device?.id;
+    const device = request.device;
+    const deviceId = device?.id ?? request.deviceId;
 
-    if (!deviceId) {
+    if (!device || !deviceId) {
       await reply.status(401).send({
         success: false,
         error: { code: 'UNAUTHORIZED', message: 'Device authentication required.' },
@@ -31,7 +34,15 @@ export class AgentPolicyController {
     }
 
     if (!policy) {
-      policy = await this.deps.compiledPolicyRepository.findByDeviceId(deviceId);
+      policy = await withDeviceContext(
+        this.deps.prisma,
+        {
+          tenantId: device.tenantId,
+          organizationId: device.organizationId,
+          deviceId,
+        },
+        () => this.deps.compiledPolicyRepository.findByDeviceId(deviceId),
+      );
       if (policy) {
         try {
           await this.deps.redisPolicyCache.setCompiledPolicy(deviceId, policy);

@@ -14,8 +14,12 @@ export class DeviceAssignmentEntity {
     this.props = { ...props };
   }
 
-  get id() { return this.props.id; }
-  get deviceId() { return this.props.deviceId; }
+  get id() {
+    return this.props.id;
+  }
+  get deviceId() {
+    return this.props.deviceId;
+  }
 
   close(removedAt: Date = new Date()): void {
     this.props.removedAt = removedAt;

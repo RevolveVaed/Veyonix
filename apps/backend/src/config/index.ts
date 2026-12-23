@@ -1,131 +1,325 @@
 import { z } from 'zod';
 
-const envSchema = z.object({
-  // Application
-  NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
-  APP_NAME: z.string().default('Veyonix'),
-  APP_VERSION: z.string().default('0.1.0'),
-  APP_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
-  APP_HOST: z.string().default('0.0.0.0'),
-  APP_BASE_URL: z.string().url().default('http://localhost:3000'),
-  ERROR_DOCS_BASE_URL: z.string().url().optional(),
-  APP_CONTACT_NAME: z.string().default('Veyonix Engineering'),
-  APP_CONTACT_EMAIL: z.string().email().default('engineering@veyonix.com'),
-  APP_LICENSE_NAME: z.string().default('Proprietary'),
-  APP_LICENSE_URL: z.string().url().optional(),
-  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(10000),
+const TRUE_VALUES = new Set(['true', '1']);
+const FALSE_VALUES = new Set(['false', '0']);
 
-  // Database
-  DATABASE_URL: z.string().min(1),
-  DATABASE_POOL_MIN: z.coerce.number().int().default(2),
-  DATABASE_POOL_MAX: z.coerce.number().int().default(20),
+/**
+ * Strict boolean parser for environment variables (IRA-004).
+ *
+ * Accepts ONLY `'true'`, `'false'`, `'1'`, `'0'` (case-insensitive, trimmed), or
+ * native booleans. Rejects empty strings, `'yes'`, `'no'`, `'enabled'`, `'disabled'`,
+ * and arbitrary strings so misconfigured flags can never silently flip to `true`.
+ */
+export function envBoolean(defaultValue: boolean) {
+  return z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined) return defaultValue;
+      if (typeof val === 'boolean') return val;
+      const normalized = val.trim().toLowerCase();
+      if (TRUE_VALUES.has(normalized)) return true;
+      if (FALSE_VALUES.has(normalized)) return false;
+      ctx.addIssue({
+        code: 'custom',
+        message: `Invalid boolean environment value '${val}'. Expected one of: true, false, 1, 0.`,
+      });
+      return z.NEVER;
+    });
+}
 
-  // Redis
-  REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
-  REDIS_KEY_PREFIX: z.string().default('veyonix:'),
-  REDIS_PASSWORD: z.string().optional(),
-  REDIS_DB: z.coerce.number().int().default(0),
-  REDIS_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(500).default(10000),
-  REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
-  REDIS_MAX_RETRIES_PER_REQUEST: z.coerce.number().int().min(1).default(3),
-  REDIS_RETRY_BASE_DELAY_MS: z.coerce.number().int().min(50).default(200),
-  REDIS_RETRY_MAX_DELAY_MS: z.coerce.number().int().min(200).default(3000),
+/**
+ * Optional strict boolean parser (returns `undefined` when env var is omitted).
+ */
+export function optionalEnvBoolean() {
+  return z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined) return undefined;
+      if (typeof val === 'boolean') return val;
+      const normalized = val.trim().toLowerCase();
+      if (TRUE_VALUES.has(normalized)) return true;
+      if (FALSE_VALUES.has(normalized)) return false;
+      ctx.addIssue({
+        code: 'custom',
+        message: `Invalid boolean environment value '${val}'. Expected one of: true, false, 1, 0.`,
+      });
+      return z.NEVER;
+    });
+}
 
-  // JWT & Auth Security
-  JWT_ACCESS_SECRET: z.string().min(32),
-  JWT_REFRESH_SECRET: z.string().min(32),
-  JWT_AGENT_SECRET: z.string().min(32),
-  JWT_ACCESS_TTL: z.coerce.number().int().default(900),
-  JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
-  JWT_REMEMBER_ME_TTL: z.coerce.number().int().default(7776000),
-  JWT_AGENT_TTL: z.coerce.number().int().default(3600),
-  JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
-  JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
-  PASSWORD_RESET_TTL: z.coerce.number().int().default(3600),
-  COOKIE_REFRESH_NAME: z.string().min(1).default('veyonix_refresh'),
-  COOKIE_REFRESH_PATH: z.string().min(1).default('/api/v1/auth'),
-  AUTH_MAX_FAILED_ATTEMPTS: z.coerce.number().int().min(1).default(5),
-  AUTH_LOCKOUT_DURATION_MS: z.coerce.number().int().min(1000).default(1800000),
-  BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(10).max(15).default(12),
-  DEVICE_REVOCATION_CACHE_TTL: z.coerce.number().int().min(60).default(86400),
+export const envSchema = z
+  .object({
+    // Application
+    NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
+    APP_NAME: z.string().default('Veyonix'),
+    APP_VERSION: z.string().default('0.1.0'),
+    APP_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+    APP_HOST: z.string().default('0.0.0.0'),
+    APP_BASE_URL: z.string().url().default('http://localhost:3000'),
+    ERROR_DOCS_BASE_URL: z.string().url().optional(),
+    APP_CONTACT_NAME: z.string().default('Veyonix Engineering'),
+    APP_CONTACT_EMAIL: z.string().email().default('engineering@veyonix.com'),
+    APP_LICENSE_NAME: z.string().default('Proprietary'),
+    APP_LICENSE_URL: z.string().url().optional(),
+    SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(10000),
 
-  // Transport & Ingestion Limits
-  WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().min(1024).default(1048576),
-  UPLOAD_MAX_FILE_SIZE_BYTES: z.coerce.number().int().min(1024).default(52428800),
-  UPLOAD_MAX_FILES: z.coerce.number().int().min(1).default(10),
-  TELEMETRY_MAX_BATCH_SIZE: z.coerce.number().int().min(1).max(5000).default(500),
+    // Database (Migration Owner vs Least-Privilege Runtime & Maintenance Roles — IRA-001 / DEF-016)
+    PROCESS_ROLE: z.enum(['api', 'worker', 'migration', 'test']).optional(),
+    DATABASE_URL: z
+      .string()
+      .min(1)
+      .regex(/^postgres(ql)?:\/\//i, 'DATABASE_URL must be a valid PostgreSQL connection URI')
+      .optional(),
+    DATABASE_RUNTIME_URL: z
+      .string()
+      .min(1)
+      .regex(
+        /^postgres(ql)?:\/\//i,
+        'DATABASE_RUNTIME_URL must be a valid PostgreSQL connection URI',
+      )
+      .optional(),
+    DATABASE_MAINTENANCE_URL: z
+      .string()
+      .min(1)
+      .regex(
+        /^postgres(ql)?:\/\//i,
+        'DATABASE_MAINTENANCE_URL must be a valid PostgreSQL connection URI',
+      )
+      .optional(),
+    RLS_ENFORCE_RUNTIME_ROLE: optionalEnvBoolean(),
+    DATABASE_POOL_MIN: z.coerce.number().int().min(0).default(2),
+    DATABASE_POOL_MAX: z.coerce.number().int().min(1).default(20),
+    DATABASE_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(500).max(60000).default(5000),
+    DATABASE_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
+    DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300000).default(30000),
 
-  // CORS & Proxy Trust
-  CORS_ORIGINS: z.string().default('http://localhost:5173'),
-  TRUST_PROXY: z.string().optional(),
+    // Redis
+    REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+    REDIS_KEY_PREFIX: z.string().default('veyonix:'),
+    REDIS_PASSWORD: z.string().optional(),
+    REDIS_DB: z.coerce.number().int().default(0),
+    REDIS_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(500).default(10000),
+    REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().min(500).default(5000),
+    REDIS_MAX_RETRIES_PER_REQUEST: z.coerce.number().int().min(1).default(3),
+    REDIS_RETRY_BASE_DELAY_MS: z.coerce.number().int().min(50).default(200),
+    REDIS_RETRY_MAX_DELAY_MS: z.coerce.number().int().min(200).default(3000),
 
-  // Rate Limiting
-  RATE_LIMIT_MAX: z.coerce.number().int().default(100),
-  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().default(60000),
-  RATE_LIMIT_AUTH_MAX: z.coerce.number().int().default(10),
-  RATE_LIMIT_AUTH_WINDOW_MS: z.coerce.number().int().default(900000),
-  RATE_LIMIT_AGENT_ENROLL_MAX: z.coerce.number().int().default(5),
-  RATE_LIMIT_AGENT_ENROLL_WINDOW_MS: z.coerce.number().int().default(60000),
+    // JWT & Auth Security
+    JWT_ACCESS_SECRET: z.string().min(32),
+    JWT_REFRESH_SECRET: z.string().min(32),
+    JWT_AGENT_SECRET: z.string().min(32),
+    JWT_ACCESS_TTL: z.coerce.number().int().default(900),
+    JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
+    JWT_REMEMBER_ME_TTL: z.coerce.number().int().default(7776000),
+    JWT_AGENT_TTL: z.coerce.number().int().default(3600),
+    JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
+    JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+    PASSWORD_RESET_TTL: z.coerce.number().int().default(3600),
+    COOKIE_REFRESH_NAME: z.string().min(1).default('veyonix_refresh'),
+    COOKIE_REFRESH_PATH: z.string().min(1).default('/api/v1/auth'),
+    AUTH_MAX_FAILED_ATTEMPTS: z.coerce.number().int().min(1).default(5),
+    AUTH_LOCKOUT_DURATION_MS: z.coerce.number().int().min(1000).default(1800000),
+    BCRYPT_SALT_ROUNDS: z.coerce.number().int().min(10).max(15).default(12),
+    DEVICE_REVOCATION_CACHE_TTL: z.coerce.number().int().min(60).default(86400),
 
-  // Observability / Ops
-  METRICS_TOKEN: z.string().min(16).optional(),
-  OTEL_ENABLED: z.coerce.boolean().default(false),
-  OTEL_SERVICE_NAME: z.string().min(1).default('veyonix-api'),
-  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+    // Transport & Ingestion Limits
+    WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().min(1024).default(1048576),
+    WS_MAX_FRAMES_PER_WINDOW: z.coerce.number().int().min(5).max(10000).default(60),
+    WS_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(300000).default(10000),
+    WS_MAX_INFLIGHT_FRAMES: z.coerce.number().int().min(1).max(100).default(8),
+    WS_MAX_INVALID_FRAMES: z.coerce.number().int().min(1).max(100).default(10),
+    UPLOAD_MAX_FILE_SIZE_BYTES: z.coerce.number().int().min(1024).default(52428800),
+    UPLOAD_MAX_FILES: z.coerce.number().int().min(1).default(10),
+    TELEMETRY_MAX_BATCH_SIZE: z.coerce.number().int().min(1).max(5000).default(500),
 
-  // Worker Runtime
-  WORKER_CONCURRENCY_POLICY_SYNC: z.coerce.number().int().min(1).default(5),
-  WORKER_CONCURRENCY_AGENT: z.coerce.number().int().min(1).default(10),
-  WORKER_CONCURRENCY_ANALYTICS: z.coerce.number().int().min(1).default(5),
-  WORKER_CONCURRENCY_EMAIL: z.coerce.number().int().min(1).default(3),
-  WORKER_CONCURRENCY_NOTIFICATIONS: z.coerce.number().int().min(1).default(5),
-  WORKER_CONCURRENCY_REPORTS: z.coerce.number().int().min(1).default(2),
-  WORKER_CONCURRENCY_CLEANUP: z.coerce.number().int().min(1).default(1),
-  WORKER_CONCURRENCY_WEBHOOKS: z.coerce.number().int().min(1).default(5),
-  TELEMETRY_DEDUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(45),
+    // CORS & Proxy Trust
+    CORS_ORIGINS: z.string().default('http://localhost:5173'),
+    TRUST_PROXY: z.string().optional(),
 
-  // Storage
-  STORAGE_PROVIDER: z.enum(['LOCAL', 'S3', 'CLOUDFLARE_R2', 'AZURE_BLOB']).default('LOCAL'),
-  STORAGE_LOCAL_PATH: z.string().default('./uploads'),
-  S3_BUCKET: z.string().optional(),
-  S3_REGION: z.string().optional(),
-  S3_ACCESS_KEY_ID: z.string().optional(),
-  S3_SECRET_ACCESS_KEY: z.string().optional(),
-  S3_ENDPOINT: z.string().optional(),
+    // Rate Limiting
+    RATE_LIMIT_MAX: z.coerce.number().int().default(100),
+    RATE_LIMIT_WINDOW_MS: z.coerce.number().int().default(60000),
+    RATE_LIMIT_AUTH_MAX: z.coerce.number().int().default(10),
+    RATE_LIMIT_AUTH_WINDOW_MS: z.coerce.number().int().default(900000),
+    RATE_LIMIT_AGENT_ENROLL_MAX: z.coerce.number().int().default(5),
+    RATE_LIMIT_AGENT_ENROLL_WINDOW_MS: z.coerce.number().int().default(60000),
 
-  // Mail
-  MAIL_PROVIDER: z.enum(['RESEND', 'SES', 'SMTP', 'SENDGRID']).default('SMTP'),
-  MAIL_FROM_NAME: z.string().default('Veyonix'),
-  MAIL_FROM_ADDRESS: z.string().email().default('noreply@veyonix.com'),
-  RESEND_API_KEY: z.string().optional(),
-  SMTP_HOST: z.string().default('localhost'),
-  SMTP_PORT: z.coerce.number().int().default(1025),
-  SMTP_SECURE: z.coerce.boolean().default(false),
-  SMTP_USER: z.string().optional(),
-  SMTP_PASS: z.string().optional(),
+    // Observability / Ops
+    METRICS_TOKEN: z.string().min(16).optional(),
+    OTEL_ENABLED: envBoolean(false),
+    OTEL_SERVICE_NAME: z.string().min(1).default('veyonix-api'),
+    OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
 
-  // Agent
-  AGENT_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().default(30000),
-  AGENT_OFFLINE_THRESHOLD_MS: z.coerce.number().int().default(120000),
-  AGENT_MAX_CONNECTIONS: z.coerce.number().int().default(10000),
-  AGENT_JWT_CERTIFICATE_TTL_DAYS: z.coerce.number().int().default(365),
-  AGENT_AUTH_CHALLENGE_TTL_SECS: z.coerce.number().int().min(10).max(300).default(60),
-  AGENT_POLICY_SYNC_INTERVAL_SECS: z.coerce.number().int().min(10).default(300),
-  AGENT_TELEMETRY_FLUSH_INTERVAL_SECS: z.coerce.number().int().min(10).default(60),
-  AGENT_COMMAND_DEFAULT_TTL_SECS: z.coerce.number().int().min(30).default(3600),
+    // Worker Runtime
+    WORKER_HEALTH_HOST: z.string().default('0.0.0.0'),
+    WORKER_HEALTH_PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+    WORKER_CONCURRENCY_POLICY_SYNC: z.coerce.number().int().min(1).default(5),
+    WORKER_CONCURRENCY_AGENT: z.coerce.number().int().min(1).default(10),
+    WORKER_CONCURRENCY_ANALYTICS: z.coerce.number().int().min(1).default(5),
+    WORKER_CONCURRENCY_EMAIL: z.coerce.number().int().min(1).default(3),
+    WORKER_CONCURRENCY_NOTIFICATIONS: z.coerce.number().int().min(1).default(5),
+    WORKER_CONCURRENCY_REPORTS: z.coerce.number().int().min(1).default(2),
+    WORKER_CONCURRENCY_CLEANUP: z.coerce.number().int().min(1).default(1),
+    WORKER_CONCURRENCY_WEBHOOKS: z.coerce.number().int().min(1).default(5),
+    TELEMETRY_DEDUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(45),
 
-  // Logging
-  LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),
-  LOG_PRETTY: z.coerce.boolean().default(false),
+    // Storage
+    STORAGE_PROVIDER: z.enum(['LOCAL', 'S3', 'CLOUDFLARE_R2', 'AZURE_BLOB']).default('LOCAL'),
+    STORAGE_LOCAL_PATH: z.string().default('./uploads'),
+    S3_BUCKET: z.string().optional(),
+    S3_REGION: z.string().optional(),
+    S3_ACCESS_KEY_ID: z.string().optional(),
+    S3_SECRET_ACCESS_KEY: z.string().optional(),
+    S3_ENDPOINT: z.string().optional(),
 
-  // Swagger
-  SWAGGER_ENABLED: z.coerce.boolean().default(true),
-  SWAGGER_HOST: z.string().default('localhost:3000'),
-  SWAGGER_ROUTE_PREFIX: z.string().default('/docs'),
+    // Mail
+    MAIL_PROVIDER: z.enum(['RESEND', 'SES', 'SMTP', 'SENDGRID']).default('SMTP'),
+    MAIL_FROM_NAME: z.string().default('Veyonix'),
+    MAIL_FROM_ADDRESS: z.string().email().default('noreply@veyonix.com'),
+    RESEND_API_KEY: z.string().optional(),
+    SMTP_HOST: z.string().default('localhost'),
+    SMTP_PORT: z.coerce.number().int().default(1025),
+    SMTP_SECURE: envBoolean(false),
+    SMTP_USER: z.string().optional(),
+    SMTP_PASS: z.string().optional(),
 
-  // Feature Flags
-  FEATURE_FLAG_CACHE_TTL_MS: z.coerce.number().int().default(60000),
-});
+    // Agent
+    AGENT_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().default(30000),
+    AGENT_OFFLINE_THRESHOLD_MS: z.coerce.number().int().default(120000),
+    HEARTBEAT_HEALTHY_MINUTES: z.coerce.number().int().min(1).max(1440).default(5),
+    HEARTBEAT_DEGRADED_MINUTES: z.coerce.number().int().min(2).max(10080).default(15),
+    AGENT_MAX_CONNECTIONS: z.coerce.number().int().default(10000),
+    AGENT_JWT_CERTIFICATE_TTL_DAYS: z.coerce.number().int().default(365),
+    AGENT_AUTH_CHALLENGE_TTL_SECS: z.coerce.number().int().min(10).max(300).default(60),
+    AGENT_POLICY_SYNC_INTERVAL_SECS: z.coerce.number().int().min(10).default(300),
+    AGENT_TELEMETRY_FLUSH_INTERVAL_SECS: z.coerce.number().int().min(10).default(60),
+    AGENT_COMMAND_DEFAULT_TTL_SECS: z.coerce.number().int().min(30).default(3600),
+
+    // Logging
+    LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),
+    LOG_PRETTY: envBoolean(false),
+
+    // Swagger (fail-closed in production/staging unless explicitly enabled)
+    SWAGGER_ENABLED: optionalEnvBoolean(),
+    SWAGGER_HOST: z.string().default('localhost:3000'),
+    SWAGGER_ROUTE_PREFIX: z.string().default('/docs'),
+
+    // Feature Flags
+    FEATURE_FLAG_CACHE_TTL_MS: z.coerce.number().int().default(60000),
+  })
+  .superRefine((parsed, ctx) => {
+    const extractPgUser = (rawUrl?: string): string | null => {
+      if (!rawUrl) return null;
+      try {
+        const u = new URL(rawUrl);
+        return u.username ? decodeURIComponent(u.username) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    if (!parsed.DATABASE_RUNTIME_URL && !parsed.DATABASE_URL) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_RUNTIME_URL'],
+        message: 'At least one of DATABASE_RUNTIME_URL or DATABASE_URL must be configured.',
+      });
+    }
+
+    const isProdLike = parsed.NODE_ENV === 'production' || parsed.NODE_ENV === 'staging';
+    const isRuntimeProcess = parsed.PROCESS_ROLE === 'api' || parsed.PROCESS_ROLE === 'worker';
+
+    if (isProdLike && isRuntimeProcess) {
+      if (!parsed.DATABASE_RUNTIME_URL) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['DATABASE_RUNTIME_URL'],
+          message: `PROCESS_ROLE=${parsed.PROCESS_ROLE} in ${parsed.NODE_ENV} requires DATABASE_RUNTIME_URL (refusing fallback to migration-owner credentials).`,
+        });
+      }
+      if (parsed.DATABASE_URL) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['DATABASE_URL'],
+          message: `DEF-016: Migration-owner DATABASE_URL must NOT be injected into runtime PROCESS_ROLE=${parsed.PROCESS_ROLE} in ${parsed.NODE_ENV}.`,
+        });
+      }
+      const rtUser = extractPgUser(parsed.DATABASE_RUNTIME_URL);
+      const maintUser = extractPgUser(parsed.DATABASE_MAINTENANCE_URL);
+      if (rtUser && maintUser && rtUser === maintUser) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['DATABASE_MAINTENANCE_URL'],
+          message: `DATABASE_MAINTENANCE_URL must use a separate database role from DATABASE_RUNTIME_URL (both use '${rtUser}').`,
+        });
+      }
+    }
+
+    if (parsed.HEARTBEAT_DEGRADED_MINUTES <= parsed.HEARTBEAT_HEALTHY_MINUTES) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['HEARTBEAT_DEGRADED_MINUTES'],
+        message:
+          'HEARTBEAT_DEGRADED_MINUTES must be strictly greater than HEARTBEAT_HEALTHY_MINUTES.',
+      });
+    }
+
+    if (parsed.PROCESS_ROLE === 'migration' && !parsed.DATABASE_URL) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DATABASE_URL'],
+        message: 'PROCESS_ROLE=migration requires DATABASE_URL.',
+      });
+    }
+
+    if (!isProdLike) {
+      return;
+    }
+
+    const forbiddenDevCredentials = [
+      'veyonix_dev_password',
+      'veyonix_runtime_dev_password',
+      'veyonix_maintenance_dev_password',
+      'veyonix_redis_dev_password',
+      'CHANGE_ME_OWNER_PASSWORD',
+      'CHANGE_ME_RUNTIME_PASSWORD',
+      'CHANGE_ME_MAINTENANCE_PASSWORD',
+      'CHANGE_ME_REDIS_PASSWORD',
+    ];
+
+    const secretFields: Array<[keyof typeof parsed, string | undefined]> = [
+      ['DATABASE_URL', parsed.DATABASE_URL],
+      ['DATABASE_RUNTIME_URL', parsed.DATABASE_RUNTIME_URL],
+      ['DATABASE_MAINTENANCE_URL', parsed.DATABASE_MAINTENANCE_URL],
+      ['REDIS_URL', parsed.REDIS_URL],
+      ['REDIS_PASSWORD', parsed.REDIS_PASSWORD],
+    ];
+
+    for (const [field, value] of secretFields) {
+      if (!value) continue;
+      for (const forbidden of forbiddenDevCredentials) {
+        if (value.includes(forbidden)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [field],
+            message: `Refusing to start in ${parsed.NODE_ENV} with development placeholder credential in ${String(field)}.`,
+          });
+          break;
+        }
+      }
+    }
+  })
+  .transform((parsed) => {
+    const isProdLike = parsed.NODE_ENV === 'production' || parsed.NODE_ENV === 'staging';
+    return {
+      ...parsed,
+      SWAGGER_ENABLED: parsed.SWAGGER_ENABLED ?? !isProdLike,
+      RLS_ENFORCE_RUNTIME_ROLE:
+        parsed.RLS_ENFORCE_RUNTIME_ROLE ?? (isProdLike || Boolean(parsed.DATABASE_RUNTIME_URL)),
+    };
+  });
 
 export function getErrorDocsBaseUrl(
   errorDocsBaseUrl: string | undefined = env.ERROR_DOCS_BASE_URL,
@@ -134,11 +328,15 @@ export function getErrorDocsBaseUrl(
   return (errorDocsBaseUrl ?? `${appBaseUrl.replace(/\/+$/, '')}/errors`).replace(/\/+$/, '');
 }
 
+export function parseEnvFromRecord(raw: Record<string, string | undefined>) {
+  return envSchema.safeParse(raw);
+}
+
 function parseEnv() {
-  const result = envSchema.safeParse(process.env);
+  const result = parseEnvFromRecord(process.env);
 
   if (!result.success) {
-    const formatted = result.error.format();
+    const formatted = z.treeifyError(result.error);
     console.error('\n❌ Invalid environment configuration:');
     console.error(JSON.stringify(formatted, null, 2));
     console.error('\nPlease check your .env file against .env.example\n');

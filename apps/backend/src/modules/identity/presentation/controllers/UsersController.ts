@@ -1,12 +1,17 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { PrismaClient } from '@/generated/prisma/client';
+import { withOrgContextForOrg } from '@/bootstrap/prisma';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { IRoleRepository } from '../../domain/repositories/IRoleRepository';
 import type { ISessionRepository } from '../../domain/repositories/ISessionRepository';
+import type { HierarchicalAuthorizationService } from '../../application/services/HierarchicalAuthorizationService';
 
 export interface UsersControllerDeps {
+  prisma: PrismaClient;
   userRepository: IUserRepository;
   roleRepository: IRoleRepository;
   sessionRepository: ISessionRepository;
+  hierarchicalAuth: HierarchicalAuthorizationService;
 }
 
 export class IdentityUsersController {
@@ -34,6 +39,40 @@ export class IdentityUsersController {
       ? await this.deps.roleRepository.getPermissionsForUser(user.id, request.user.organizationId)
       : [];
 
+    const orgId = request.user.organizationId;
+    const { scopeSummary, assignedDevices } = orgId
+      ? await withOrgContextForOrg(this.deps.prisma, orgId, async () => {
+          const summary = await this.deps.hierarchicalAuth.getUserScopeSummary(user.id, orgId);
+          const assignments = await this.deps.prisma.deviceAssignment.findMany({
+            where: { organizationId: orgId, userId: user.id, removedAt: null },
+            include: {
+              device: {
+                select: {
+                  id: true,
+                  hostname: true,
+                  os: true,
+                  status: true,
+                  agentVersion: true,
+                  lastSeenAt: true,
+                },
+              },
+            },
+            take: 20,
+          });
+          return {
+            scopeSummary: summary,
+            assignedDevices: assignments.map((a) => ({
+              id: a.device.id,
+              hostname: a.device.hostname,
+              os: a.device.os,
+              status: a.device.status,
+              agentVersion: a.device.agentVersion,
+              lastSeenAt: a.device.lastSeenAt.toISOString(),
+            })),
+          };
+        })
+      : { scopeSummary: null, assignedDevices: [] };
+
     await reply.status(200).send({
       success: true,
       data: {
@@ -46,6 +85,8 @@ export class IdentityUsersController {
         organizationId: request.user.organizationId,
         role: request.user.role,
         permissions,
+        scopeSummary,
+        assignedDevices,
       },
     });
   }

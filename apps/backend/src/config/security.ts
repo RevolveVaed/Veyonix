@@ -27,7 +27,7 @@ export const securityConfig = {
   },
 
   helmet: {
-    contentSecurityPolicy: env.NODE_ENV === 'production',
+    contentSecurityPolicy: env.NODE_ENV === 'production' || env.NODE_ENV === 'staging',
     crossOriginEmbedderPolicy: false, // Required for Swagger UI in some browsers
   },
 
@@ -35,7 +35,7 @@ export const securityConfig = {
     name: env.COOKIE_REFRESH_NAME,
     path: env.COOKIE_REFRESH_PATH,
     httpOnly: true,
-    secure: env.NODE_ENV === 'production',
+    secure: env.NODE_ENV === 'production' || env.NODE_ENV === 'staging',
     sameSite: 'strict' as const,
     maxAge: env.JWT_REFRESH_TTL * 1000,
     maxAgeSeconds: env.JWT_REFRESH_TTL,

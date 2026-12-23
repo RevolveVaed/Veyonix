@@ -45,10 +45,7 @@ export class SecurePassword {
       errors.push('must contain at least one lowercase letter');
     if (policy.requireNumbers && !/[0-9]/.test(raw))
       errors.push('must contain at least one number');
-    if (
-      policy.requireSpecialChars &&
-      !/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(raw)
-    )
+    if (policy.requireSpecialChars && !/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(raw))
       errors.push('must contain at least one special character');
     return errors;
   }

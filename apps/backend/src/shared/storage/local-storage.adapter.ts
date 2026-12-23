@@ -14,7 +14,7 @@ export class LocalStorageAdapter implements StorageProvider {
   async upload(key: string, data: Buffer, _contentType: string): Promise<string> {
     const fullPath = path.join(this.basePath, key);
     const dir = path.dirname(fullPath);
-    
+
     // Ensure parent directory exists
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(fullPath, data);

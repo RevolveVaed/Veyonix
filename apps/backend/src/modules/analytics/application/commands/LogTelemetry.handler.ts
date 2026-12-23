@@ -1,32 +1,39 @@
 import { PolicyAction } from '@veyonix/shared-types';
 import { generateId } from '@shared/utils/id';
 import { DomainEventType, publishEvent } from '@shared/events/event-bus';
+import { sanitizeTelemetryUrl } from '@modules/privacy/domain/TelemetrySanitizer';
 import type { AnalyticsRepository } from '../../domain/repositories/analytics.repository';
 import type { LogTelemetryCommand } from './LogTelemetry.command';
 
 export class LogTelemetryHandler {
   private readonly analyticsRepository: AnalyticsRepository;
 
-  constructor(dependencies: {
-    analyticsRepository: AnalyticsRepository;
-  }) {
+  constructor(dependencies: { analyticsRepository: AnalyticsRepository }) {
     this.analyticsRepository = dependencies.analyticsRepository;
   }
 
-  async handle(deviceId: string, organizationId: string, command: LogTelemetryCommand): Promise<void> {
-    // 1. Process Website Visits
+  async handle(
+    deviceId: string,
+    organizationId: string,
+    command: LogTelemetryCommand,
+  ): Promise<void> {
+    // 1. Process Website Visits (T0F-E2: strip query strings, fragments & secrets before storage/events)
     if (command.visits.length > 0) {
-      const visitsToSave = command.visits.map((v) => ({
-        id: generateId(),
-        deviceId,
-        url: v.url,
-        domain: v.domain,
-        title: v.title,
-        category: v.category,
-        durationMs: v.durationMs,
-        action: v.action,
-        visitedAt: v.visitedAt,
-      }));
+      const visitsToSave = command.visits.map((v) => {
+        const norm = sanitizeTelemetryUrl(v.url);
+        return {
+          id: generateId(),
+          organizationId,
+          deviceId,
+          url: norm.sanitizedUrl,
+          domain: norm.domain || sanitizeTelemetryUrl(v.domain).domain,
+          title: v.title ? v.title.slice(0, 256) : undefined,
+          category: v.category,
+          durationMs: v.durationMs,
+          action: v.action,
+          visitedAt: v.visitedAt,
+        };
+      });
 
       await this.analyticsRepository.saveWebsiteVisits(visitsToSave);
 
@@ -51,6 +58,7 @@ export class LogTelemetryHandler {
     if (command.appUsages.length > 0) {
       const usagesToSave = command.appUsages.map((u) => ({
         id: generateId(),
+        organizationId,
         deviceId,
         appName: u.appName,
         bundleId: u.bundleId,

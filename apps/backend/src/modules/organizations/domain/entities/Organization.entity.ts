@@ -60,17 +60,39 @@ export class OrganizationEntity {
     });
   }
 
-  get id(): string { return this.props.id; }
-  get tenantId(): string { return this.props.tenantId; }
-  get name(): string { return this.props.name; }
-  get slug(): string { return this.props.slug; }
-  get type(): OrganizationType { return this.props.type; }
-  get productEdition(): ProductEdition { return this.props.productEdition; }
-  get isActive(): boolean { return this.props.isActive; }
-  get version(): number { return this.props.version; }
-  get createdAt(): Date { return this.props.createdAt; }
-  get updatedAt(): Date { return this.props.updatedAt; }
-  get deletedAt(): Date | null { return this.props.deletedAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get tenantId(): string {
+    return this.props.tenantId;
+  }
+  get name(): string {
+    return this.props.name;
+  }
+  get slug(): string {
+    return this.props.slug;
+  }
+  get type(): OrganizationType {
+    return this.props.type;
+  }
+  get productEdition(): ProductEdition {
+    return this.props.productEdition;
+  }
+  get isActive(): boolean {
+    return this.props.isActive;
+  }
+  get version(): number {
+    return this.props.version;
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
+  get updatedAt(): Date {
+    return this.props.updatedAt;
+  }
+  get deletedAt(): Date | null {
+    return this.props.deletedAt;
+  }
 
   update(data: { name?: string; isActive?: boolean }): void {
     if (data.name !== undefined) this.props.name = data.name;

@@ -144,6 +144,7 @@ export class LoginUserUseCase {
 
     const session = SessionEntity.create({
       userId: user.id,
+      organizationId: orgId || null,
       expiresAt: sessionExpiresAt,
       ipAddress: ctx.ipAddress,
       deviceName: dto.deviceName,

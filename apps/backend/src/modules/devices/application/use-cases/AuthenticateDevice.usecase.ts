@@ -5,7 +5,9 @@ import { DeviceNotFoundError, DeviceSuspendedError } from '../../domain/errors/D
 export class AuthenticateDeviceUseCase {
   constructor(
     private readonly deviceRepo: IDeviceRepository,
-    private readonly hashService: { compare: (data: string, encrypted: string) => Promise<boolean> }
+    private readonly hashService: {
+      compare: (data: string, encrypted: string) => Promise<boolean>;
+    },
   ) {}
 
   async execute(dto: AuthenticateDeviceDTO): Promise<boolean> {
@@ -20,7 +22,7 @@ export class AuthenticateDeviceUseCase {
     }
 
     const isValid = await this.hashService.compare(dto.deviceSecret, device.deviceSecretHash);
-    
+
     if (!isValid) {
       return false;
     }

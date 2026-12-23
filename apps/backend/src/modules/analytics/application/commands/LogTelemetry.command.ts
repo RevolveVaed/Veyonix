@@ -13,7 +13,7 @@ export const logTelemetrySchema = z.object({
         title: z.string().optional(),
         category: z.string().optional(),
         durationMs: z.number().int().optional(),
-        action: z.nativeEnum(PolicyAction),
+        action: z.enum(PolicyAction),
         visitedAt: z.coerce.date(),
       }),
     )

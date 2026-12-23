@@ -23,30 +23,48 @@ export interface ApplicationUsageEntity {
   isBlocked: boolean;
 }
 
+export interface DeviceActivitySummary {
+  totalVisits: number;
+  blockedVisits: number;
+  totalAppUsages: number;
+  blockedAppUsages: number;
+}
+
 export interface AnalyticsRepository {
-  saveWebsiteVisits(visits: Array<{
-    id: string;
-    deviceId: string;
-    url: string;
-    domain: string;
-    title?: string;
-    category?: string;
-    durationMs?: number;
-    action: PolicyAction;
-    visitedAt: Date;
-  }>): Promise<void>;
+  saveWebsiteVisits(
+    visits: Array<{
+      id: string;
+      organizationId: string;
+      deviceId: string;
+      url: string;
+      domain: string;
+      title?: string;
+      category?: string;
+      durationMs?: number;
+      action: PolicyAction;
+      visitedAt: Date;
+    }>,
+  ): Promise<void>;
 
-  saveApplicationUsage(usages: Array<{
-    id: string;
-    deviceId: string;
-    appName: string;
-    bundleId?: string;
-    durationMs: number;
-    startedAt: Date;
-    endedAt?: Date;
-    isBlocked: boolean;
-  }>): Promise<void>;
+  saveApplicationUsage(
+    usages: Array<{
+      id: string;
+      organizationId: string;
+      deviceId: string;
+      appName: string;
+      bundleId?: string;
+      durationMs: number;
+      startedAt: Date;
+      endedAt?: Date;
+      isBlocked: boolean;
+    }>,
+  ): Promise<void>;
 
-  listWebsiteVisits(deviceId: string, limit?: number): Promise<WebsiteVisitEntity[]>;
-  listApplicationUsages(deviceId: string, limit?: number): Promise<ApplicationUsageEntity[]>;
+  listWebsiteVisits(deviceId: string, limit?: number, cursor?: Date): Promise<WebsiteVisitEntity[]>;
+  listApplicationUsages(
+    deviceId: string,
+    limit?: number,
+    cursor?: Date,
+  ): Promise<ApplicationUsageEntity[]>;
+  getDeviceActivitySummary(deviceId: string): Promise<DeviceActivitySummary>;
 }

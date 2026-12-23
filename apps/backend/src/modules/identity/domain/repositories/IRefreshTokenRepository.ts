@@ -5,6 +5,7 @@ export interface IRefreshTokenRepository {
   findByTokenHash(hash: string): Promise<RefreshTokenEntity | null>;
   findByFamilyId(familyId: string): Promise<RefreshTokenEntity[]>;
   markUsed(id: string): Promise<void>;
+  consumeIfUnused?(id: string): Promise<boolean>;
   revoke(id: string): Promise<void>;
   revokeFamily(familyId: string): Promise<void>;
   revokeAllForUser?(userId: string): Promise<void>;

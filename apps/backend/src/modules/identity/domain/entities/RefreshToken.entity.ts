@@ -55,19 +55,45 @@ export class RefreshTokenEntity {
     return new RefreshTokenEntity(props);
   }
 
-  get id(): string { return this.props.id; }
-  get userId(): string { return this.props.userId; }
-  get sessionId(): string | null { return this.props.sessionId; }
-  get tokenHash(): string { return this.props.tokenHash; }
-  get familyId(): string { return this.props.familyId; }
-  get rotatedFromTokenId(): string | null { return this.props.rotatedFromTokenId; }
-  get rotationCounter(): number { return this.props.rotationCounter; }
-  get expiresAt(): Date { return this.props.expiresAt; }
-  get usedAt(): Date | null { return this.props.usedAt; }
-  get revokedAt(): Date | null { return this.props.revokedAt; }
-  get userAgent(): string | null { return this.props.userAgent; }
-  get ipAddress(): string | null { return this.props.ipAddress; }
-  get createdAt(): Date { return this.props.createdAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get userId(): string {
+    return this.props.userId;
+  }
+  get sessionId(): string | null {
+    return this.props.sessionId;
+  }
+  get tokenHash(): string {
+    return this.props.tokenHash;
+  }
+  get familyId(): string {
+    return this.props.familyId;
+  }
+  get rotatedFromTokenId(): string | null {
+    return this.props.rotatedFromTokenId;
+  }
+  get rotationCounter(): number {
+    return this.props.rotationCounter;
+  }
+  get expiresAt(): Date {
+    return this.props.expiresAt;
+  }
+  get usedAt(): Date | null {
+    return this.props.usedAt;
+  }
+  get revokedAt(): Date | null {
+    return this.props.revokedAt;
+  }
+  get userAgent(): string | null {
+    return this.props.userAgent;
+  }
+  get ipAddress(): string | null {
+    return this.props.ipAddress;
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
 
   isExpired(): boolean {
     return this.props.expiresAt < new Date();

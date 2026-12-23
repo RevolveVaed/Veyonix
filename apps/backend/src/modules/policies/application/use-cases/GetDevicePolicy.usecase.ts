@@ -12,22 +12,25 @@ export class GetDevicePolicyUseCase {
 
   async execute(deviceId: string, clientHash?: string): Promise<GetDevicePolicyResult> {
     const compiledPolicy = await this.compiledRepo.findByDeviceId(deviceId);
-    
+
     if (!compiledPolicy) {
-      throw new PolicyDomainError('NO_COMPILED_POLICY', `No compiled policy found for device ${deviceId}`);
+      throw new PolicyDomainError(
+        'NO_COMPILED_POLICY',
+        `No compiled policy found for device ${deviceId}`,
+      );
     }
 
     if (clientHash && compiledPolicy.hash === clientHash) {
       return {
         notModified: true,
-        hash: compiledPolicy.hash
+        hash: compiledPolicy.hash,
       };
     }
 
     return {
       notModified: false,
       hash: compiledPolicy.hash,
-      payload: compiledPolicy.payload
+      payload: compiledPolicy.payload,
     };
   }
 }

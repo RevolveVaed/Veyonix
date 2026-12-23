@@ -39,12 +39,14 @@ function makeValidDto() {
 
 describe('RegisterUserUseCase', () => {
   let userRepository: MockUserRepository;
+  let sessionRepository: ReturnType<typeof createMockSessionRepository>;
+  let refreshTokenRepository: ReturnType<typeof createMockRefreshTokenRepository>;
   let useCase: RegisterUserUseCase;
 
   beforeEach(() => {
     userRepository = createMockUserRepository();
-    const sessionRepository = createMockSessionRepository();
-    const refreshTokenRepository = createMockRefreshTokenRepository();
+    sessionRepository = createMockSessionRepository();
+    refreshTokenRepository = createMockRefreshTokenRepository();
     const passwordHasher = createMockPasswordHasher();
     const tokenService = createMockTokenService();
     const auditLogger = createMockAuditLogger();
@@ -67,15 +69,22 @@ describe('RegisterUserUseCase', () => {
     });
   });
 
-  it('registers a new user and returns auth result', async () => {
+  it('registers a new unverified user WITHOUT issuing an active session, access token, or refresh token (IRA-009)', async () => {
     userRepository.findByNormalizedEmail.mockResolvedValue(null);
 
     const dto = makeValidDto();
-    const { result, refreshToken, event } = await useCase.execute(dto, { ipAddress: '127.0.0.1' });
+    const { result, verificationToken, event } = await useCase.execute(dto, {
+      ipAddress: '127.0.0.1',
+    });
 
     expect(result.user.email).toBe(dto.email);
-    expect(result.accessToken).toBe('mock.access.token');
-    expect(refreshToken).toBeDefined();
+    expect(result.user.isEmailVerified).toBe(false);
+    expect(result.requiresEmailVerification).toBe(true);
+    expect(result.accessToken).toBeNull();
+    expect(result.session).toBeNull();
+    expect(verificationToken).toBeDefined();
+    expect(sessionRepository.create).not.toHaveBeenCalled();
+    expect(refreshTokenRepository.create).not.toHaveBeenCalled();
     expect(event.eventType).toBe('identity.user.registered');
     expect(event.email).toBe(dto.email);
   });
@@ -104,15 +113,11 @@ describe('RegisterUserUseCase', () => {
   });
 
   it('rejects invalid email format', async () => {
-    await expect(
-      useCase.execute({ ...makeValidDto(), email: 'not-an-email' }),
-    ).rejects.toThrow();
+    await expect(useCase.execute({ ...makeValidDto(), email: 'not-an-email' })).rejects.toThrow();
   });
 
   it('rejects weak passwords', async () => {
-    await expect(
-      useCase.execute({ ...makeValidDto(), password: '123' }),
-    ).rejects.toThrow();
+    await expect(useCase.execute({ ...makeValidDto(), password: '123' })).rejects.toThrow();
   });
 
   it('rejects direct registration into an arbitrary organizationId without an invitationToken', async () => {

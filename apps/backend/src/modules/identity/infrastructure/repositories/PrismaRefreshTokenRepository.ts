@@ -72,6 +72,22 @@ export class PrismaRefreshTokenRepository implements IRefreshTokenRepository {
     await this.prisma.refreshToken.update({ where: { id }, data: { usedAt: new Date() } });
   }
 
+  /**
+   * Atomically marks a refresh token as used ONLY if it has neither been used nor revoked.
+   * Returns `true` for the single winning concurrent request and `false` for all racers/replays.
+   */
+  async consumeIfUnused(id: string): Promise<boolean> {
+    const res = await this.prisma.refreshToken.updateMany({
+      where: {
+        id,
+        usedAt: null,
+        revokedAt: null,
+      },
+      data: { usedAt: new Date() },
+    });
+    return res.count === 1;
+  }
+
   async revoke(id: string): Promise<void> {
     await this.prisma.refreshToken.update({ where: { id }, data: { revokedAt: new Date() } });
   }

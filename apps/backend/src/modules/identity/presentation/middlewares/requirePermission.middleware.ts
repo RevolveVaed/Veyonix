@@ -1,10 +1,15 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { PrismaClient } from '@/generated/prisma/client';
+import { withOrgContextForOrg } from '@/bootstrap/prisma';
 import type { IRoleRepository } from '../../domain/repositories/IRoleRepository';
 import type { RedisSessionCache } from '../../infrastructure/services/RedisSessionCache';
+import type { HierarchicalAuthorizationService } from '../../application/services/HierarchicalAuthorizationService';
 
 export interface PermissionMiddlewareDeps {
   roleRepository: IRoleRepository;
   sessionCache: RedisSessionCache;
+  prisma?: PrismaClient;
+  hierarchicalAuth?: HierarchicalAuthorizationService;
 }
 
 /**
@@ -131,7 +136,7 @@ export function createRequirePermission(deps: PermissionMiddlewareDeps) {
         return;
       }
 
-      // 1. Try org-scoped Redis cache (fails closed 503 if Redis down)
+      // 1. Verify Redis availability (fail-closed 503 if Redis down) and consult org-scoped cache
       let permissions = await deps.sessionCache.getPermissions(userId, targetOrgId);
 
       // 2. Cache miss — load strictly org-scoped permissions from DB
@@ -140,15 +145,39 @@ export function createRequirePermission(deps: PermissionMiddlewareDeps) {
         await deps.sessionCache.cachePermissions(userId, targetOrgId, permissions, 1, 300);
       }
 
-      // 3. Check exact or wildcard match
-      const hasPermission = permissions.some((key) => {
+      // 3. Helper for exact or wildcard permission match
+      const matchKey = (key: string): boolean => {
         if (key === permissionKey) return true;
         if (key.endsWith('.*')) {
           const prefix = key.slice(0, -2);
           return permissionKey.startsWith(`${prefix}.`);
         }
         return false;
-      });
+      };
+
+      // 4. When HierarchicalAuthorizationService is wired, evaluate authoritative DB state
+      //    (prevents 300s stale-role cache window after legacy UserRole revocation — T0G-SEC-004,
+      //    enforces user/org/membership active status, explicit DENY overrides, and admits
+      //    active SITE/GROUP/DEVICE ALLOW grants to controller-level resource scope enforcement).
+      let hasPermission: boolean;
+      if (deps.hierarchicalAuth && deps.prisma) {
+        const summary = await withOrgContextForOrg(deps.prisma, targetOrgId, () =>
+          deps.hierarchicalAuth!.getUserScopeSummary(userId, targetOrgId),
+        );
+        if (!summary.membershipActive) {
+          hasPermission = false;
+        } else if (summary.deniedOrgPermissions.some(matchKey)) {
+          hasPermission = false;
+        } else if (summary.orgPermissions.some(matchKey)) {
+          hasPermission = true;
+        } else {
+          hasPermission = summary.scopedGrants.some(
+            (g) => g.effect === 'ALLOW' && g.permissions.some(matchKey),
+          );
+        }
+      } else {
+        hasPermission = permissions.some(matchKey);
+      }
 
       if (!hasPermission) {
         await reply.status(403).send({

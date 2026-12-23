@@ -92,12 +92,40 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
       return;
     }
 
+    // Enforce strict organization binding between DB session and JWT orgId claim
+    if (dbSession.organizationId && dbSession.organizationId !== payload.orgId) {
+      await deps.sessionCache.invalidateSession(payload.sessionId, payload.sub);
+      await reply.status(401).send({
+        success: false,
+        error: {
+          code: 'AUTH_SESSION_EXPIRED',
+          message: 'Your session organization context is invalid. Please log in again.',
+        },
+      });
+      return;
+    }
+
     if (!user || !user.isActive) {
+      await deps.sessionCache.invalidateSession(payload.sessionId, payload.sub);
       await reply.status(401).send({
         success: false,
         error: {
           code: 'ACCOUNT_INACTIVE',
           message: 'User account is inactive or no longer exists.',
+        },
+      });
+      return;
+    }
+
+    // IRA-009 defense-in-depth: never allow an unverified user to access protected APIs
+    // even if a pre-existing or out-of-band session record exists.
+    if (!user.isEmailVerified) {
+      await deps.sessionCache.invalidateSession(payload.sessionId, payload.sub);
+      await reply.status(403).send({
+        success: false,
+        error: {
+          code: 'EMAIL_NOT_VERIFIED',
+          message: 'You must verify your email address before accessing protected resources.',
         },
       });
       return;

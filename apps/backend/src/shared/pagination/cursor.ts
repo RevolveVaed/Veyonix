@@ -36,8 +36,7 @@ export function buildCursorPage<T>(
   const paginatedItems = hasNextPage ? items.slice(0, limit) : items;
 
   const lastItem = paginatedItems[paginatedItems.length - 1];
-  const nextCursor =
-    hasNextPage && lastItem ? encodeCursor(getCursorValue(lastItem)) : null;
+  const nextCursor = hasNextPage && lastItem ? encodeCursor(getCursorValue(lastItem)) : null;
 
   const meta: PaginationMeta = {
     total,

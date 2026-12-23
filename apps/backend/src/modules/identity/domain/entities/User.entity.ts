@@ -58,22 +58,54 @@ export class UserEntity {
     return new UserEntity(props);
   }
 
-  get id(): string { return this.props.id; }
-  get email(): string { return this.props.email; }
-  get normalizedEmail(): string { return this.props.normalizedEmail; }
-  get passwordHash(): string { return this.props.passwordHash; }
-  get firstName(): string { return this.props.firstName; }
-  get lastName(): string { return this.props.lastName; }
-  get fullName(): string { return `${this.props.firstName} ${this.props.lastName}`; }
-  get isActive(): boolean { return this.props.isActive; }
-  get isEmailVerified(): boolean { return this.props.isEmailVerified; }
-  get failedLoginAttempts(): number { return this.props.failedLoginAttempts; }
-  get lockedUntil(): Date | null { return this.props.lockedUntil; }
-  get lastLoginAt(): Date | null { return this.props.lastLoginAt; }
-  get version(): number { return this.props.version; }
-  get createdAt(): Date { return this.props.createdAt; }
-  get updatedAt(): Date { return this.props.updatedAt; }
-  get deletedAt(): Date | null { return this.props.deletedAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get email(): string {
+    return this.props.email;
+  }
+  get normalizedEmail(): string {
+    return this.props.normalizedEmail;
+  }
+  get passwordHash(): string {
+    return this.props.passwordHash;
+  }
+  get firstName(): string {
+    return this.props.firstName;
+  }
+  get lastName(): string {
+    return this.props.lastName;
+  }
+  get fullName(): string {
+    return `${this.props.firstName} ${this.props.lastName}`;
+  }
+  get isActive(): boolean {
+    return this.props.isActive;
+  }
+  get isEmailVerified(): boolean {
+    return this.props.isEmailVerified;
+  }
+  get failedLoginAttempts(): number {
+    return this.props.failedLoginAttempts;
+  }
+  get lockedUntil(): Date | null {
+    return this.props.lockedUntil;
+  }
+  get lastLoginAt(): Date | null {
+    return this.props.lastLoginAt;
+  }
+  get version(): number {
+    return this.props.version;
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
+  get updatedAt(): Date {
+    return this.props.updatedAt;
+  }
+  get deletedAt(): Date | null {
+    return this.props.deletedAt;
+  }
 
   isLocked(): boolean {
     if (!this.props.lockedUntil) return false;

@@ -5,6 +5,7 @@ import { SessionEntity } from '../../domain/entities/Session.entity';
 type PrismaSession = {
   id: string;
   userId: string;
+  organizationId: string | null;
   deviceName: string | null;
   deviceType: string | null;
   platform: string | null;
@@ -25,6 +26,7 @@ export class PrismaSessionRepository implements ISessionRepository {
     return SessionEntity.reconstitute({
       id: record.id,
       userId: record.userId,
+      organizationId: record.organizationId ?? null,
       deviceName: record.deviceName,
       deviceType: record.deviceType,
       platform: record.platform,
@@ -45,6 +47,7 @@ export class PrismaSessionRepository implements ISessionRepository {
       data: {
         id: props.id,
         userId: props.userId,
+        organizationId: props.organizationId,
         deviceName: props.deviceName,
         deviceType: props.deviceType,
         platform: props.platform,

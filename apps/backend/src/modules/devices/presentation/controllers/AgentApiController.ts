@@ -13,6 +13,12 @@ import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 
 import { env } from '@config/index';
+import {
+  consumeEnrollmentTokenAtomic,
+  resolveDeviceScope,
+  runInOrgRlsOnTx,
+  withDeviceContext,
+} from '@/bootstrap/prisma';
 import { AppError } from '@shared/errors/AppError';
 import { ServiceUnavailableError } from '@shared/errors/DomainError';
 import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
@@ -31,6 +37,15 @@ import {
   parseEd25519PublicKey,
   verifyEd25519ChallengeSignature,
 } from '../../infrastructure/crypto/ed25519';
+import {
+  ACKABLE_COMMAND_STATUSES,
+  NON_TERMINAL_COMMAND_STATUSES,
+  isTerminalCommandStatus,
+} from '../../domain/command-state';
+import {
+  sanitizeTelemetryPayload,
+  sanitizeTelemetryUrl,
+} from '../../../privacy/domain/TelemetrySanitizer';
 
 const MAX_TELEMETRY_BATCH = env.TELEMETRY_MAX_BATCH_SIZE;
 
@@ -90,7 +105,7 @@ const TelemetryBatchSchema = z.object({
         memoryTotalMb: z.number().nonnegative().optional(),
         diskFreeGb: z.number().nonnegative().optional(),
         uptimeSecs: z.number().int().nonnegative().optional(),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
       }),
     )
     .max(MAX_TELEMETRY_BATCH)
@@ -103,7 +118,7 @@ const TelemetryBatchSchema = z.object({
         eventType: z.string().min(1).max(64),
         action: z.string().min(1).max(64),
         target: z.string().max(1024).optional(),
-        payload: z.record(z.unknown()).optional(),
+        payload: z.record(z.string(), z.unknown()).optional(),
       }),
     )
     .max(MAX_TELEMETRY_BATCH)
@@ -127,7 +142,7 @@ const CommandAckBodySchema = z
 const CommandResultBodySchema = z.object({
   status: z.enum(['SUCCEEDED', 'FAILED']),
   completedAt: z.coerce.date().optional(),
-  resultPayload: z.record(z.unknown()).optional(),
+  resultPayload: z.record(z.string(), z.unknown()).optional(),
   errorCode: z.string().max(64).optional(),
   errorMessage: z.string().max(1024).optional(),
 });
@@ -167,55 +182,75 @@ export class AgentApiController {
     const rawToken = dto.enrollmentToken ?? dto.rawToken ?? '';
     const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
 
-    // Atomically validate expiry + maxUses and increment usage count
-    const consumedToken = await this.deps.enrollmentTokenRepository.consumeByTokenHash(tokenHash);
-    if (!consumedToken) {
-      throw new InvalidEnrollmentTokenError();
-    }
+    // Atomically consume enrollment token + create enrolled device inside an ORG RLS transaction
+    const device = await this.deps.prisma.$transaction(async (tx) => {
+      const consumedToken = await consumeEnrollmentTokenAtomic(tx, tokenHash);
+      if (!consumedToken) {
+        throw new InvalidEnrollmentTokenError();
+      }
 
-    const device = await this.deps.deviceRepository.create({
-      id: uuidv7(),
-      organizationId: consumedToken.organizationId,
-      siteId: consumedToken.siteId ?? null,
-      hostname: dto.hostname,
-      serialNumber: dto.serialNumber ?? null,
-      os: dto.os,
-      osVersion: dto.osVersion ?? null,
-      architecture: dto.architecture,
-      status: DeviceStatus.ACTIVE,
-      publicKey: parsedKey.canonicalHex,
-      ed25519PublicKey: parsedKey.canonicalHex,
-      keyFingerprint: parsedKey.fingerprintSha256,
-      keyVersion: 1,
-      deviceSecretHash: 'ed25519-only',
-      agentVersion: dto.agentVersion,
-      enrollmentStatus: EnrollmentStatus.COMPLETED,
-      enrollmentMethod: EnrollmentMethod.MANUAL,
-      lastIp: request.ip,
-      lastSeenAt: new Date(),
-    });
+      return runInOrgRlsOnTx(
+        tx,
+        { tenantId: consumedToken.tenantId, organizationId: consumedToken.organizationId },
+        async () => {
+          const created = await this.deps.deviceRepository.create({
+            id: uuidv7(),
+            organizationId: consumedToken.organizationId,
+            siteId: consumedToken.siteId ?? null,
+            hostname: dto.hostname,
+            serialNumber: dto.serialNumber ?? null,
+            os: dto.os,
+            osVersion: dto.osVersion ?? null,
+            architecture: dto.architecture,
+            status: DeviceStatus.ACTIVE,
+            publicKey: parsedKey.canonicalHex,
+            ed25519PublicKey: parsedKey.canonicalHex,
+            keyFingerprint: parsedKey.fingerprintSha256,
+            keyVersion: 1,
+            deviceSecretHash: 'ed25519-only',
+            agentVersion: dto.agentVersion,
+            enrollmentStatus: EnrollmentStatus.COMPLETED,
+            enrollmentMethod: EnrollmentMethod.MANUAL,
+            lastIp: request.ip,
+            lastSeenAt: new Date(),
+          });
 
-    if (consumedToken.groupId) {
-      await this.deps.prisma.deviceGroupMembership
-        .create({ data: { deviceId: device.id, groupId: consumedToken.groupId } })
-        .catch(() => undefined);
-    }
+          if (consumedToken.groupId) {
+            const validGroup = await this.deps.prisma.deviceGroup.findFirst({
+              where: {
+                id: consumedToken.groupId,
+                organizationId: consumedToken.organizationId,
+                deletedAt: null,
+              },
+              select: { id: true },
+            });
+            if (validGroup) {
+              await this.deps.prisma.deviceGroupMembership.create({
+                data: { deviceId: created.id, groupId: validGroup.id },
+              });
+            }
+          }
 
-    await this.deps.auditLogger.log({
-      action: 'DEVICE_ENROLLED',
-      targetId: device.id,
-      organizationId: device.organizationId,
-      source: 'AGENT',
-      severity: 'INFO',
-      correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-      ipAddress: request.ip,
-      details: {
-        hostname: device.hostname,
-        os: device.os,
-        agentVersion: device.agentVersion,
-        authMode: 'ed25519',
-        keyFingerprint: parsedKey.fingerprintSha256,
-      },
+          await this.deps.auditLogger.log({
+            action: 'DEVICE_ENROLLED',
+            targetId: created.id,
+            organizationId: created.organizationId,
+            source: 'AGENT',
+            severity: 'INFO',
+            correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+            ipAddress: request.ip,
+            details: {
+              hostname: created.hostname,
+              os: created.os,
+              agentVersion: created.agentVersion,
+              authMode: 'ed25519',
+              keyFingerprint: parsedKey.fingerprintSha256,
+            },
+          });
+
+          return created;
+        },
+      );
     });
 
     await reply.status(201).send({
@@ -238,9 +273,9 @@ export class AgentApiController {
    */
   async authChallenge(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const dto = AgentChallengeSchema.parse(request.body);
-    const device = await this.deps.deviceRepository.findById(dto.deviceId);
+    const device = await resolveDeviceScope(this.deps.prisma, dto.deviceId);
 
-    if (!device || !device.ed25519PublicKey) {
+    if (!device || device.deletedAt || !device.ed25519PublicKey) {
       veyonixMetrics.authFailuresTotal.inc({ kind: 'agent', reason: 'unknown_device' });
       await reply.status(401).send({
         success: false,
@@ -285,9 +320,9 @@ export class AgentApiController {
    */
   async authVerify(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const dto = AgentVerifySchema.parse(request.body);
-    const device = await this.deps.deviceRepository.findById(dto.deviceId);
+    const device = await resolveDeviceScope(this.deps.prisma, dto.deviceId);
 
-    if (!device || !device.ed25519PublicKey) {
+    if (!device || device.deletedAt || !device.ed25519PublicKey) {
       veyonixMetrics.authFailuresTotal.inc({ kind: 'agent', reason: 'unknown_device' });
       await reply.status(401).send({
         success: false,
@@ -381,25 +416,37 @@ export class AgentApiController {
 
     const dto = HeartbeatBodySchema.parse(request.body ?? undefined);
     const now = new Date();
+    const device = request.device;
 
-    await this.deps.deviceRepository.update(request.device.id, {
-      lastSeenAt: now,
-      lastIp: request.ip,
-      ...(dto?.agentVersion ? { agentVersion: dto.agentVersion } : {}),
-      ...(dto?.policyHash ? { lastPolicyHash: dto.policyHash } : {}),
-      ...(dto?.metrics ? { latestMetrics: dto.metrics as Prisma.InputJsonValue } : {}),
-    });
+    const { latestCompiled, pendingCount } = await withDeviceContext(
+      this.deps.prisma,
+      {
+        tenantId: device.tenantId,
+        organizationId: device.organizationId,
+        deviceId: device.id,
+      },
+      async () => {
+        await this.deps.deviceRepository.update(device.id, {
+          lastSeenAt: now,
+          lastIp: request.ip,
+          ...(dto?.agentVersion ? { agentVersion: dto.agentVersion } : {}),
+          ...(dto?.policyHash ? { lastPolicyHash: dto.policyHash } : {}),
+          ...(dto?.metrics ? { latestMetrics: dto.metrics as Prisma.InputJsonValue } : {}),
+        });
 
-    const [latestCompiled, pendingCount] = await Promise.all([
-      this.deps.compiledPolicyRepository.findByDeviceId(request.device.id),
-      this.deps.prisma.deviceCommand.count({
-        where: {
-          deviceId: request.device.id,
-          status: { in: [CommandStatus.PENDING, CommandStatus.DELIVERED] },
-          expiresAt: { gt: now },
-        },
-      }),
-    ]);
+        const [compiled, pending] = await Promise.all([
+          this.deps.compiledPolicyRepository.findByDeviceId(device.id),
+          this.deps.prisma.deviceCommand.count({
+            where: {
+              deviceId: device.id,
+              status: { in: [CommandStatus.PENDING, CommandStatus.DELIVERED] },
+              expiresAt: { gt: now },
+            },
+          }),
+        ]);
+        return { latestCompiled: compiled, pendingCount: pending };
+      },
+    );
 
     await reply.status(200).send({
       success: true,
@@ -426,10 +473,19 @@ export class AgentApiController {
       return;
     }
 
-    const deviceId = request.device.id;
+    const device = request.device;
+    const deviceId = device.id;
     let compiled = await this.deps.redisPolicyCache.getCompiledPolicy(deviceId).catch(() => null);
     if (!compiled) {
-      compiled = await this.deps.compiledPolicyRepository.findByDeviceId(deviceId);
+      compiled = await withDeviceContext(
+        this.deps.prisma,
+        {
+          tenantId: device.tenantId,
+          organizationId: device.organizationId,
+          deviceId,
+        },
+        () => this.deps.compiledPolicyRepository.findByDeviceId(deviceId),
+      );
       if (compiled) {
         await this.deps.redisPolicyCache
           .setCompiledPolicy(deviceId, compiled)
@@ -492,89 +548,158 @@ export class AgentApiController {
     }
 
     const dto = TelemetryBatchSchema.parse(request.body);
-    const deviceId = request.device.id;
-    const organizationId = request.device.organizationId;
+    const device = request.device;
+    const deviceId = device.id;
+    const organizationId = device.organizationId;
 
-    const result = await this.deps.prisma.$transaction(async (tx) => {
-      // O(1) batch-level retry short-circuit
-      const existingBatch = await tx.telemetryBatch.findUnique({
-        where: { deviceId_batchId: { deviceId, batchId: dto.batchId } },
-      });
-      if (existingBatch) {
-        const totalInBatch = dto.hostMetrics.length + dto.activityEvents.length;
-        return {
-          batchId: dto.batchId,
-          acceptedCount: 0,
-          duplicateCount: totalInBatch,
-        };
-      }
-
-      let acceptedCount = 0;
-      let duplicateCount = 0;
-
-      for (const m of dto.hostMetrics) {
-        const claimed = await tx.$queryRaw<Array<{ eventId: string }>>`
-          INSERT INTO "telemetry_event_dedup" ("deviceId", "eventId", "occurredAt")
-          VALUES (${deviceId}::uuid, ${m.eventId}::uuid, ${m.occurredAt})
-          ON CONFLICT ("deviceId", "eventId") DO NOTHING
-          RETURNING "eventId"
-        `;
-        if (claimed.length === 0) {
-          duplicateCount += 1;
-          continue;
+    const result = await withDeviceContext(
+      this.deps.prisma,
+      {
+        tenantId: device.tenantId,
+        organizationId,
+        deviceId,
+      },
+      async (tx) => {
+        // O(1) batch-level retry short-circuit
+        const existingBatch = await tx.telemetryBatch.findUnique({
+          where: { deviceId_batchId: { deviceId, batchId: dto.batchId } },
+        });
+        if (existingBatch) {
+          const totalInBatch = dto.hostMetrics.length + dto.activityEvents.length;
+          return {
+            batchId: dto.batchId,
+            acceptedCount: 0,
+            duplicateCount: totalInBatch,
+          };
         }
-        await tx.$executeRaw`
-          INSERT INTO "telemetry_host_metrics" (
-            "eventId", "organizationId", "deviceId", "occurredAt",
-            "cpuPercent", "memoryUsedMb", "memoryTotalMb", "diskFreeGb", "uptimeSecs", "payload"
-          )
-          VALUES (
-            ${m.eventId}::uuid, ${organizationId}::uuid, ${deviceId}::uuid, ${m.occurredAt},
-            ${m.cpuPercent ?? null}, ${m.memoryUsedMb ?? null}, ${m.memoryTotalMb ?? null},
-            ${m.diskFreeGb ?? null}, ${m.uptimeSecs ?? null},
-            ${m.payload ? JSON.stringify(m.payload) : null}::jsonb
-          )
-        `;
-        acceptedCount += 1;
-      }
 
-      for (const ev of dto.activityEvents) {
-        const claimed = await tx.$queryRaw<Array<{ eventId: string }>>`
-          INSERT INTO "telemetry_event_dedup" ("deviceId", "eventId", "occurredAt")
-          VALUES (${deviceId}::uuid, ${ev.eventId}::uuid, ${ev.occurredAt})
-          ON CONFLICT ("deviceId", "eventId") DO NOTHING
-          RETURNING "eventId"
-        `;
-        if (claimed.length === 0) {
-          duplicateCount += 1;
-          continue;
+        let acceptedCount = 0;
+        let duplicateCount = 0;
+
+        // T0E-PERF-001: Bulk UNNEST dedup + insert (2 SQL round-trips per collection instead of 2N).
+        if (dto.hostMetrics.length > 0) {
+          const seenMetricIds = new Set<string>();
+          const uniqueMetrics: typeof dto.hostMetrics = [];
+          for (const m of dto.hostMetrics) {
+            if (seenMetricIds.has(m.eventId)) continue;
+            seenMetricIds.add(m.eventId);
+            uniqueMetrics.push(m);
+          }
+
+          const metricEventIds = uniqueMetrics.map((m) => m.eventId);
+          const metricOccurredAts = uniqueMetrics.map((m) => m.occurredAt);
+          const claimedMetricRows = await tx.$queryRaw<Array<{ eventId: string }>>`
+            INSERT INTO "telemetry_event_dedup" ("deviceId", "eventId", "occurredAt")
+            SELECT ${deviceId}::uuid, d.event_id, d.occurred_at
+            FROM UNNEST(${metricEventIds}::uuid[], ${metricOccurredAts}::timestamp[]) AS d(event_id, occurred_at)
+            ON CONFLICT ("deviceId", "eventId") DO NOTHING
+            RETURNING "eventId"
+          `;
+          const claimedMetricSet = new Set(claimedMetricRows.map((r) => r.eventId));
+          const claimedMetrics = uniqueMetrics.filter((m) => claimedMetricSet.has(m.eventId));
+
+          if (claimedMetrics.length > 0) {
+            await tx.$executeRaw`
+              INSERT INTO "telemetry_host_metrics" (
+                "eventId", "organizationId", "deviceId", "occurredAt",
+                "cpuPercent", "memoryUsedMb", "memoryTotalMb", "diskFreeGb", "uptimeSecs", "payload"
+              )
+              SELECT
+                t.event_id,
+                ${organizationId}::uuid,
+                ${deviceId}::uuid,
+                t.occurred_at,
+                t.cpu_percent,
+                t.memory_used_mb,
+                t.memory_total_mb,
+                t.disk_free_gb,
+                t.uptime_secs,
+                t.payload::jsonb
+              FROM UNNEST(
+                ${claimedMetrics.map((m) => m.eventId)}::uuid[],
+                ${claimedMetrics.map((m) => m.occurredAt)}::timestamp[],
+                ${claimedMetrics.map((m) => m.cpuPercent ?? null)}::double precision[],
+                ${claimedMetrics.map((m) => m.memoryUsedMb ?? null)}::double precision[],
+                ${claimedMetrics.map((m) => m.memoryTotalMb ?? null)}::double precision[],
+                ${claimedMetrics.map((m) => m.diskFreeGb ?? null)}::double precision[],
+                ${claimedMetrics.map((m) => m.uptimeSecs ?? null)}::integer[],
+                ${claimedMetrics.map((m) => {
+                  const clean = sanitizeTelemetryPayload(m.payload);
+                  return clean ? JSON.stringify(clean) : null;
+                })}::text[]
+              ) AS t(event_id, occurred_at, cpu_percent, memory_used_mb, memory_total_mb, disk_free_gb, uptime_secs, payload)
+            `;
+          }
+          acceptedCount += claimedMetrics.length;
+          duplicateCount += dto.hostMetrics.length - claimedMetrics.length;
         }
-        await tx.$executeRaw`
-          INSERT INTO "telemetry_activity_events" (
-            "eventId", "organizationId", "deviceId", "occurredAt",
-            "eventType", "action", "target", "payload"
-          )
-          VALUES (
-            ${ev.eventId}::uuid, ${organizationId}::uuid, ${deviceId}::uuid, ${ev.occurredAt},
-            ${ev.eventType}, ${ev.action}, ${ev.target ?? null},
-            ${ev.payload ? JSON.stringify(ev.payload) : null}::jsonb
-          )
-        `;
-        acceptedCount += 1;
-      }
 
-      await tx.telemetryBatch.create({
-        data: {
-          deviceId,
-          batchId: dto.batchId,
-          organizationId,
-          acceptedCount,
-          duplicateCount,
-        },
-      });
+        if (dto.activityEvents.length > 0) {
+          const seenEventIds = new Set<string>();
+          const uniqueEvents: typeof dto.activityEvents = [];
+          for (const ev of dto.activityEvents) {
+            if (seenEventIds.has(ev.eventId)) continue;
+            seenEventIds.add(ev.eventId);
+            uniqueEvents.push(ev);
+          }
 
-      return { batchId: dto.batchId, acceptedCount, duplicateCount };
-    });
+          const evIds = uniqueEvents.map((ev) => ev.eventId);
+          const evOccurredAts = uniqueEvents.map((ev) => ev.occurredAt);
+          const claimedEventRows = await tx.$queryRaw<Array<{ eventId: string }>>`
+            INSERT INTO "telemetry_event_dedup" ("deviceId", "eventId", "occurredAt")
+            SELECT ${deviceId}::uuid, d.event_id, d.occurred_at
+            FROM UNNEST(${evIds}::uuid[], ${evOccurredAts}::timestamp[]) AS d(event_id, occurred_at)
+            ON CONFLICT ("deviceId", "eventId") DO NOTHING
+            RETURNING "eventId"
+          `;
+          const claimedEventSet = new Set(claimedEventRows.map((r) => r.eventId));
+          const claimedEvents = uniqueEvents.filter((ev) => claimedEventSet.has(ev.eventId));
+
+          if (claimedEvents.length > 0) {
+            await tx.$executeRaw`
+              INSERT INTO "telemetry_activity_events" (
+                "eventId", "organizationId", "deviceId", "occurredAt",
+                "eventType", "action", "target", "payload"
+              )
+              SELECT
+                t.event_id,
+                ${organizationId}::uuid,
+                ${deviceId}::uuid,
+                t.occurred_at,
+                t.event_type,
+                t.action,
+                t.target,
+                t.payload::jsonb
+              FROM UNNEST(
+                ${claimedEvents.map((ev) => ev.eventId)}::uuid[],
+                ${claimedEvents.map((ev) => ev.occurredAt)}::timestamp[],
+                ${claimedEvents.map((ev) => ev.eventType)}::text[],
+                ${claimedEvents.map((ev) => ev.action)}::text[],
+                ${claimedEvents.map((ev) => (ev.target ? sanitizeTelemetryUrl(ev.target).sanitizedUrl : null))}::text[],
+                ${claimedEvents.map((ev) => {
+                  const clean = sanitizeTelemetryPayload(ev.payload);
+                  return clean ? JSON.stringify(clean) : null;
+                })}::text[]
+              ) AS t(event_id, occurred_at, event_type, action, target, payload)
+            `;
+          }
+          acceptedCount += claimedEvents.length;
+          duplicateCount += dto.activityEvents.length - claimedEvents.length;
+        }
+
+        await tx.telemetryBatch.create({
+          data: {
+            deviceId,
+            batchId: dto.batchId,
+            organizationId,
+            acceptedCount,
+            duplicateCount,
+          },
+        });
+
+        return { batchId: dto.batchId, acceptedCount, duplicateCount };
+      },
+    );
 
     if (result.acceptedCount > 0) {
       veyonixMetrics.telemetryEventsIngestedTotal.inc(
@@ -606,15 +731,25 @@ export class AgentApiController {
 
     const { limit } = PendingCommandsQuerySchema.parse(request.query ?? {});
     const now = new Date();
-    const commands = await this.deps.prisma.deviceCommand.findMany({
-      where: {
-        deviceId: request.device.id,
-        status: { in: [CommandStatus.PENDING, CommandStatus.DELIVERED] },
-        expiresAt: { gt: now },
+    const device = request.device;
+    const commands = await withDeviceContext(
+      this.deps.prisma,
+      {
+        tenantId: device.tenantId,
+        organizationId: device.organizationId,
+        deviceId: device.id,
       },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
-    });
+      () =>
+        this.deps.prisma.deviceCommand.findMany({
+          where: {
+            deviceId: device.id,
+            status: { in: [CommandStatus.PENDING, CommandStatus.DELIVERED] },
+            expiresAt: { gt: now },
+          },
+          orderBy: { createdAt: 'asc' },
+          take: limit,
+        }),
+    );
 
     await reply.status(200).send({
       success: true,
@@ -644,35 +779,54 @@ export class AgentApiController {
 
     const { commandId } = CommandIdParamsSchema.parse(request.params);
     const body = CommandAckBodySchema.parse(request.body ?? undefined);
-    const existing = await this.deps.prisma.deviceCommand.findFirst({
-      where: { id: commandId, deviceId: request.device.id },
-    });
-    if (!existing) {
-      throw new AppError({
-        code: 'NOT_FOUND',
-        message: `Command ${commandId} not found for this device.`,
-        statusCode: 404,
-      });
-    }
+    const device = request.device;
 
-    if (existing.status === CommandStatus.PENDING || existing.status === CommandStatus.DELIVERED) {
-      const updated = await this.deps.prisma.deviceCommand.update({
-        where: { id: existing.id },
-        data: {
-          status: CommandStatus.ACKNOWLEDGED,
-          ackedAt: body?.receivedAt ?? new Date(),
-        },
-      });
-      await reply.status(200).send({
-        success: true,
-        data: { commandId: updated.id, status: updated.status },
-      });
-      return;
-    }
+    const ackResult = await withDeviceContext(
+      this.deps.prisma,
+      {
+        tenantId: device.tenantId,
+        organizationId: device.organizationId,
+        deviceId: device.id,
+      },
+      async () => {
+        const existing = await this.deps.prisma.deviceCommand.findFirst({
+          where: { id: commandId, deviceId: device.id },
+        });
+        if (!existing) {
+          throw new AppError({
+            code: 'NOT_FOUND',
+            message: `Command ${commandId} not found for this device.`,
+            statusCode: 404,
+          });
+        }
+
+        const updated = await this.deps.prisma.deviceCommand.updateMany({
+          where: {
+            id: existing.id,
+            deviceId: device.id,
+            status: { in: [...ACKABLE_COMMAND_STATUSES] },
+          },
+          data: {
+            status: CommandStatus.ACKNOWLEDGED,
+            ackedAt: body?.receivedAt ?? new Date(),
+          },
+        });
+
+        if (updated.count === 1) {
+          return { commandId: existing.id, status: CommandStatus.ACKNOWLEDGED };
+        }
+
+        const latest = await this.deps.prisma.deviceCommand.findFirst({
+          where: { id: existing.id, deviceId: device.id },
+          select: { id: true, status: true },
+        });
+        return { commandId: existing.id, status: latest?.status ?? existing.status };
+      },
+    );
 
     await reply.status(200).send({
       success: true,
-      data: { commandId: existing.id, status: existing.status },
+      data: ackResult,
     });
   }
 
@@ -690,43 +844,82 @@ export class AgentApiController {
 
     const { commandId } = CommandIdParamsSchema.parse(request.params);
     const dto = CommandResultBodySchema.parse(request.body);
-    const existing = await this.deps.prisma.deviceCommand.findFirst({
-      where: { id: commandId, deviceId: request.device.id },
-    });
-    if (!existing) {
-      throw new AppError({
-        code: 'NOT_FOUND',
-        message: `Command ${commandId} not found for this device.`,
-        statusCode: 404,
-      });
-    }
-
+    const device = request.device;
     const completedAt = dto.completedAt ?? new Date();
-    const updated = await this.deps.prisma.deviceCommand.update({
-      where: { id: existing.id },
-      data: {
-        status: dto.status === 'SUCCEEDED' ? CommandStatus.SUCCEEDED : CommandStatus.FAILED,
-        completedAt,
-        ...(dto.resultPayload ? { resultPayload: dto.resultPayload as Prisma.InputJsonValue } : {}),
-        ...(dto.errorCode ? { errorCode: dto.errorCode } : {}),
-        ...(dto.errorMessage ? { errorMessage: dto.errorMessage } : {}),
+
+    const { existing, updated } = await withDeviceContext(
+      this.deps.prisma,
+      {
+        tenantId: device.tenantId,
+        organizationId: device.organizationId,
+        deviceId: device.id,
       },
-    });
+      async () => {
+        const found = await this.deps.prisma.deviceCommand.findFirst({
+          where: { id: commandId, deviceId: device.id },
+        });
+        if (!found) {
+          throw new AppError({
+            code: 'NOT_FOUND',
+            message: `Command ${commandId} not found for this device.`,
+            statusCode: 404,
+          });
+        }
+
+        if (isTerminalCommandStatus(found.status)) {
+          throw new AppError({
+            code: 'COMMAND_ALREADY_FINALIZED',
+            message: `Command ${commandId} is already in terminal state ${found.status}.`,
+            statusCode: 409,
+          });
+        }
+
+        const nextStatus =
+          dto.status === 'SUCCEEDED' ? CommandStatus.SUCCEEDED : CommandStatus.FAILED;
+
+        const conditionalUpdate = await this.deps.prisma.deviceCommand.updateMany({
+          where: {
+            id: found.id,
+            deviceId: device.id,
+            status: { in: [...NON_TERMINAL_COMMAND_STATUSES] },
+          },
+          data: {
+            status: nextStatus,
+            completedAt,
+            ...(dto.resultPayload
+              ? { resultPayload: dto.resultPayload as Prisma.InputJsonValue }
+              : {}),
+            ...(dto.errorCode ? { errorCode: dto.errorCode } : {}),
+            ...(dto.errorMessage ? { errorMessage: dto.errorMessage } : {}),
+          },
+        });
+
+        if (conditionalUpdate.count === 0) {
+          throw new AppError({
+            code: 'COMMAND_ALREADY_FINALIZED',
+            message: `Command ${commandId} was already finalized concurrently.`,
+            statusCode: 409,
+          });
+        }
+
+        await this.deps.auditLogger.log({
+          action: 'COMMAND_COMPLETED',
+          targetId: found.deviceId,
+          organizationId: found.organizationId,
+          source: 'AGENT',
+          severity: dto.status === 'SUCCEEDED' ? 'INFO' : 'WARNING',
+          details: { commandId: found.id, type: found.type, status: nextStatus },
+        });
+
+        return { existing: found, updated: { id: found.id, status: nextStatus } };
+      },
+    );
 
     const latencySeconds = Math.max(
       0,
       (completedAt.getTime() - existing.createdAt.getTime()) / 1000,
     );
     veyonixMetrics.commandsLatencySeconds.observe({ type: existing.type }, latencySeconds);
-
-    await this.deps.auditLogger.log({
-      action: 'COMMAND_COMPLETED',
-      targetId: existing.deviceId,
-      organizationId: existing.organizationId,
-      source: 'AGENT',
-      severity: dto.status === 'SUCCEEDED' ? 'INFO' : 'WARNING',
-      details: { commandId: existing.id, type: existing.type, status: updated.status },
-    });
 
     await reply.status(200).send({
       success: true,

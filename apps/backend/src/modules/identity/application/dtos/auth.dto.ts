@@ -47,7 +47,8 @@ export const ResetPasswordSchema = z.object({
 export type ResetPasswordDto = z.infer<typeof ResetPasswordSchema>;
 
 export const VerifyEmailSchema = z.object({
-  token: z.string().min(1),
+  token: z.string().min(1).max(256),
+  organizationId: z.string().uuid().optional(),
 });
 export type VerifyEmailDto = z.infer<typeof VerifyEmailSchema>;
 
@@ -62,6 +63,13 @@ export interface AuthResultDto {
   accessToken: string;
   user: UserProfileDto;
   session: SessionInfoDto;
+}
+
+export interface RegisterResultDto {
+  requiresEmailVerification: true;
+  accessToken: null;
+  session: null;
+  user: UserProfileDto;
 }
 
 export interface UserProfileDto {

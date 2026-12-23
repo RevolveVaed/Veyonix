@@ -26,18 +26,42 @@ export class RoleEntity {
     return new RoleEntity(props);
   }
 
-  get id(): string { return this.props.id; }
-  get organizationId(): string | null { return this.props.organizationId; }
-  get name(): string { return this.props.name; }
-  get description(): string | null { return this.props.description; }
-  get isSystem(): boolean { return this.props.isSystem; }
-  get isDefault(): boolean { return this.props.isDefault; }
-  get priority(): number { return this.props.priority; }
-  get version(): number { return this.props.version; }
-  get permissions(): PermissionEntity[] { return [...this.props.permissions]; }
-  get createdAt(): Date { return this.props.createdAt; }
-  get updatedAt(): Date { return this.props.updatedAt; }
-  get deletedAt(): Date | null { return this.props.deletedAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get organizationId(): string | null {
+    return this.props.organizationId;
+  }
+  get name(): string {
+    return this.props.name;
+  }
+  get description(): string | null {
+    return this.props.description;
+  }
+  get isSystem(): boolean {
+    return this.props.isSystem;
+  }
+  get isDefault(): boolean {
+    return this.props.isDefault;
+  }
+  get priority(): number {
+    return this.props.priority;
+  }
+  get version(): number {
+    return this.props.version;
+  }
+  get permissions(): PermissionEntity[] {
+    return [...this.props.permissions];
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
+  get updatedAt(): Date {
+    return this.props.updatedAt;
+  }
+  get deletedAt(): Date | null {
+    return this.props.deletedAt;
+  }
 
   hasPermission(key: string): boolean {
     return this.props.permissions.some((p) => p.matches(key));

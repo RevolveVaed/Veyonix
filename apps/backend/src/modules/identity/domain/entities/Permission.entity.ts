@@ -16,10 +16,18 @@ export class PermissionEntity {
     return new PermissionEntity(props);
   }
 
-  get id(): string { return this.props.id; }
-  get key(): string { return this.props.key; }
-  get description(): string | null { return this.props.description; }
-  get createdAt(): Date { return this.props.createdAt; }
+  get id(): string {
+    return this.props.id;
+  }
+  get key(): string {
+    return this.props.key;
+  }
+  get description(): string | null {
+    return this.props.description;
+  }
+  get createdAt(): Date {
+    return this.props.createdAt;
+  }
 
   /**
    * Returns true if this permission matches the requested key.

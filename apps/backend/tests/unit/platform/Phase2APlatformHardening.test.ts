@@ -207,4 +207,150 @@ describe('Phase 2A Platform Hardening (Unit)', () => {
       );
     });
   });
+
+  describe('IRA-004: Strict environment boolean parsing & production-safe defaults', () => {
+    const baseValidEnv: Record<string, string> = {
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/veyonix_test',
+      JWT_ACCESS_SECRET: 'a'.repeat(32),
+      JWT_REFRESH_SECRET: 'b'.repeat(32),
+      JWT_AGENT_SECRET: 'c'.repeat(32),
+    };
+
+    it('parses string "false" and "0" strictly to false for OTEL_ENABLED, SMTP_SECURE, LOG_PRETTY, and SWAGGER_ENABLED', async () => {
+      const { parseEnvFromRecord } = await import('@config/index');
+
+      for (const falseToken of ['false', 'FALSE', ' False ', '0']) {
+        const res = parseEnvFromRecord({
+          ...baseValidEnv,
+          OTEL_ENABLED: falseToken,
+          SMTP_SECURE: falseToken,
+          LOG_PRETTY: falseToken,
+          SWAGGER_ENABLED: falseToken,
+          RLS_ENFORCE_RUNTIME_ROLE: falseToken,
+        });
+        expect(res.success, `token '${falseToken}' should parse`).toBe(true);
+        if (res.success) {
+          expect(res.data.OTEL_ENABLED).toBe(false);
+          expect(res.data.SMTP_SECURE).toBe(false);
+          expect(res.data.LOG_PRETTY).toBe(false);
+          expect(res.data.SWAGGER_ENABLED).toBe(false);
+          expect(res.data.RLS_ENFORCE_RUNTIME_ROLE).toBe(false);
+        }
+      }
+
+      for (const trueToken of ['true', 'TRUE', ' True ', '1']) {
+        const res = parseEnvFromRecord({
+          ...baseValidEnv,
+          OTEL_ENABLED: trueToken,
+          SMTP_SECURE: trueToken,
+          LOG_PRETTY: trueToken,
+          SWAGGER_ENABLED: trueToken,
+          RLS_ENFORCE_RUNTIME_ROLE: trueToken,
+        });
+        expect(res.success, `token '${trueToken}' should parse`).toBe(true);
+        if (res.success) {
+          expect(res.data.OTEL_ENABLED).toBe(true);
+          expect(res.data.SMTP_SECURE).toBe(true);
+          expect(res.data.LOG_PRETTY).toBe(true);
+          expect(res.data.SWAGGER_ENABLED).toBe(true);
+          expect(res.data.RLS_ENFORCE_RUNTIME_ROLE).toBe(true);
+        }
+      }
+    });
+
+    it('rejects ambiguous or invalid boolean strings (never silently coerces to true)', async () => {
+      const { parseEnvFromRecord } = await import('@config/index');
+
+      for (const invalidToken of [
+        '',
+        ' ',
+        'yes',
+        'no',
+        'on',
+        'off',
+        'enabled',
+        'disabled',
+        '2',
+        'invalid',
+      ]) {
+        const res = parseEnvFromRecord({
+          ...baseValidEnv,
+          OTEL_ENABLED: invalidToken,
+        });
+        expect(res.success, `invalid token '${invalidToken}' must fail validation`).toBe(false);
+      }
+    });
+
+    it('defaults SWAGGER_ENABLED to false and RLS_ENFORCE_RUNTIME_ROLE to true in production/staging', async () => {
+      const { parseEnvFromRecord } = await import('@config/index');
+
+      for (const prodEnv of ['production', 'staging'] as const) {
+        const res = parseEnvFromRecord({
+          ...baseValidEnv,
+          NODE_ENV: prodEnv,
+        });
+        expect(res.success).toBe(true);
+        if (res.success) {
+          expect(res.data.SWAGGER_ENABLED).toBe(false);
+          expect(res.data.OTEL_ENABLED).toBe(false);
+          expect(res.data.RLS_ENFORCE_RUNTIME_ROLE).toBe(true);
+        }
+      }
+
+      const devRes = parseEnvFromRecord({
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+      });
+      expect(devRes.success).toBe(true);
+      if (devRes.success) {
+        expect(devRes.data.SWAGGER_ENABLED).toBe(true);
+        expect(devRes.data.RLS_ENFORCE_RUNTIME_ROLE).toBe(false);
+      }
+    });
+
+    it('IRA-008: rejects development placeholder database and Redis credentials in production and staging', async () => {
+      const { parseEnvFromRecord } = await import('@config/index');
+
+      for (const prodEnv of ['production', 'staging'] as const) {
+        expect(
+          parseEnvFromRecord({
+            ...baseValidEnv,
+            NODE_ENV: prodEnv,
+            DATABASE_RUNTIME_URL:
+              'postgresql://veyonix_runtime:veyonix_runtime_dev_password@db:5432/veyonix',
+          }).success,
+        ).toBe(false);
+
+        expect(
+          parseEnvFromRecord({
+            ...baseValidEnv,
+            NODE_ENV: prodEnv,
+            REDIS_PASSWORD: 'veyonix_redis_dev_password',
+          }).success,
+        ).toBe(false);
+
+        expect(
+          parseEnvFromRecord({
+            ...baseValidEnv,
+            NODE_ENV: prodEnv,
+            DATABASE_URL: 'postgresql://veyonix:veyonix_dev_password@db:5432/veyonix',
+          }).success,
+        ).toBe(false);
+      }
+
+      // Strong production credentials pass validation cleanly
+      expect(
+        parseEnvFromRecord({
+          ...baseValidEnv,
+          NODE_ENV: 'production',
+          DATABASE_URL: 'postgresql://veyonix:StrongOwnerSecret_999@db:5432/veyonix',
+          DATABASE_RUNTIME_URL:
+            'postgresql://veyonix_runtime:StrongRuntimeSecret_999@db:5432/veyonix',
+          DATABASE_MAINTENANCE_URL:
+            'postgresql://veyonix_maintenance:StrongMaintSecret_999@db:5432/veyonix',
+          REDIS_PASSWORD: 'StrongRedisSecret_999',
+        }).success,
+      ).toBe(true);
+    });
+  });
 });

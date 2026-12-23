@@ -25,7 +25,7 @@ export class UpdatePolicyUseCase {
       createdAt: now,
       createdBy: dto.updatedBy,
     });
-    
+
     policy.updatedAt = now;
     await this.policyRepo.updatePolicy(policy);
 

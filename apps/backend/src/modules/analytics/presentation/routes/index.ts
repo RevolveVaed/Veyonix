@@ -6,6 +6,7 @@ import {
   type AuthMiddlewareDeps,
 } from '@modules/identity/presentation/middlewares/authenticate.middleware';
 import {
+  createRequireOrgScope,
   createRequirePermission,
   type PermissionMiddlewareDeps,
 } from '@modules/identity/presentation/middlewares/requirePermission.middleware';
@@ -26,6 +27,7 @@ export async function analyticsRoutes(
   deps: AnalyticsRoutesDeps,
 ): Promise<void> {
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
+  const requireOrgScope = createRequireOrgScope(deps.permissionMiddlewareDeps);
   const requirePermission = createRequirePermission(deps.permissionMiddlewareDeps);
   const requireDeviceAuth = createRequireDeviceAuth(deps.deviceAuthMiddlewareDeps);
 
@@ -55,5 +57,23 @@ export async function analyticsRoutes(
       },
     },
     (req, reply) => deps.analyticsController.getDeviceActivity(req, reply),
+  );
+
+  // ── Get Organization Telemetry Activity Events (Reports & Logs) ─────
+  app.get(
+    '/organizations/:orgId/events',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('analytics.read', 'orgId'),
+      ],
+      schema: {
+        tags: ['Analytics'],
+        summary: 'Get scoped, sanitized organization telemetry events with time-range & pagination',
+        security: [{ BearerAuth: [] }],
+      },
+    },
+    (req, reply) => deps.analyticsController.listOrganizationEvents(req, reply),
   );
 }

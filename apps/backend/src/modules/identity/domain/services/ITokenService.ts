@@ -1,15 +1,15 @@
 export interface AccessTokenPayload {
-  sub: string;       // userId
+  sub: string; // userId
   sessionId: string;
   email: string;
-  role: string;      // primary role name for fast checks
+  role: string; // primary role name for fast checks
   orgId: string;
   iat?: number;
   exp?: number;
 }
 
 export interface AgentTokenPayload {
-  sub: string;       // deviceId
+  sub: string; // deviceId
   orgId: string;
   type: 'device';
   iat?: number;

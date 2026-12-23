@@ -124,4 +124,76 @@ describe('Phase 2A/2B — T-22: Real Compiled Production Server TCP & SIGTERM Li
       }
     }
   });
+
+  it('IRA-004: honors string "false" for SWAGGER_ENABLED & OTEL_ENABLED and rejects invalid boolean env values at startup', async () => {
+    const port = 39200;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const logs: string[] = [];
+
+    // 1. String "false" MUST disable Swagger (/docs/json -> 404) and keep OTel disabled
+    const child = spawn(process.execPath, [DIST_SERVER], {
+      cwd: BACKEND_ROOT,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'info',
+        APP_PORT: String(port),
+        APP_HOST: '127.0.0.1',
+        APP_BASE_URL: baseUrl,
+        SWAGGER_ENABLED: 'false',
+        OTEL_ENABLED: 'false',
+        METRICS_TOKEN: process.env['METRICS_TOKEN'] ?? 'test-metrics-token-0123456789',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk: Buffer) => logs.push(chunk.toString('utf8')));
+    child.stderr.on('data', (chunk: Buffer) => logs.push(chunk.toString('utf8')));
+
+    try {
+      await waitForServer(`${baseUrl}/health/live`);
+      const docsRes = await fetch(`${baseUrl}/docs/json`);
+      expect(docsRes.status).toBe(404);
+
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once('exit', (code) => resolve(code));
+      });
+      child.kill('SIGTERM');
+      expect(await exitPromise).toBe(0);
+    } finally {
+      if (child.exitCode === null && !child.killed) {
+        child.kill('SIGKILL');
+      }
+    }
+
+    // 2. Invalid boolean string ("yes") MUST fail fast at startup (exit code 1)
+    const badLogs: string[] = [];
+    const badChild = spawn(process.execPath, [DIST_SERVER], {
+      cwd: BACKEND_ROOT,
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        APP_PORT: String(port + 1),
+        APP_HOST: '127.0.0.1',
+        APP_BASE_URL: `http://127.0.0.1:${port + 1}`,
+        OTEL_ENABLED: 'yes',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    badChild.stdout.on('data', (chunk: Buffer) => badLogs.push(chunk.toString('utf8')));
+    badChild.stderr.on('data', (chunk: Buffer) => badLogs.push(chunk.toString('utf8')));
+
+    const badExitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        badChild.kill('SIGKILL');
+        reject(new Error('Invalid env server did not fail fast'));
+      }, 5000);
+      badChild.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    expect(badExitCode).toBe(1);
+    expect(badLogs.join('')).toContain('Invalid boolean environment value');
+  });
 });

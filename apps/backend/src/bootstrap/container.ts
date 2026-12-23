@@ -3,8 +3,13 @@ import { createContainer, InjectionMode, asValue, asClass, asFunction, aliasTo }
 import Redis from 'ioredis';
 
 import { env } from '@config/index';
+import { resolveRuntimeDatabaseUrl } from '@config/database';
 import { redisUrl, redisConfig } from '@config/redis';
-import { createPrismaClient } from './prisma';
+import {
+  assertRuntimeDatabaseRole,
+  assertTelemetryPartitionsHardened,
+  createPrismaClient,
+} from './prisma';
 import { closeAllQueues } from '@/queues';
 
 // Shared Infrastructure
@@ -73,6 +78,11 @@ import { PrismaAnalyticsRepository } from '@modules/analytics/infrastructure/pri
 import { LogTelemetryHandler } from '@modules/analytics/application/commands/LogTelemetry.handler';
 import { AnalyticsController } from '@modules/analytics/presentation/controllers/analytics.controller';
 
+// Hierarchical RBAC & Privacy Governance (Tier 0F)
+import { HierarchicalAuthorizationService } from '@modules/identity/application/services/HierarchicalAuthorizationService';
+import { PrivacyGovernanceService } from '@modules/privacy/application/PrivacyGovernanceService';
+import { PrivacyController } from '@modules/privacy/presentation/controllers/PrivacyController';
+
 /**
  * Awilix DI Container Bootstrap
  *
@@ -84,15 +94,35 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   const container = createContainer({ injectionMode: InjectionMode.PROXY });
 
   // ── Infrastructure ────────────────────────────────────────────────────
+  const runtimeDatabaseUrl = resolveRuntimeDatabaseUrl(env);
   const managedPrisma = createPrismaClient({
-    connectionString: env.DATABASE_URL,
+    connectionString: runtimeDatabaseUrl,
     poolMin: env.DATABASE_POOL_MIN,
     poolMax: env.DATABASE_POOL_MAX,
+    connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
+    idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
+    statementTimeoutMs: env.DATABASE_STATEMENT_TIMEOUT_MS,
+    onPoolError: (err) => {
+      app.log.error({ err }, 'PostgreSQL runtime pool idle connection error');
+    },
     logQueries: env.NODE_ENV === 'development',
   });
   const { prisma } = managedPrisma;
 
   await prisma.$connect();
+  const dbRole = await assertRuntimeDatabaseRole(prisma, env.RLS_ENFORCE_RUNTIME_ROLE);
+  if (env.RLS_ENFORCE_RUNTIME_ROLE) {
+    await assertTelemetryPartitionsHardened(prisma);
+  }
+  app.log.info(
+    {
+      roleName: dbRole.roleName,
+      isSuperuser: dbRole.isSuperuser,
+      bypassesRls: dbRole.bypassesRls,
+      rlsRoleEnforced: env.RLS_ENFORCE_RUNTIME_ROLE,
+    },
+    'PostgreSQL runtime connection initialized',
+  );
   app.log.info('✅ PostgreSQL connected via Prisma 7 (@prisma/adapter-pg)');
 
   const redis = new Redis(redisUrl, {
@@ -194,6 +224,11 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     analyticsRepository: asClass(PrismaAnalyticsRepository).singleton(),
     logTelemetryHandler: asClass(LogTelemetryHandler).singleton(),
     analyticsController: asClass(AnalyticsController).singleton(),
+
+    // ── Hierarchical RBAC & Privacy Governance (Tier 0F) ───────────────
+    hierarchicalAuth: asClass(HierarchicalAuthorizationService).singleton(),
+    privacyGovernanceService: asClass(PrivacyGovernanceService).singleton(),
+    privacyController: asClass(PrivacyController).singleton(),
   });
 
   // Attach container to Fastify instance for request access
@@ -267,6 +302,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
 export interface AuthenticatedDeviceContext {
   id: string;
   organizationId: string;
+  tenantId: string;
   status: string;
 }
 

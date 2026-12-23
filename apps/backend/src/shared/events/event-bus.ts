@@ -9,14 +9,20 @@
  * it just emits UserRegistered, and notifications subscribes.
  */
 import type { Queue } from 'bullmq';
-import { analyticsQueue, emailQueue, notificationsQueue, policySyncQueue, agentQueue } from '@/queues';
+import {
+  analyticsQueue,
+  emailQueue,
+  notificationsQueue,
+  policySyncQueue,
+  agentQueue,
+} from '@/queues';
 
 // ── Domain Event Base ─────────────────────────────────────────
 
 export interface DomainEvent<T = unknown> {
   type: string;
-  occurredAt: string;    // ISO 8601
-  aggregateId: string;   // The ID of the entity this event is about
+  occurredAt: string; // ISO 8601
+  aggregateId: string; // The ID of the entity this event is about
   organizationId?: string;
   payload: T;
   metadata?: Record<string, unknown>;

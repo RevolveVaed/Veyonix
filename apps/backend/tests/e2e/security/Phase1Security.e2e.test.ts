@@ -5,6 +5,7 @@ import type Redis from 'ioredis';
 import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import { createApp } from '../../../src/app';
+import { withOrgContext } from '../../../src/bootstrap/prisma';
 import {
   authenticateAgentWithEd25519,
   generateTestEd25519Identity,
@@ -526,6 +527,164 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
         ).statusCode,
       ).toBe(404);
     });
+
+    it('IRA-002: validates TENANT/SITE/GROUP ownership and rejects forged organizationId in policy assignment requests', async () => {
+      const headers = { authorization: `Bearer ${adminAToken}` };
+
+      const [orgARecord, orgBRecord] = await Promise.all([
+        prisma.organization.findUniqueOrThrow({
+          where: { id: orgAId },
+          select: { tenantId: true },
+        }),
+        prisma.organization.findUniqueOrThrow({
+          where: { id: orgBId },
+          select: { tenantId: true },
+        }),
+      ]);
+      const tenantAId = orgARecord.tenantId;
+      const tenantBId = orgBRecord.tenantId;
+      expect(tenantAId).not.toBe(tenantBId);
+
+      const [siteA, siteB] = await Promise.all([
+        withOrgContext(prisma, { tenantId: tenantAId, organizationId: orgAId }, () =>
+          prisma.site.create({
+            data: { organizationId: orgAId, tenantId: tenantAId, name: 'E2E Site A' },
+          }),
+        ),
+        withOrgContext(prisma, { tenantId: tenantBId, organizationId: orgBId }, () =>
+          prisma.site.create({
+            data: { organizationId: orgBId, tenantId: tenantBId, name: 'E2E Site B' },
+          }),
+        ),
+      ]);
+
+      const [groupA, groupB] = await Promise.all([
+        withOrgContext(prisma, { tenantId: tenantAId, organizationId: orgAId }, () =>
+          prisma.deviceGroup.create({
+            data: {
+              organizationId: orgAId,
+              tenantId: tenantAId,
+              siteId: siteA.id,
+              name: 'E2E Group A',
+            },
+          }),
+        ),
+        withOrgContext(prisma, { tenantId: tenantBId, organizationId: orgBId }, () =>
+          prisma.deviceGroup.create({
+            data: {
+              organizationId: orgBId,
+              tenantId: tenantBId,
+              siteId: siteB.id,
+              name: 'E2E Group B',
+            },
+          }),
+        ),
+      ]);
+
+      // Positive cases: own tenant, own site, own group
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'TENANT', targetId: tenantAId, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'SITE', targetId: siteA.id, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'GROUP', targetId: groupA.id, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      // Negative cases: Org B tenant, Org B site, Org B group, and forged organizationId
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'TENANT', targetId: tenantBId, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'SITE', targetId: siteB.id, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(404);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: { targetType: 'GROUP', targetId: groupB.id, priority: 5 },
+          })
+        ).statusCode,
+      ).toBe(404);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/v1/policies/${policyAId}/assignments`,
+            remoteAddress: nextIp(),
+            headers,
+            payload: {
+              targetType: 'SITE',
+              targetId: siteA.id,
+              organizationId: orgBId,
+              priority: 5,
+            },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      const crossTenantCount = await withOrgContext(
+        prisma,
+        { tenantId: tenantAId, organizationId: orgAId },
+        () =>
+          prisma.policyAssignment.count({
+            where: {
+              policyId: policyAId,
+              targetId: { in: [tenantBId, siteB.id, groupB.id] },
+            },
+          }),
+      );
+      expect(crossTenantCount).toBe(0);
+    });
   });
 
   // ── 2. Privilege Escalation Prevention ─────────────────────────────────
@@ -859,6 +1018,73 @@ describe('Phase 1 Security Verification & Multi-Tenant Isolation E2E', () => {
         headers: { authorization: `Bearer ${rotatedAccessToken}` },
       });
       expect(afterCompromise.statusCode).toBe(401);
+    });
+
+    it('IRA-009: enforces atomic single-winner refresh rotation under concurrency and preserves session organizationId across multi-org memberships', async () => {
+      // 1. Concurrent refresh race: fire two simultaneous refresh requests with the SAME cookie
+      const racer = await registerAndLoginOrgAdmin('Concurrent Refresh Race Org');
+      const [res1, res2] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/refresh',
+          remoteAddress: nextIp(),
+          headers: { cookie: racer.refreshCookie },
+        }),
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/refresh',
+          remoteAddress: nextIp(),
+          headers: { cookie: racer.refreshCookie },
+        }),
+      ]);
+
+      const statuses = [res1.statusCode, res2.statusCode].sort();
+      expect(statuses).toEqual([200, 401]);
+      const loser = res1.statusCode === 401 ? res1 : res2;
+      expect(loser.json().error.code).toBe('REFRESH_TOKEN_FAMILY_COMPROMISED');
+
+      // 2. Multi-org session binding: user belongs to Org A and Org B, logs into Org B, refreshes -> stays bound to Org B
+      const multiUser = await registerAndLoginOrgAdmin('Multi Org Primary');
+      const secondMembership = await prisma.organizationMembership.create({
+        data: { userId: multiUser.userId, organizationId: orgBId, isActive: true },
+      });
+      await prisma.userRole.create({
+        data: { membershipId: secondMembership.id, roleId: orgAdminRoleId },
+      });
+
+      const loginOrgB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        remoteAddress: nextIp(),
+        payload: {
+          email: multiUser.email,
+          password: multiUser.password,
+          organizationId: orgBId,
+        },
+      });
+      expect(loginOrgB.statusCode).toBe(200);
+      const orgBCookie = extractRefreshCookie(loginOrgB.headers as Record<string, unknown>);
+      expect(orgBCookie).toContain('veyonix_refresh=');
+
+      const refreshOrgB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        remoteAddress: nextIp(),
+        headers: { cookie: orgBCookie },
+      });
+      expect(refreshOrgB.statusCode).toBe(200);
+      const refreshedToken = refreshOrgB.json().data.accessToken as string;
+
+      // Verify refreshed token grants access to Org B (and NOT silently reverted to primary org!)
+      const policiesB = await app.inject({
+        method: 'GET',
+        url: '/api/v1/policies',
+        remoteAddress: nextIp(),
+        headers: { authorization: `Bearer ${refreshedToken}` },
+      });
+      expect(policiesB.statusCode).toBe(200);
+      const policyIds = (policiesB.json().data as Array<{ id: string }>).map((p) => p.id);
+      expect(policyIds).toContain(policyBId);
     });
 
     it('locks account with HTTP 423 after 5 failed attempts and invalidates sessions on password reset', async () => {

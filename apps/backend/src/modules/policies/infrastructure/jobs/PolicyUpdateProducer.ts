@@ -11,7 +11,7 @@ export class PolicyUpdateProducer {
         deviceId,
         reason,
         timestamp: new Date().toISOString(),
-      }
+      },
     });
   }
 }

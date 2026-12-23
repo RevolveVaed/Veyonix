@@ -7,7 +7,7 @@ import { uuidv7 } from 'uuidv7';
 export class GenerateEnrollmentTokenUseCase {
   constructor(
     private readonly enrollmentTokenRepo: IEnrollmentTokenRepository,
-    private readonly hashService: { hash: (data: string) => Promise<string> }
+    private readonly hashService: { hash: (data: string) => Promise<string> },
   ) {}
 
   async execute(dto: GenerateEnrollmentTokenDTO): Promise<string> {

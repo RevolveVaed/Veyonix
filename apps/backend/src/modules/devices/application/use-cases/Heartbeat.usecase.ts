@@ -3,9 +3,7 @@ import { HeartbeatDTO } from '../dtos/device.dto';
 import { DeviceNotFoundError } from '../../domain/errors/DeviceDomainError';
 
 export class HeartbeatUseCase {
-  constructor(
-    private readonly deviceRepo: IDeviceRepository
-  ) {}
+  constructor(private readonly deviceRepo: IDeviceRepository) {}
 
   async execute(dto: HeartbeatDTO): Promise<void> {
     const device = await this.deviceRepo.findById(dto.deviceId);

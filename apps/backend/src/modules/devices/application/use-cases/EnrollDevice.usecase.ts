@@ -12,7 +12,7 @@ export class EnrollDeviceUseCase {
     private readonly enrollmentTokenRepo: IEnrollmentTokenRepository,
     private readonly deviceRepo: IDeviceRepository,
     private readonly hashService: { hash: (data: string) => Promise<string> },
-    private readonly eventBus: { emit: (event: unknown) => Promise<void> }
+    private readonly eventBus: { emit: (event: unknown) => Promise<void> },
   ) {}
 
   async execute(dto: EnrollDeviceDTO): Promise<{ deviceId: string; deviceSecret: string }> {

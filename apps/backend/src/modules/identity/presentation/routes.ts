@@ -2,7 +2,10 @@ import type { FastifyInstance } from 'fastify';
 import { securityConfig } from '@config/security';
 import type { AuthController } from './controllers/AuthController';
 import type { IdentityUsersController } from './controllers/UsersController';
-import { createAuthMiddleware, type AuthMiddlewareDeps } from './middlewares/authenticate.middleware';
+import {
+  createAuthMiddleware,
+  type AuthMiddlewareDeps,
+} from './middlewares/authenticate.middleware';
 
 export interface IdentityRoutesDeps {
   authController: AuthController;
@@ -26,7 +29,7 @@ export async function registerIdentityRoutes(
         tags: ['Auth'],
         summary: 'Register a new user account',
         description:
-          'Creates a new user via invitation token or isolated new organization bootstrap, generates a session, and returns access + refresh tokens.',
+          'Creates a new unverified user via invitation token or isolated new organization bootstrap and dispatches an email verification token. No active session or access token is issued until email verification succeeds.',
       },
     },
     (req, reply) => deps.authController.register(req, reply),

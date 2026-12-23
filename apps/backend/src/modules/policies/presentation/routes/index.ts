@@ -22,10 +22,7 @@ export interface PolicyRoutesDeps {
   deviceAuthMiddlewareDeps: DeviceAuthMiddlewareDeps;
 }
 
-export async function policyRoutes(
-  app: FastifyInstance,
-  deps: PolicyRoutesDeps,
-): Promise<void> {
+export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps): Promise<void> {
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
   const requirePermission = createRequirePermission(deps.permissionMiddlewareDeps);
   const requireDeviceAuth = createRequireDeviceAuth(deps.deviceAuthMiddlewareDeps);
@@ -47,6 +44,18 @@ export async function policyRoutes(
       schema: { tags: ['Policies'], summary: 'List policies for the caller organization' },
     },
     (req, reply) => deps.adminPolicyController.listPolicies(req, reply),
+  );
+
+  app.post(
+    '/preview',
+    {
+      preHandler: [authenticate, requirePermission('policies.read')],
+      schema: {
+        tags: ['Policies'],
+        summary: 'Preview real compiled effective policy for a device',
+      },
+    },
+    (req, reply) => deps.adminPolicyController.previewDevicePolicy(req, reply),
   );
 
   app.get(

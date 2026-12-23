@@ -17,7 +17,11 @@ import type { ResetPasswordUseCase } from '../../application/use-cases/ResetPass
 import type { VerifyEmailUseCase } from '../../application/use-cases/VerifyEmail.usecase';
 import type { RevokeSessionUseCase } from '../../application/use-cases/RevokeSession.usecase';
 import type { RedisSessionCache } from '../../infrastructure/services/RedisSessionCache';
-import { RefreshTokenFamilyCompromisedError } from '../../domain/errors/IdentityDomainError';
+import {
+  EmailNotVerifiedError,
+  InvalidRefreshTokenError,
+  RefreshTokenFamilyCompromisedError,
+} from '../../domain/errors/IdentityDomainError';
 import { env } from '@config/index';
 import { securityConfig } from '@config/security';
 
@@ -53,16 +57,11 @@ export class AuthController {
       correlationId: (request.headers['x-correlation-id'] as string) ?? null,
     };
 
-    const { result, refreshToken } = await this.deps.registerUserUseCase.execute(dto, ctx);
+    // IRA-009: Registration creates an unverified account only.
+    // Do NOT create a session, do NOT cache in Redis, and do NOT set a refresh cookie
+    // until email verification completes and the user explicitly logs in.
+    const { result } = await this.deps.registerUserUseCase.execute(dto, ctx);
 
-    // Cache initial session in Redis so the returned accessToken is valid immediately
-    await this.deps.sessionCache.setSessionValid(
-      result.session.id,
-      result.user.id,
-      env.JWT_REFRESH_TTL,
-    );
-
-    void reply.setCookie(REFRESH_TOKEN_COOKIE, refreshToken, COOKIE_OPTIONS);
     await reply.status(201).send({ success: true, data: result });
   }
 
@@ -145,8 +144,16 @@ export class AuthController {
       void reply.setCookie(REFRESH_TOKEN_COOKIE, newRefreshToken, COOKIE_OPTIONS);
       await reply.status(200).send({ success: true, data: result });
     } catch (error) {
-      if (error instanceof RefreshTokenFamilyCompromisedError && error.userId) {
-        await this.deps.sessionCache.invalidateAllUserSessions(error.userId);
+      if (error instanceof RefreshTokenFamilyCompromisedError) {
+        if (error.userId) {
+          await this.deps.sessionCache.invalidateAllUserSessions(error.userId);
+        }
+        void reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: securityConfig.cookie.path });
+      } else if (
+        error instanceof EmailNotVerifiedError ||
+        error instanceof InvalidRefreshTokenError
+      ) {
+        void reply.clearCookie(REFRESH_TOKEN_COOKIE, { path: securityConfig.cookie.path });
       }
       throw error;
     }
@@ -180,7 +187,10 @@ export class AuthController {
 
   async verifyEmail(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const dto = VerifyEmailSchema.parse(request.body);
-    const ctx = { correlationId: (request.headers['x-correlation-id'] as string) ?? null };
+    const ctx = {
+      correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+      organizationId: dto.organizationId ?? null,
+    };
     await this.deps.verifyEmailUseCase.execute(dto.token, ctx);
     await reply.status(200).send({
       success: true,

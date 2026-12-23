@@ -11,14 +11,17 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-veyonix}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-veyonix_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_RUNTIME_PASSWORD: ${POSTGRES_RUNTIME_PASSWORD:?POSTGRES_RUNTIME_PASSWORD is required}
+      POSTGRES_MAINTENANCE_PASSWORD: ${POSTGRES_MAINTENANCE_PASSWORD:?POSTGRES_MAINTENANCE_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-veyonix}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
       - '${POSTGRES_PORT:-5433}:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./infra/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./infra/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./infra/docker/postgres/02-provision-roles.sh:/docker-entrypoint-initdb.d/02-provision-roles.sh:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-veyonix} -d ${POSTGRES_DB:-veyonix}']
       interval: 10s
@@ -33,20 +36,18 @@ services:
     image: redis:7-alpine
     container_name: veyonix-redis
     restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     command: >
-      redis-server
-      --appendonly yes
-      --appendfsync everysec
-      --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
-      --requirepass ${REDIS_PASSWORD:-veyonix_redis_dev_password}
+      redis-server /usr/local/etc/redis/redis.conf
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     ports:
       - '${REDIS_PORT:-6379}:6379'
     volumes:
       - redis_data:/data
       - ./infra/docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     healthcheck:
-      test: ['CMD', 'redis-cli', '-a', '${REDIS_PASSWORD:-veyonix_redis_dev_password}', 'ping']
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -106,7 +107,30 @@ services:
     networks:
       - veyonix-network
 
-  # ── Control Plane API (optional app profile) ─────────────────
+  # ── Database Migrations (one-shot owner role — ONLY service with DATABASE_URL) ──
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+      target: migrator
+    container_name: veyonix-migrate
+    restart: 'no'
+    command: ['pnpm', '--filter=@veyonix/backend', 'exec', 'prisma', 'migrate', 'deploy']
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PROCESS_ROLE: migration
+      DATABASE_URL: postgresql://${POSTGRES_USER:-veyonix}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - veyonix-network
+    profiles:
+      - migrate
+
+  # ── Control Plane API (optional app profile — least-privilege runtime role ONLY) ──
   api:
     build:
       context: .
@@ -115,12 +139,15 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: ${NODE_ENV:-production}
+      PROCESS_ROLE: api
       APP_PORT: ${APP_PORT:-3000}
       APP_HOST: 0.0.0.0
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-veyonix}:${POSTGRES_PASSWORD:-veyonix_dev_password}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      DATABASE_RUNTIME_URL: postgresql://veyonix_runtime:${POSTGRES_RUNTIME_PASSWORD:?POSTGRES_RUNTIME_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      RLS_ENFORCE_RUNTIME_ROLE: ${RLS_ENFORCE_RUNTIME_ROLE:-true}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
       REDIS_URL: redis://redis:6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-veyonix_redis_dev_password}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
       JWT_AGENT_SECRET: ${JWT_AGENT_SECRET:?JWT_AGENT_SECRET is required}
@@ -139,7 +166,7 @@ services:
     profiles:
       - app
 
-  # ── Standalone BullMQ Worker (optional app profile) ──────────
+  # ── Standalone BullMQ Worker (optional app profile — runtime + maintenance roles ONLY) ──
   worker:
     build:
       context: .
@@ -149,14 +176,34 @@ services:
     command: ['node', 'dist/worker.js']
     environment:
       NODE_ENV: ${NODE_ENV:-production}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-veyonix}:${POSTGRES_PASSWORD:-veyonix_dev_password}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      PROCESS_ROLE: worker
+      WORKER_HEALTH_HOST: 0.0.0.0
+      WORKER_HEALTH_PORT: ${WORKER_HEALTH_PORT:-3001}
+      DATABASE_RUNTIME_URL: postgresql://veyonix_runtime:${POSTGRES_RUNTIME_PASSWORD:?POSTGRES_RUNTIME_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      DATABASE_MAINTENANCE_URL: postgresql://veyonix_maintenance:${POSTGRES_MAINTENANCE_PASSWORD:?POSTGRES_MAINTENANCE_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-veyonix}?schema=public
+      RLS_ENFORCE_RUNTIME_ROLE: ${RLS_ENFORCE_RUNTIME_ROLE:-true}
       REDIS_URL: redis://redis:6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-veyonix_redis_dev_password}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
       JWT_AGENT_SECRET: ${JWT_AGENT_SECRET:?JWT_AGENT_SECRET is required}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      MAIL_PROVIDER: ${MAIL_PROVIDER:-SMTP}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       OTEL_SERVICE_NAME: veyonix-worker
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'node --input-type=module -e "fetch(''http://127.0.0.1:'' + (process.env.WORKER_HEALTH_PORT || 3001) + ''/health/ready'').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy

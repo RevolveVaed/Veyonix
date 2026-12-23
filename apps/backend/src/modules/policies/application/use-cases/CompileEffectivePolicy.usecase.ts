@@ -1,7 +1,10 @@
 import { IPolicyAssignmentRepository } from '../../domain/repositories/IPolicyAssignmentRepository';
 import { IPolicyRepository } from '../../domain/repositories/IPolicyRepository';
 import { ICompiledPolicyRepository } from '../../domain/repositories/ICompiledPolicyRepository';
-import { PolicyCompilerService, ApplicablePolicy } from '../../domain/services/PolicyCompilerService';
+import {
+  PolicyCompilerService,
+  ApplicablePolicy,
+} from '../../domain/services/PolicyCompilerService';
 import crypto from 'crypto';
 
 export class CompileEffectivePolicyUseCase {
@@ -9,12 +12,12 @@ export class CompileEffectivePolicyUseCase {
     private assignmentRepo: IPolicyAssignmentRepository,
     private policyRepo: IPolicyRepository,
     private compiledRepo: ICompiledPolicyRepository,
-    private compilerService: PolicyCompilerService
+    private compilerService: PolicyCompilerService,
   ) {}
 
   async execute(deviceId: string): Promise<void> {
     const assignments = await this.assignmentRepo.findApplicableForDevice(deviceId);
-    
+
     const applicablePolicies: ApplicablePolicy[] = [];
     for (const assignment of assignments) {
       const version = await this.policyRepo.getLatestVersion(assignment.policyId);
@@ -31,7 +34,7 @@ export class CompileEffectivePolicyUseCase {
       deviceId,
       payload: compiledPayload,
       hash,
-      compiledAt: new Date()
+      compiledAt: new Date(),
     });
   }
 }

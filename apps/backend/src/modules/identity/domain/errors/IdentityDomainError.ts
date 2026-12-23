@@ -33,43 +33,35 @@ export class AccountInactiveError extends IdentityDomainError {
 
 export class EmailNotVerifiedError extends IdentityDomainError {
   constructor() {
-    super(
-      'EMAIL_NOT_VERIFIED',
-      'You must verify your email address before logging in.',
-      403,
-    );
+    super('EMAIL_NOT_VERIFIED', 'You must verify your email address before logging in.', 403);
   }
 }
 
 export class EmailAlreadyExistsError extends IdentityDomainError {
   constructor(email: string) {
-    super(
-      'EMAIL_ALREADY_EXISTS',
-      `The email address '${email}' is already registered.`,
-      409,
-    );
+    super('EMAIL_ALREADY_EXISTS', `The email address '${email}' is already registered.`, 409);
   }
 }
 
 export class InvitationRequiredError extends IdentityDomainError {
-  constructor(message = 'A valid invitation token or new organization name is required to register.') {
+  constructor(
+    message = 'A valid invitation token or new organization name is required to register.',
+  ) {
     super('INVITATION_REQUIRED', message, 403);
   }
 }
 
 export class InvalidInvitationError extends IdentityDomainError {
-  constructor(message = 'The invitation token is invalid, expired, or does not match this email address.') {
+  constructor(
+    message = 'The invitation token is invalid, expired, or does not match this email address.',
+  ) {
     super('INVALID_INVITATION', message, 403);
   }
 }
 
 export class InvalidRefreshTokenError extends IdentityDomainError {
   constructor() {
-    super(
-      'INVALID_REFRESH_TOKEN',
-      'The refresh token is invalid or has already been used.',
-      401,
-    );
+    super('INVALID_REFRESH_TOKEN', 'The refresh token is invalid or has already been used.', 401);
   }
 }
 
@@ -85,21 +77,13 @@ export class RefreshTokenFamilyCompromisedError extends IdentityDomainError {
 
 export class SessionNotFoundError extends IdentityDomainError {
   constructor() {
-    super(
-      'SESSION_NOT_FOUND',
-      'The session does not exist or has already been revoked.',
-      404,
-    );
+    super('SESSION_NOT_FOUND', 'The session does not exist or has already been revoked.', 404);
   }
 }
 
 export class PermissionDeniedError extends IdentityDomainError {
   constructor(permission: string) {
-    super(
-      'PERMISSION_DENIED',
-      `You do not have the required permission: '${permission}'.`,
-      403,
-    );
+    super('PERMISSION_DENIED', `You do not have the required permission: '${permission}'.`, 403);
   }
 }
 
@@ -111,11 +95,7 @@ export class InvalidTokenError extends IdentityDomainError {
 
 export class OrganizationNotFoundError extends IdentityDomainError {
   constructor(organizationId: string) {
-    super(
-      'ORGANIZATION_NOT_FOUND',
-      `Organization '${organizationId}' was not found.`,
-      404,
-    );
+    super('ORGANIZATION_NOT_FOUND', `Organization '${organizationId}' was not found.`, 404);
   }
 }
 

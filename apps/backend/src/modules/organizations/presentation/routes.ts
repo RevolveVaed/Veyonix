@@ -95,6 +95,103 @@ export async function registerOrganizationRoutes(
   );
 
   fastify.get(
+    '/api/v1/organizations/:id',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('id'),
+        requirePermission('organizations.read', 'id'),
+      ],
+      schema: { tags: ['Organizations'], summary: 'Get organization details' },
+    },
+    (req, reply) => deps.organizationsController.getOrganization(req as never, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:id/sites',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('sites.read', 'id')],
+      schema: { tags: ['Organizations'], summary: 'List sites in an organization' },
+    },
+    (req, reply) => deps.organizationsController.listSites(req as never, reply),
+  );
+
+  fastify.post(
+    '/api/v1/organizations/:id/sites',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('sites.manage', 'id')],
+      schema: { tags: ['Organizations'], summary: 'Create a site in an organization' },
+    },
+    (req, reply) => deps.organizationsController.createSite(req as never, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:id/groups',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('groups.read', 'id')],
+      schema: { tags: ['Organizations'], summary: 'List device groups in an organization' },
+    },
+    (req, reply) => deps.organizationsController.listGroups(req as never, reply),
+  );
+
+  fastify.post(
+    '/api/v1/organizations/:id/groups',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('groups.manage', 'id')],
+      schema: { tags: ['Organizations'], summary: 'Create a device group in an organization' },
+    },
+    (req, reply) => deps.organizationsController.createGroup(req as never, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:id/roles',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('roles.read', 'id')],
+      schema: { tags: ['Organizations'], summary: 'List available RBAC roles and permissions' },
+    },
+    (req, reply) => deps.organizationsController.listRoles(req as never, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:id/scoped-roles',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('roles.read', 'id')],
+      schema: { tags: ['Organizations'], summary: 'List hierarchical scoped role assignments' },
+    },
+    (req, reply) => deps.organizationsController.listScopedRoles(req as never, reply),
+  );
+
+  fastify.post(
+    '/api/v1/organizations/:id/scoped-roles',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('roles.manage', 'id')],
+      schema: {
+        tags: ['Organizations'],
+        summary: 'Assign a hierarchical scoped role (ORGANIZATION/SITE/GROUP/DEVICE)',
+      },
+    },
+    (req, reply) => deps.organizationsController.assignScopedRole(req as never, reply),
+  );
+
+  fastify.delete(
+    '/api/v1/organizations/:id/scoped-roles/:assignmentId',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('roles.manage', 'id')],
+      schema: { tags: ['Organizations'], summary: 'Revoke a hierarchical scoped role assignment' },
+    },
+    (req, reply) => deps.organizationsController.revokeScopedRole(req as never, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:id/audit-logs',
+    {
+      preHandler: [authenticate, requireOrgScope('id'), requirePermission('audit.read', 'id')],
+      schema: { tags: ['Organizations'], summary: 'List organization audit logs' },
+    },
+    (req, reply) => deps.organizationsController.listAuditLogs(req as never, reply),
+  );
+
+  fastify.get(
     '/api/v1/organizations/:id/dashboard-stats',
     {
       preHandler: [

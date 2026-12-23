@@ -143,6 +143,19 @@ export async function deviceRoutes(
   );
 
   fastify.get(
+    '/api/v1/organizations/:orgId/devices/capabilities',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('devices.read', 'orgId'),
+      ],
+      schema: { tags: ['Devices'], summary: 'Return authoritative C2 command capability manifest' },
+    },
+    (req, reply) => deps.adminDevicesController.getCapabilities(req, reply),
+  );
+
+  fastify.get(
     '/api/v1/organizations/:orgId/devices',
     {
       preHandler: [
@@ -150,9 +163,41 @@ export async function deviceRoutes(
         requireOrgScope('orgId'),
         requirePermission('devices.read', 'orgId'),
       ],
-      schema: { tags: ['Devices'], summary: 'List devices in an organization' },
+      schema: { tags: ['Devices'], summary: 'List devices in an organization within caller scope' },
     },
     (req, reply) => deps.adminDevicesController.listDevices(req, reply),
+  );
+
+  fastify.get(
+    '/api/v1/organizations/:orgId/devices/:deviceId',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('devices.read', 'orgId'),
+      ],
+      schema: {
+        tags: ['Devices'],
+        summary: 'Get detailed device posture, policy sync, commands, and recent activity',
+      },
+    },
+    (req, reply) => deps.adminDevicesController.getDevice(req, reply),
+  );
+
+  fastify.patch(
+    '/api/v1/organizations/:orgId/devices/:deviceId/hierarchy',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('orgId'),
+        requirePermission('devices.manage', 'orgId'),
+      ],
+      schema: {
+        tags: ['Devices'],
+        summary: 'Assign a device to a Site and/or DeviceGroup(s) within caller scope',
+      },
+    },
+    (req, reply) => deps.adminDevicesController.updateHierarchy(req, reply),
   );
 
   fastify.post(

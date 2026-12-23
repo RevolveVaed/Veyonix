@@ -18,10 +18,18 @@ export class EnrollmentTokenEntity {
     this.props = { ...props };
   }
 
-  get id() { return this.props.id; }
-  get organizationId() { return this.props.organizationId; }
-  get maxUses() { return this.props.maxUses; }
-  get uses() { return this.props.uses; }
+  get id() {
+    return this.props.id;
+  }
+  get organizationId() {
+    return this.props.organizationId;
+  }
+  get maxUses() {
+    return this.props.maxUses;
+  }
+  get uses() {
+    return this.props.uses;
+  }
 
   isValid(): boolean {
     return new Date() < this.props.expiresAt && this.props.uses < this.props.maxUses;

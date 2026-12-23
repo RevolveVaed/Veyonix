@@ -1,19 +1,20 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { DeviceStatus } from '@/generated/prisma/client';
-import type { IDeviceRepository } from '../../infrastructure/repositories/PrismaDeviceRepository';
+import { DeviceStatus, type PrismaClient } from '@/generated/prisma/client';
+import { resolveDeviceScope } from '@/bootstrap/prisma';
 import type { AgentTokenPayload } from '../../../identity/domain/services/ITokenService';
 import type { JwtTokenService } from '../../../identity/infrastructure/services/JwtTokenService';
 import type { RedisSessionCache } from '../../../identity/infrastructure/services/RedisSessionCache';
 
 export interface DeviceAuthMiddlewareDeps {
+  prisma: PrismaClient;
   tokenService: JwtTokenService;
-  deviceRepository: IDeviceRepository;
   sessionCache: RedisSessionCache;
 }
 
 /**
  * Verifies an endpoint agent JWT (signed with JWT_AGENT_SECRET), checks fail-closed
- * Redis revocation status, and verifies the device is ACTIVE in PostgreSQL.
+ * Redis revocation status, and verifies the device is ACTIVE in PostgreSQL via
+ * the narrowly scoped SECURITY DEFINER `veyonix_resolve_device_scope` boundary.
  */
 export function createRequireDeviceAuth(deps: DeviceAuthMiddlewareDeps) {
   return async function requireDeviceAuth(
@@ -59,11 +60,19 @@ export function createRequireDeviceAuth(deps: DeviceAuthMiddlewareDeps) {
       return;
     }
 
-    const device = await deps.deviceRepository.findById(payload.sub);
-    if (!device) {
+    const device = await resolveDeviceScope(deps.prisma, payload.sub);
+    if (!device || device.deletedAt) {
       await reply.status(401).send({
         success: false,
         error: { code: 'DEVICE_NOT_FOUND', message: 'Device not found.' },
+      });
+      return;
+    }
+
+    if (payload.orgId && device.organizationId !== payload.orgId) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'INVALID_AGENT_TOKEN', message: 'Device organization mismatch.' },
       });
       return;
     }
@@ -79,6 +88,7 @@ export function createRequireDeviceAuth(deps: DeviceAuthMiddlewareDeps) {
     request.device = {
       id: device.id,
       organizationId: device.organizationId,
+      tenantId: device.tenantId,
       status: device.status,
     };
     request.deviceId = device.id;

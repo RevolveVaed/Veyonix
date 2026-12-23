@@ -116,9 +116,7 @@ export class InviteUserUseCase {
       ctx.correlationId,
     );
 
-    const roles = dto.roleId
-      ? await this.deps.membershipRepository.getRoles(saved.id)
-      : [];
+    const roles = dto.roleId ? await this.deps.membershipRepository.getRoles(saved.id) : [];
 
     return {
       result: {

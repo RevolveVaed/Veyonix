@@ -148,11 +148,44 @@ export async function closeAllQueues(): Promise<QueueShutdownReport> {
 }
 
 // ── Queue job types ───────────────────────────────────────────
-export interface EmailJobData {
+export interface EmailVerificationJobData {
+  kind: 'email-verification';
+  emailVerificationId: string;
+  userId: string;
+  organizationId: string | null;
+  correlationId?: string | null;
+}
+
+export interface GenericEmailJobData {
+  kind?: 'generic';
   to: string;
   subject: string;
   template: string;
   variables: Record<string, unknown>;
+}
+
+export type EmailJobData = EmailVerificationJobData | GenericEmailJobData;
+
+const FORBIDDEN_EMAIL_QUEUE_SECRET_KEYS = new Set([
+  'verificationToken',
+  'rawToken',
+  'token',
+  'resetToken',
+  'password',
+  'passwordHash',
+]);
+
+function assertNoPlaintextSecretsInEmailPayload(payload: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(payload)) {
+    if (FORBIDDEN_EMAIL_QUEUE_SECRET_KEYS.has(key)) {
+      throw new Error(
+        `DEF-018: Refusing to enqueue plaintext secret field '${key}' into Redis email queue.`,
+      );
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      assertNoPlaintextSecretsInEmailPayload(value as Record<string, unknown>);
+    }
+  }
 }
 
 export interface NotificationJobData {
@@ -165,6 +198,7 @@ export interface NotificationJobData {
 }
 
 export interface AgentCommandJobData {
+  organizationId: string;
   deviceId: string;
   commandId: string;
   type: string;
@@ -172,6 +206,7 @@ export interface AgentCommandJobData {
 }
 
 export interface PolicySyncJobData {
+  organizationId: string;
   deviceId: string;
   policyIds: string[];
   reason: 'POLICY_UPDATED' | 'DEVICE_ENROLLED' | 'MANUAL';
@@ -201,7 +236,38 @@ export interface ReportJobData {
 
 // ── Convenience job dispatchers ───────────────────────────────
 
+/**
+ * Enqueues an email-verification delivery job containing ONLY non-secret identifiers.
+ * The worker loads the protected `email_verifications` record from PostgreSQL and
+ * re-derives the token via HKDF+HMAC-SHA256 at send time (zero plaintext tokens or
+ * recipient email PII stored in Redis).
+ */
+export async function dispatchEmailVerification(
+  data: Omit<EmailVerificationJobData, 'kind'>,
+  opts?: { delay?: number },
+): Promise<void> {
+  assertNoPlaintextSecretsInEmailPayload(data as unknown as Record<string, unknown>);
+  await emailQueue.add(
+    'send-email-verification',
+    {
+      kind: 'email-verification',
+      emailVerificationId: data.emailVerificationId,
+      userId: data.userId,
+      organizationId: data.organizationId,
+      ...(data.correlationId ? { correlationId: data.correlationId } : {}),
+    },
+    {
+      jobId: `verify-${data.emailVerificationId}`,
+      delay: opts?.delay,
+      priority: 1,
+      removeOnComplete: { count: 100 },
+      removeOnFail: { count: 500 },
+    },
+  );
+}
+
 export async function dispatchEmail(data: EmailJobData, opts?: { delay?: number }): Promise<void> {
+  assertNoPlaintextSecretsInEmailPayload(data as unknown as Record<string, unknown>);
   await emailQueue.add('send-email', data, {
     delay: opts?.delay,
     priority: 1,

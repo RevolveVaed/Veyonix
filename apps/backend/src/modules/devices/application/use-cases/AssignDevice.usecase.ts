@@ -10,7 +10,7 @@ export class AssignDeviceUseCase {
   constructor(
     private readonly deviceRepo: IDeviceRepository,
     private readonly assignmentRepo: IDeviceAssignmentRepository,
-    private readonly eventBus: { emit: (event: unknown) => Promise<void> }
+    private readonly eventBus: { emit: (event: unknown) => Promise<void> },
   ) {}
 
   async execute(dto: AssignDeviceDTO): Promise<void> {

@@ -14,13 +14,13 @@ declare module 'fastify' {
  */
 export async function correlationMiddleware(
   request: FastifyRequest,
-  reply: FastifyReply
+  reply: FastifyReply,
 ): Promise<void> {
   const correlationId = (request.headers['x-correlation-id'] as string) || crypto.randomUUID();
-  
+
   // Attach correlation ID to request context
   request.correlationId = correlationId;
-  
+
   // Attach to response headers
   void reply.header('x-correlation-id', correlationId);
 

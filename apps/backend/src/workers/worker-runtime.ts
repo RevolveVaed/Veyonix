@@ -11,10 +11,29 @@ import Redis from 'ioredis';
 import pino from 'pino';
 
 import { env } from '@config/index';
+import { resolveMaintenanceDatabaseUrl, resolveRuntimeDatabaseUrl } from '@config/database';
 import { loggerConfig } from '@config/logger';
 import { QueueNames } from '@config/queues';
 import { redisConfig, redisUrl } from '@config/redis';
-import { createPrismaClient } from '@/bootstrap/prisma';
+import {
+  assertMaintenanceDatabaseRole,
+  assertRuntimeDatabaseRole,
+  assertTelemetryPartitionsHardened,
+  createPrismaClient,
+  resolveDeviceScope,
+  runCleanupExpiredRecords,
+  withOrgContext,
+} from '@/bootstrap/prisma';
+import { ForbiddenError } from '@shared/errors/DomainError';
+import {
+  createMailTransportFromConfig,
+  sanitizeMailError,
+  type IMailTransport,
+} from '@shared/mail/MailTransport';
+import {
+  deriveVerificationToken,
+  verificationTokenMatchesHash,
+} from '@modules/identity/infrastructure/services/VerificationTokenService';
 import {
   buildBullMqConnection,
   closeAllQueues,
@@ -31,14 +50,25 @@ import { PolicyCompilerService } from '@modules/policies/domain/services/PolicyC
 import { TargetType } from '@modules/policies/domain/entities/PolicyAssignment.entity';
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
 import { veyonixMetrics } from '@modules/metrics/metrics.registry';
+import { EXPIRABLE_COMMAND_STATUSES } from '@modules/devices/domain/command-state';
 import { CommandStatus, type PolicyTargetType, type Prisma } from '@/generated/prisma/client';
 
 export interface CleanupJobData {
   pruneDedupOlderThanDays?: number;
 }
 
+export interface WorkerRuntimeHealth {
+  healthy: boolean;
+  shuttingDown: boolean;
+  postgres: boolean;
+  redis: boolean;
+  workersRunning: number;
+  totalWorkers: number;
+}
+
 export interface WorkerRuntimeHandle {
   workers: readonly Worker[];
+  checkHealth: () => Promise<WorkerRuntimeHealth>;
   close: () => Promise<void>;
 }
 
@@ -72,18 +102,85 @@ function stableStringify(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
 }
 
-export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<WorkerRuntimeHandle> {
+export interface WorkerRuntimeOptions {
+  mailTransport?: IMailTransport;
+  /**
+   * Whether `close()` should also close the shared module-level BullMQ queues.
+   * Defaults to `true` for standalone `worker.ts`; pass `false` when embedding
+   * a worker runtime alongside an API instance in the same process (e.g., E2E tests).
+   */
+  closeQueues?: boolean;
+}
+
+export async function startWorkerRuntime(
+  customLogger?: pino.Logger,
+  options?: WorkerRuntimeOptions,
+): Promise<WorkerRuntimeHandle> {
   const logger = customLogger ?? pino(loggerConfig);
   const connection = buildBullMqConnection();
+  const mailTransport = options?.mailTransport ?? createMailTransportFromConfig();
 
+  const runtimeDatabaseUrl = resolveRuntimeDatabaseUrl(env);
   const managedPrisma = createPrismaClient({
-    connectionString: env.DATABASE_URL,
+    connectionString: runtimeDatabaseUrl,
     poolMin: env.DATABASE_POOL_MIN,
     poolMax: env.DATABASE_POOL_MAX,
+    connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
+    idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
+    statementTimeoutMs: env.DATABASE_STATEMENT_TIMEOUT_MS,
+    onPoolError: (err) => logger.error({ err }, 'Worker PostgreSQL runtime pool error'),
     logQueries: env.NODE_ENV === 'development',
   });
   const { prisma } = managedPrisma;
   await prisma.$connect();
+  const dbRole = await assertRuntimeDatabaseRole(prisma, env.RLS_ENFORCE_RUNTIME_ROLE);
+  if (env.RLS_ENFORCE_RUNTIME_ROLE) {
+    await assertTelemetryPartitionsHardened(prisma);
+  }
+  logger.info(
+    {
+      roleName: dbRole.roleName,
+      isSuperuser: dbRole.isSuperuser,
+      bypassesRls: dbRole.bypassesRls,
+      rlsRoleEnforced: env.RLS_ENFORCE_RUNTIME_ROLE,
+    },
+    'Worker PostgreSQL runtime connection initialized',
+  );
+
+  // Dedicated least-privilege maintenance connection for scheduled cleanup only (DEF-016)
+  const maintenanceDatabaseUrl = resolveMaintenanceDatabaseUrl(env);
+  const managedMaintenancePrisma = maintenanceDatabaseUrl
+    ? createPrismaClient({
+        connectionString: maintenanceDatabaseUrl,
+        poolMin: 1,
+        poolMax: 2,
+        connectionTimeoutMillis: env.DATABASE_CONNECTION_TIMEOUT_MS,
+        idleTimeoutMillis: env.DATABASE_IDLE_TIMEOUT_MS,
+        statementTimeoutMs: env.DATABASE_STATEMENT_TIMEOUT_MS,
+        onPoolError: (err) => logger.error({ err }, 'Worker PostgreSQL maintenance pool error'),
+        logQueries: env.NODE_ENV === 'development',
+      })
+    : null;
+  if (managedMaintenancePrisma) {
+    await managedMaintenancePrisma.prisma.$connect();
+    const maintRole = await assertMaintenanceDatabaseRole(
+      managedMaintenancePrisma.prisma,
+      env.RLS_ENFORCE_RUNTIME_ROLE,
+    );
+    logger.info(
+      {
+        roleName: maintRole.roleName,
+        isSuperuser: maintRole.isSuperuser,
+        bypassesRls: maintRole.bypassesRls,
+      },
+      'Worker PostgreSQL maintenance connection initialized',
+    );
+  } else if (env.RLS_ENFORCE_RUNTIME_ROLE) {
+    logger.warn(
+      'DATABASE_MAINTENANCE_URL is not configured while RLS_ENFORCE_RUNTIME_ROLE=true; scheduled cleanup jobs will fail closed without falling back to runtime credentials.',
+    );
+  }
+  const maintenancePrisma = managedMaintenancePrisma?.prisma ?? null;
 
   const redis = new Redis(redisUrl, {
     ...redisConfig,
@@ -126,144 +223,226 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
     return worker;
   };
 
-  // 1. Policy Compilation & Cache Invalidation Worker
+  // 1. Policy Compilation & Cache Invalidation Worker (strict ORG RLS context)
   registerWorker<PolicySyncJobData>(
     QueueNames.POLICY_SYNC,
     env.WORKER_CONCURRENCY_POLICY_SYNC,
     async (job) => {
-      const { deviceId, reason } = job.data;
-      const device = await prisma.device.findFirst({
-        where: { id: deviceId, deletedAt: null },
-        include: { groupMemberships: { select: { groupId: true } } },
-      });
-      if (!device) {
-        logger.warn({ deviceId, reason }, 'Skipping policy-sync for unknown/deleted device');
+      const { deviceId, organizationId, reason } = job.data;
+      if (!organizationId) {
+        throw new Error('policy-sync job rejected: missing required organizationId');
+      }
+
+      const scope = await resolveDeviceScope(prisma, deviceId);
+      if (!scope || scope.deletedAt) {
+        logger.warn(
+          { deviceId, organizationId, reason },
+          'Skipping policy-sync for unknown/deleted device',
+        );
+        return { skipped: true };
+      }
+      if (scope.organizationId !== organizationId) {
+        throw new Error(
+          `policy-sync job rejected: cross-tenant organizationId mismatch for device ${deviceId}`,
+        );
+      }
+
+      const compiled = await withOrgContext(
+        prisma,
+        { tenantId: scope.tenantId, organizationId: scope.organizationId },
+        async (tx) => {
+          // Deterministic per-device lock serializes concurrent compilations (DEF-020)
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${deviceId}))`;
+
+          const device = await prisma.device.findFirst({
+            where: { id: deviceId, organizationId: scope.organizationId, deletedAt: null },
+            include: {
+              groupMemberships: { select: { groupId: true } },
+              assignments: {
+                where: { removedAt: null },
+                orderBy: { assignedAt: 'desc' },
+                take: 1,
+                select: { userId: true },
+              },
+            },
+          });
+          if (!device) {
+            return null;
+          }
+
+          const groupIds = device.groupMemberships.map((m) => m.groupId);
+          const assignedUserId = device.assignments[0]?.userId ?? null;
+          const targetFilters: Prisma.PolicyAssignmentWhereInput[] = [
+            { targetType: 'ORGANIZATION', targetId: device.organizationId },
+            { targetType: 'DEVICE', targetId: device.id },
+          ];
+          if (device.tenantId) {
+            targetFilters.push({ targetType: 'TENANT', targetId: device.tenantId });
+          }
+          if (device.siteId) {
+            targetFilters.push({ targetType: 'SITE', targetId: device.siteId });
+          }
+          if (groupIds.length > 0) {
+            targetFilters.push({ targetType: 'GROUP', targetId: { in: groupIds } });
+          }
+          if (assignedUserId) {
+            targetFilters.push({ targetType: 'USER', targetId: assignedUserId });
+          }
+
+          const assignments = await prisma.policyAssignment.findMany({
+            where: {
+              policy: { organizationId: device.organizationId, status: 'ACTIVE', deletedAt: null },
+              OR: targetFilters,
+            },
+            include: {
+              policy: {
+                include: {
+                  versions: { orderBy: { versionNumber: 'desc' }, take: 1 },
+                },
+              },
+            },
+          });
+
+          const applicable = assignments
+            .filter((a) => a.policy.versions.length > 0)
+            .map((a) => {
+              const latestVersion = a.policy.versions[0]!;
+              return {
+                assignment: {
+                  id: a.id,
+                  policyId: a.policyId,
+                  targetType: mapTargetType(a.targetType),
+                  targetId: a.targetId,
+                  priority: a.priority,
+                  createdAt: a.createdAt,
+                },
+                version: {
+                  id: latestVersion.id,
+                  policyId: latestVersion.policyId,
+                  versionNumber: latestVersion.versionNumber,
+                  payload: (latestVersion.configuration ?? {}) as Record<string, unknown>,
+                  createdBy: latestVersion.createdBy,
+                  createdAt: latestVersion.createdAt,
+                },
+              };
+            });
+
+          const compiledConfig = policyCompiler.compile(applicable);
+          const policyHash = crypto
+            .createHash('sha256')
+            .update(stableStringify(compiledConfig))
+            .digest('hex');
+
+          const latestCompiled = await prisma.compiledPolicy.findFirst({
+            where: { deviceId: device.id },
+            orderBy: { version: 'desc' },
+          });
+          const nextVersion = (latestCompiled?.version ?? 0) + 1;
+
+          const savedCompiled = await prisma.compiledPolicy.create({
+            data: {
+              deviceId: device.id,
+              organizationId: device.organizationId,
+              tenantId: device.tenantId,
+              policyHash,
+              payloadSha256: policyHash,
+              configuration: compiledConfig as Prisma.InputJsonValue,
+              version: nextVersion,
+            },
+          });
+
+          return savedCompiled;
+        },
+      );
+
+      if (!compiled) {
         return { skipped: true };
       }
 
-      const groupIds = device.groupMemberships.map((m) => m.groupId);
-      const targetFilters: Prisma.PolicyAssignmentWhereInput[] = [
-        { targetType: 'ORGANIZATION', targetId: device.organizationId },
-        { targetType: 'DEVICE', targetId: device.id },
-      ];
-      if (device.tenantId) {
-        targetFilters.push({ targetType: 'TENANT', targetId: device.tenantId });
-      }
-      if (device.siteId) {
-        targetFilters.push({ targetType: 'SITE', targetId: device.siteId });
-      }
-      if (groupIds.length > 0) {
-        targetFilters.push({ targetType: 'GROUP', targetId: { in: groupIds } });
-      }
-
-      const assignments = await prisma.policyAssignment.findMany({
-        where: {
-          policy: { organizationId: device.organizationId, status: 'ACTIVE', deletedAt: null },
-          OR: targetFilters,
-        },
-        include: {
-          policy: {
-            include: {
-              versions: { orderBy: { versionNumber: 'desc' }, take: 1 },
-            },
-          },
-        },
-      });
-
-      const applicable = assignments
-        .filter((a) => a.policy.versions.length > 0)
-        .map((a) => {
-          const latestVersion = a.policy.versions[0]!;
-          return {
-            assignment: {
-              id: a.id,
-              policyId: a.policyId,
-              targetType: mapTargetType(a.targetType),
-              targetId: a.targetId,
-              priority: a.priority,
-              createdAt: a.createdAt,
-            },
-            version: {
-              id: latestVersion.id,
-              policyId: latestVersion.policyId,
-              versionNumber: latestVersion.versionNumber,
-              payload: (latestVersion.configuration ?? {}) as Record<string, unknown>,
-              createdBy: latestVersion.createdBy,
-              createdAt: latestVersion.createdAt,
-            },
-          };
-        });
-
-      const compiledConfig = policyCompiler.compile(applicable);
-      const policyHash = crypto
-        .createHash('sha256')
-        .update(stableStringify(compiledConfig))
-        .digest('hex');
-
-      const latestCompiled = await prisma.compiledPolicy.findFirst({
-        where: { deviceId: device.id },
-        orderBy: { version: 'desc' },
-      });
-      const nextVersion = (latestCompiled?.version ?? 0) + 1;
-
-      await prisma.compiledPolicy.create({
-        data: {
-          deviceId: device.id,
-          organizationId: device.organizationId,
-          tenantId: device.tenantId,
-          policyHash,
-          payloadSha256: policyHash,
-          configuration: compiledConfig as Prisma.InputJsonValue,
-          version: nextVersion,
-        },
-      });
-
-      await policyCache.invalidate(device.id).catch(() => undefined);
+      // DEF-020: Post-commit version-monotonic cache publication (invalidate on error)
+      await policyCache
+        .setCompiledPolicyIfNewer(compiled.deviceId, compiled)
+        .catch(() => policyCache.invalidate(compiled.deviceId).catch(() => undefined));
 
       // Notify connected agent node via Redis Pub/Sub if online
-      const nodeAddress = await connectionRegistry.getAgentNode(device.id);
+      const nodeAddress = await connectionRegistry.getAgentNode(compiled.deviceId);
       if (nodeAddress) {
         await redis.publish(
           RedisConnectionRegistry.getNodeChannel(nodeAddress),
           JSON.stringify({
             type: 'policy.invalidated',
-            deviceId: device.id,
-            policyHash,
-            version: nextVersion,
+            deviceId: compiled.deviceId,
+            policyHash: compiled.policyHash,
+            version: compiled.version,
           }),
         );
       }
 
       veyonixMetrics.policyCompilationsTotal.inc({ status: 'success' });
       logger.info(
-        { deviceId: device.id, version: nextVersion, policyHash },
+        { deviceId: compiled.deviceId, version: compiled.version, policyHash: compiled.policyHash },
         'Compiled device policy',
       );
-      return { deviceId: device.id, version: nextVersion, policyHash };
+      return compiled;
     },
   );
 
-  // 2. Durable Agent Command Dispatcher Worker
+  // 2. Durable Agent Command Dispatcher Worker (strict ORG RLS context)
   registerWorker<AgentCommandJobData>(
     QueueNames.AGENT,
     env.WORKER_CONCURRENCY_AGENT,
     async (job) => {
-      const { commandId, deviceId } = job.data;
-      const command = await prisma.deviceCommand.findUnique({ where: { id: commandId } });
-      if (!command) {
-        return { skipped: true, reason: 'COMMAND_NOT_FOUND' };
-      }
-      if (command.status !== CommandStatus.PENDING) {
-        return { skipped: true, status: command.status };
-      }
-      if (command.expiresAt.getTime() <= Date.now()) {
-        await prisma.deviceCommand.update({
-          where: { id: command.id },
-          data: { status: CommandStatus.EXPIRED },
-        });
-        return { expired: true };
+      const { commandId, deviceId, organizationId } = job.data;
+      if (!organizationId) {
+        throw new Error('agent command job rejected: missing required organizationId');
       }
 
+      const scope = await resolveDeviceScope(prisma, deviceId);
+      if (!scope || scope.deletedAt) {
+        return { skipped: true, reason: 'DEVICE_NOT_FOUND' };
+      }
+      if (scope.organizationId !== organizationId) {
+        throw new Error(
+          `agent command job rejected: cross-tenant organizationId mismatch for device ${deviceId}`,
+        );
+      }
+
+      const precheck = await withOrgContext(
+        prisma,
+        { tenantId: scope.tenantId, organizationId: scope.organizationId },
+        async () => {
+          const command = await prisma.deviceCommand.findFirst({
+            where: { id: commandId, deviceId, organizationId: scope.organizationId },
+          });
+          if (!command) {
+            return {
+              action: 'skip' as const,
+              result: { skipped: true, reason: 'COMMAND_NOT_FOUND' },
+            };
+          }
+          if (command.status !== CommandStatus.PENDING) {
+            return { action: 'skip' as const, result: { skipped: true, status: command.status } };
+          }
+          if (command.expiresAt.getTime() <= Date.now()) {
+            await prisma.deviceCommand.updateMany({
+              where: {
+                id: command.id,
+                deviceId,
+                status: { in: [...EXPIRABLE_COMMAND_STATUSES] },
+              },
+              data: { status: CommandStatus.EXPIRED, completedAt: new Date() },
+            });
+            return { action: 'skip' as const, result: { expired: true } };
+          }
+          return { action: 'dispatch' as const, command };
+        },
+      );
+
+      if (precheck.action === 'skip') {
+        return precheck.result;
+      }
+
+      const { command } = precheck;
       const nodeAddress = await connectionRegistry.getAgentNode(deviceId);
       if (!nodeAddress) {
         // Leave PENDING in PostgreSQL for heartbeat / REST polling fallback
@@ -288,44 +467,64 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
         }),
       );
 
-      await prisma.deviceCommand.update({
-        where: { id: command.id },
-        data: { status: CommandStatus.DELIVERED, deliveredAt: new Date() },
-      });
-      return { deliveredViaWs: true, nodeAddress };
+      const deliveredTransition = await withOrgContext(
+        prisma,
+        { tenantId: scope.tenantId, organizationId: scope.organizationId },
+        async () => {
+          return prisma.deviceCommand.updateMany({
+            where: {
+              id: command.id,
+              deviceId,
+              status: CommandStatus.PENDING,
+            },
+            data: { status: CommandStatus.DELIVERED, deliveredAt: new Date() },
+          });
+        },
+      );
+      return {
+        deliveredViaWs: true,
+        nodeAddress,
+        transitionedToDelivered: deliveredTransition.count === 1,
+      };
     },
   );
 
-  // 3. Cleanup & Retention Worker (expires stale commands + prunes old dedup records)
+  // 3. Cleanup & Retention Worker (controlled maintenance-only SECURITY DEFINER boundary)
   registerWorker<CleanupJobData>(
     QueueNames.CLEANUP,
     env.WORKER_CONCURRENCY_CLEANUP,
     async (job) => {
       const now = new Date();
-      const retentionDays = job.data?.pruneDedupOlderThanDays ?? env.TELEMETRY_DEDUP_RETENTION_DAYS;
+      const retentionDays = Math.max(
+        1,
+        job.data?.pruneDedupOlderThanDays ?? env.TELEMETRY_DEDUP_RETENTION_DAYS,
+      );
       const cutoff = new Date(now.getTime() - retentionDays * 86_400_000);
 
-      const expiredCommands = await prisma.deviceCommand.updateMany({
-        where: {
-          status: { in: [CommandStatus.PENDING, CommandStatus.DELIVERED] },
-          expiresAt: { lte: now },
-        },
-        data: { status: CommandStatus.EXPIRED },
-      });
+      if (!maintenancePrisma) {
+        if (env.RLS_ENFORCE_RUNTIME_ROLE) {
+          throw new ForbiddenError(
+            'DEF-016: DATABASE_MAINTENANCE_URL is required for scheduled cleanup jobs when RLS_ENFORCE_RUNTIME_ROLE=true.',
+          );
+        }
+        throw new ForbiddenError('DATABASE_MAINTENANCE_URL is not configured for cleanup worker.');
+      }
 
-      const prunedDedup = await prisma.telemetryEventDedup.deleteMany({
-        where: { ingestedAt: { lt: cutoff } },
-      });
+      const { expiredCommands, prunedDedup } = await runCleanupExpiredRecords(
+        maintenancePrisma,
+        cutoff,
+        { authorized: true },
+      );
 
       logger.info(
         {
-          expiredCommands: expiredCommands.count,
-          prunedDedup: prunedDedup.count,
+          expiredCommands,
+          prunedDedup,
           retentionDays,
         },
         'Cleanup maintenance job completed',
       );
-      return { expiredCommands: expiredCommands.count, prunedDedup: prunedDedup.count };
+      return { expiredCommands, prunedDedup };
     },
   );
 
@@ -342,12 +541,158 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
     },
   );
 
+  // 5. Email Delivery Worker (DEF-018: zero plaintext secrets in Redis, idempotent retries, fail-closed)
   registerWorker<EmailJobData>(QueueNames.EMAIL, env.WORKER_CONCURRENCY_EMAIL, async (job) => {
+    const data = job.data;
+
+    if (data.kind === 'email-verification') {
+      const record = await prisma.emailVerification.findUnique({
+        where: { id: data.emailVerificationId },
+        include: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              firstName: true,
+              isEmailVerified: true,
+              deletedAt: true,
+            },
+          },
+        },
+      });
+
+      if (!record || !record.user || record.user.deletedAt) {
+        return { skipped: true, reason: 'VERIFICATION_NOT_FOUND' };
+      }
+      if (record.userId !== data.userId) {
+        throw new Error('DEF-018: Email verification job user mismatch rejected.');
+      }
+      if (
+        data.organizationId !== null &&
+        record.organizationId !== null &&
+        record.organizationId !== data.organizationId
+      ) {
+        throw new Error('DEF-018: Email verification job organization mismatch rejected.');
+      }
+      if (record.usedAt || record.user.isEmailVerified || record.deliveryStatus === 'SENT') {
+        return { skipped: true, idempotent: true, deliveryStatus: record.deliveryStatus };
+      }
+      if (record.expiresAt.getTime() <= Date.now()) {
+        await prisma.emailVerification.update({
+          where: { id: record.id },
+          data: { deliveryStatus: 'EXPIRED' },
+        });
+        return { skipped: true, expired: true };
+      }
+      if (!record.tokenNonce) {
+        await prisma.emailVerification.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'FAILED',
+            deliveryAttempts: { increment: 1 },
+            lastError: 'Missing token derivation nonce',
+          },
+        });
+        throw new Error('Email verification record lacks derivation nonce.');
+      }
+
+      const token = deriveVerificationToken({
+        verificationId: record.id,
+        userId: record.userId,
+        organizationId: record.organizationId,
+        nonce: record.tokenNonce,
+      });
+
+      if (!verificationTokenMatchesHash(token, record.tokenHash)) {
+        await prisma.emailVerification.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'FAILED',
+            deliveryAttempts: { increment: 1 },
+            lastError: 'Derived verification token hash mismatch',
+          },
+        });
+        throw new Error('Email verification token hash verification failed.');
+      }
+
+      const verifyUrl = `${env.APP_BASE_URL.replace(/\/+$/, '')}/verify-email?token=${encodeURIComponent(token)}`;
+      try {
+        const sendResult = await mailTransport.send({
+          to: record.user.email,
+          subject: 'Verify your Veyonix email address',
+          text: [
+            `Hello ${record.user.firstName},`,
+            '',
+            'Please verify your email address by opening the link below:',
+            verifyUrl,
+            '',
+            'This link expires in 24 hours and can only be used once.',
+          ].join('\n'),
+        });
+
+        await prisma.emailVerification.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'SENT',
+            deliveryAttempts: { increment: 1 },
+            deliveredAt: new Date(),
+            lastError: null,
+          },
+        });
+
+        // Log ONLY non-secret operational metadata (never log token, URL, or raw email address)
+        logger.info(
+          {
+            jobId: job.id,
+            emailVerificationId: record.id,
+            userId: record.userId,
+            provider: sendResult.provider,
+            messageId: sendResult.messageId,
+          },
+          'Email verification dispatched',
+        );
+        return {
+          sent: true,
+          provider: sendResult.provider,
+          messageId: sendResult.messageId,
+          emailVerificationId: record.id,
+        };
+      } catch (err) {
+        const sanitizedError = sanitizeMailError(err);
+        await prisma.emailVerification
+          .update({
+            where: { id: record.id },
+            data: {
+              deliveryStatus: 'FAILED',
+              deliveryAttempts: { increment: 1 },
+              lastError: sanitizedError,
+            },
+          })
+          .catch(() => undefined);
+        logger.error(
+          {
+            jobId: job.id,
+            emailVerificationId: record.id,
+            provider: mailTransport.providerName,
+            error: sanitizedError,
+          },
+          'Email verification delivery failed',
+        );
+        throw new Error(`Email verification delivery failed: ${sanitizedError}`);
+      }
+    }
+
+    // Generic template emails fail safely via configured mailTransport (never fake success)
+    const sendResult = await mailTransport.send({
+      to: data.to,
+      subject: data.subject,
+      text: `Veyonix notification (${data.template})`,
+    });
     logger.info(
-      { jobId: job.id, template: job.data.template, to: job.data.to },
+      { jobId: job.id, template: data.template, provider: sendResult.provider },
       'Queued email processed',
     );
-    return { sent: true };
+    return { sent: true, provider: sendResult.provider, messageId: sendResult.messageId };
   });
 
   registerWorker<NotificationJobData>(
@@ -383,6 +728,38 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
   );
 
   let closed = false;
+
+  const checkHealth = async (): Promise<WorkerRuntimeHealth> => {
+    const workersRunning = workers.filter((w) => w.isRunning()).length;
+    if (closed) {
+      return {
+        healthy: false,
+        shuttingDown: true,
+        postgres: false,
+        redis: false,
+        workersRunning,
+        totalWorkers: workers.length,
+      };
+    }
+
+    const [pgOk, redisOk] = await Promise.all([
+      prisma.$queryRaw`SELECT 1`.then(() => true).catch(() => false),
+      redis
+        .ping()
+        .then((r) => r === 'PONG')
+        .catch(() => false),
+    ]);
+
+    return {
+      healthy: pgOk && redisOk && workersRunning === workers.length,
+      shuttingDown: false,
+      postgres: pgOk,
+      redis: redisOk,
+      workersRunning,
+      totalWorkers: workers.length,
+    };
+  };
+
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
@@ -390,8 +767,15 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
     await Promise.allSettled(workers.map((w) => w.close()));
     logger.info({ workerCount: workers.length }, 'BullMQ workers closed');
 
-    await closeAllQueues();
-    logger.info('BullMQ queues closed');
+    if (options?.closeQueues !== false) {
+      await closeAllQueues();
+      logger.info('BullMQ queues closed');
+    }
+
+    if (managedMaintenancePrisma) {
+      await managedMaintenancePrisma.disconnect();
+      logger.info('Worker PostgreSQL maintenance pool disconnected');
+    }
 
     await managedPrisma.disconnect();
     logger.info('Worker PostgreSQL disconnected');
@@ -418,5 +802,5 @@ export async function startWorkerRuntime(customLogger?: pino.Logger): Promise<Wo
     'Veyonix BullMQ worker runtime started',
   );
 
-  return { workers, close };
+  return { workers, checkHealth, close };
 }

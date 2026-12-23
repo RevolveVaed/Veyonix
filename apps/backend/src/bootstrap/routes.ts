@@ -9,6 +9,7 @@ import { notificationRoutes } from '@modules/notifications/presentation/routes';
 import { analyticsRoutes } from '@modules/analytics/presentation/routes';
 import { registerIdentityRoutes } from '@modules/identity/presentation/routes';
 import { registerOrganizationRoutes } from '@modules/organizations/presentation/routes';
+import { registerPrivacyRoutes } from '@modules/privacy/presentation/routes';
 import { registerWebSocketGateway } from '@/websocket/gateway';
 
 import type { AuthController } from '@modules/identity/presentation/controllers/AuthController';
@@ -21,10 +22,12 @@ import type { IRoleRepository } from '@modules/identity/domain/repositories/IRol
 import type { OrganizationsController } from '@modules/organizations/presentation/controllers/OrganizationsController';
 import type { AdminDevicesController } from '@modules/devices/presentation/controllers/AdminDevicesController';
 import type { AgentApiController } from '@modules/devices/presentation/controllers/AgentApiController';
-import type { IDeviceRepository } from '@modules/devices/infrastructure/repositories/PrismaDeviceRepository';
+import type { PrismaClient } from '@/generated/prisma/client';
 import type { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import type { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
 import type { AnalyticsController } from '@modules/analytics/presentation/controllers/analytics.controller';
+import type { HierarchicalAuthorizationService } from '@modules/identity/application/services/HierarchicalAuthorizationService';
+import type { PrivacyController } from '@modules/privacy/presentation/controllers/PrivacyController';
 
 const API_V1_PREFIX = '/api/v1';
 
@@ -34,7 +37,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   const userRepository = app.container.resolve<IUserRepository>('userRepository');
   const sessionRepository = app.container.resolve<ISessionRepository>('sessionRepository');
   const roleRepository = app.container.resolve<IRoleRepository>('roleRepository');
-  const deviceRepository = app.container.resolve<IDeviceRepository>('deviceRepository');
+  const prisma = app.container.resolve<PrismaClient>('prisma');
+  const hierarchicalAuth =
+    app.container.resolve<HierarchicalAuthorizationService>('hierarchicalAuth');
 
   const authMiddlewareDeps = {
     tokenService,
@@ -46,11 +51,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   const permissionMiddlewareDeps = {
     roleRepository,
     sessionCache,
+    prisma,
+    hierarchicalAuth,
   };
 
   const deviceAuthMiddlewareDeps = {
+    prisma,
     tokenService,
-    deviceRepository,
     sessionCache,
   };
 
@@ -132,6 +139,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     authMiddlewareDeps,
     permissionMiddlewareDeps,
     deviceAuthMiddlewareDeps,
+  });
+
+  // ── Privacy Governance routes (/api/v1/organizations/:orgId/privacy/*)
+  await registerPrivacyRoutes(app, {
+    privacyController: app.container.resolve<PrivacyController>('privacyController'),
+    authMiddlewareDeps,
+    permissionMiddlewareDeps,
   });
 
   // ── Real-Time Authenticated Agent WebSocket Gateway (/ws/v1/agent)

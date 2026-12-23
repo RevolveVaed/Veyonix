@@ -3,7 +3,12 @@ export interface EmailProvider {
 }
 
 export interface PushProvider {
-  sendPush(token: string, title: string, body: string, payload?: Record<string, unknown>): Promise<void>;
+  sendPush(
+    token: string,
+    title: string,
+    body: string,
+    payload?: Record<string, unknown>,
+  ): Promise<void>;
 }
 
 export interface NotificationProvider {
@@ -12,6 +17,6 @@ export interface NotificationProvider {
     recipient: string,
     title: string,
     body: string,
-    payload?: Record<string, unknown>
+    payload?: Record<string, unknown>,
   ): Promise<void>;
 }

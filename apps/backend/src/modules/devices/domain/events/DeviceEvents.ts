@@ -11,7 +11,7 @@ export class DeviceEnrolledEvent implements BaseEvent {
 
   constructor(
     public readonly deviceId: string,
-    public readonly organizationId: string
+    public readonly organizationId: string,
   ) {}
 }
 
@@ -22,7 +22,7 @@ export class DeviceStatusChangedEvent implements BaseEvent {
   constructor(
     public readonly deviceId: string,
     public readonly oldStatus: string,
-    public readonly newStatus: string
+    public readonly newStatus: string,
   ) {}
 }
 
@@ -33,7 +33,7 @@ export class DeviceAssignedEvent implements BaseEvent {
   constructor(
     public readonly deviceId: string,
     public readonly userId: string,
-    public readonly assignedBy: string
+    public readonly assignedBy: string,
   ) {}
 }
 
@@ -43,6 +43,6 @@ export class DeviceUnassignedEvent implements BaseEvent {
 
   constructor(
     public readonly deviceId: string,
-    public readonly unassignedAt: Date
+    public readonly unassignedAt: Date,
   ) {}
 }

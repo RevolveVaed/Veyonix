@@ -8,6 +8,6 @@ export interface EventBus {
       organizationId?: string;
       payload: T;
       metadata?: Record<string, unknown>;
-    }
+    },
   ): Promise<void>;
 }

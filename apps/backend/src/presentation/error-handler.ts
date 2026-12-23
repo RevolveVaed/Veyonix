@@ -156,6 +156,28 @@ export function errorHandler(
     }
   }
 
+  // ── PostgreSQL RLS / Privilege / Cross-Tenant Trigger Violations (SQLSTATE 42501) ──
+  if (isPostgresPrivilegeOrRlsViolation(error)) {
+    request.log.warn(
+      { err: error, requestId, sqlstate: '42501' },
+      'Database tenant/RLS policy rejected operation',
+    );
+    void reply.status(403).send({
+      success: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Access denied by tenant isolation policy.',
+      },
+      type: `${baseUrl}/forbidden`,
+      title: 'Forbidden',
+      status: 403,
+      detail: 'Access denied by tenant isolation policy.',
+      instance: request.url,
+      requestId,
+    });
+    return;
+  }
+
   // ── Fail-Closed Infrastructure Availability Errors (Redis/Store outage) ──
   if (isRedisConnectivityError(error)) {
     request.log.error(
@@ -213,6 +235,38 @@ function asPrismaKnownRequestError(error: unknown): { code: string; name: string
     return error as { code: string; name: string };
   }
   return null;
+}
+
+function isPostgresPrivilegeOrRlsViolation(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const err = error as {
+    code?: unknown;
+    meta?: {
+      code?: unknown;
+      driverAdapterError?: {
+        cause?: {
+          originalCode?: unknown;
+          code?: unknown;
+        };
+      };
+    };
+    cause?: { code?: unknown; originalCode?: unknown };
+  };
+  const candidates = [
+    err.code,
+    err.meta?.code,
+    err.meta?.driverAdapterError?.cause?.originalCode,
+    err.meta?.driverAdapterError?.cause?.code,
+    err.cause?.code,
+    err.cause?.originalCode,
+  ];
+  if (candidates.some((c) => c === '42501')) {
+    return true;
+  }
+  if (error instanceof Error && /\bcode:\s*"42501"/i.test(error.message)) {
+    return true;
+  }
+  return false;
 }
 
 function isZodError(error: unknown): error is ZodError {
