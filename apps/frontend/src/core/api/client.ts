@@ -6,8 +6,9 @@
  * Supports HttpOnly refresh-token cookies with single-flight silent 401 refresh.
  */
 
-export const API_BASE_URL = (import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '');
-export const APP_NAME = import.meta.env.VITE_APP_NAME || 'Veyonix';
+const metaEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+export const API_BASE_URL = (metaEnv?.VITE_API_URL ?? '').replace(/\/+$/, '');
+export const APP_NAME = metaEnv?.VITE_APP_NAME || 'Veyonix';
 
 export interface ApiErrorShape {
   code: string;
@@ -34,43 +35,74 @@ const TOKEN_STORAGE_KEY = 'veyonix_access_token';
 const USER_STORAGE_KEY = 'veyonix_user';
 const ORG_STORAGE_KEY = 'veyonix_org_id';
 
+const authExpiredListeners = new Set<() => void>();
+
+export function subscribeAuthExpired(listener: () => void): () => void {
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+}
+
+function getStorage(): Storage | null {
+  return typeof globalThis !== 'undefined' && 'localStorage' in globalThis
+    ? globalThis.localStorage
+    : null;
+}
+
 export function getAccessToken(): string | null {
-  return localStorage.getItem(TOKEN_STORAGE_KEY);
+  return getStorage()?.getItem(TOKEN_STORAGE_KEY) ?? null;
 }
 
 export function setAccessToken(token: string | null): void {
+  const storage = getStorage();
+  if (!storage) return;
   if (token) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    storage.setItem(TOKEN_STORAGE_KEY, token);
   } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    storage.removeItem(TOKEN_STORAGE_KEY);
   }
 }
 
 export function getStoredOrgId(): string | null {
-  return localStorage.getItem(ORG_STORAGE_KEY);
+  return getStorage()?.getItem(ORG_STORAGE_KEY) ?? null;
 }
 
 export function setStoredOrgId(orgId: string | null): void {
+  const storage = getStorage();
+  if (!storage) return;
   if (orgId) {
-    localStorage.setItem(ORG_STORAGE_KEY, orgId);
+    storage.setItem(ORG_STORAGE_KEY, orgId);
   } else {
-    localStorage.removeItem(ORG_STORAGE_KEY);
+    storage.removeItem(ORG_STORAGE_KEY);
   }
 }
 
-export function clearAuthStorage(): void {
-  localStorage.removeItem(TOKEN_STORAGE_KEY);
-  localStorage.removeItem(USER_STORAGE_KEY);
-  localStorage.removeItem(ORG_STORAGE_KEY);
-  // Clean up any legacy keys from older builds
-  localStorage.removeItem('token');
-  localStorage.removeItem('authToken');
-  localStorage.removeItem('orgId');
-  localStorage.removeItem('user');
+export function clearAuthStorage(notifyExpired = false): void {
+  const storage = getStorage();
+  if (storage) {
+    storage.removeItem(TOKEN_STORAGE_KEY);
+    storage.removeItem(USER_STORAGE_KEY);
+    storage.removeItem(ORG_STORAGE_KEY);
+    // Clean up any legacy keys from older builds
+    storage.removeItem('token');
+    storage.removeItem('authToken');
+    storage.removeItem('orgId');
+    storage.removeItem('user');
+  }
+  if (notifyExpired) {
+    for (const listener of authExpiredListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors during session teardown
+      }
+    }
+  }
 }
 
 export function getStoredUser<T = Record<string, unknown>>(): T | null {
-  const raw = localStorage.getItem(USER_STORAGE_KEY);
+  const raw = getStorage()?.getItem(USER_STORAGE_KEY);
   if (!raw) return null;
   try {
     return JSON.parse(raw) as T;
@@ -80,10 +112,12 @@ export function getStoredUser<T = Record<string, unknown>>(): T | null {
 }
 
 export function setStoredUser(user: unknown | null): void {
+  const storage = getStorage();
+  if (!storage) return;
   if (user) {
-    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+    storage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
   } else {
-    localStorage.removeItem(USER_STORAGE_KEY);
+    storage.removeItem(USER_STORAGE_KEY);
   }
 }
 
@@ -101,7 +135,7 @@ async function attemptSilentRefresh(): Promise<string | null> {
         body: JSON.stringify({}),
       });
       if (!res.ok) {
-        clearAuthStorage();
+        clearAuthStorage(true);
         return null;
       }
       const json = (await res.json()) as { data?: { accessToken?: string } };
@@ -109,7 +143,7 @@ async function attemptSilentRefresh(): Promise<string | null> {
       if (newToken) {
         setAccessToken(newToken);
       } else {
-        clearAuthStorage();
+        clearAuthStorage(true);
       }
       return newToken;
     } catch {

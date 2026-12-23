@@ -9,15 +9,49 @@ import {
   setAccessToken,
   setStoredOrgId,
   setStoredUser,
+  subscribeAuthExpired,
 } from '../api/client';
+
+export interface UserScopeSummary {
+  isSuperAdmin: boolean;
+  organizationId: string;
+  membershipActive: boolean;
+  orgPermissions: string[];
+  deniedOrgPermissions: string[];
+  scopedGrants: Array<{
+    id: string;
+    roleId: string;
+    roleName: string;
+    scopeType: 'ORGANIZATION' | 'SITE' | 'GROUP' | 'DEVICE';
+    scopeId: string;
+    effect: 'ALLOW' | 'DENY';
+    permissions: string[];
+    revokedAt: string | null;
+  }>;
+  effectiveScopeLevel: 'PLATFORM' | 'ORGANIZATION' | 'SITE' | 'GROUP' | 'DEVICE' | 'NONE';
+}
+
+export interface AssignedDeviceSummary {
+  id: string;
+  hostname: string;
+  os: string;
+  status: string;
+  agentVersion: string;
+  lastSeenAt: string;
+}
 
 export interface AuthUser {
   id: string;
   email: string;
   firstName: string;
   lastName: string;
+  isEmailVerified?: boolean;
+  lastLoginAt?: string | null;
   organizationId?: string;
   role?: string;
+  permissions?: string[];
+  scopeSummary?: UserScopeSummary | null;
+  assignedDevices?: AssignedDeviceSummary[];
 }
 
 export interface LoginResult {
@@ -39,6 +73,7 @@ interface AuthContextValue {
   organizationId: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  hasPermission: (permissionKey: string) => boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (payload: RegisterPayload) => Promise<void>;
   logout: () => Promise<void>;
@@ -47,10 +82,27 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function permMatches(granted: string, required: string): boolean {
+  if (granted === '*.*' || granted === required) return true;
+  if (granted.endsWith('.*')) {
+    return required.startsWith(`${granted.slice(0, -2)}.`);
+  }
+  return false;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getAccessToken()));
   const [user, setUser] = useState<AuthUser | null>(() => getStoredUser<AuthUser>());
   const [organizationId, setOrganizationId] = useState<string | null>(() => getStoredOrgId());
   const [isLoading, setIsLoading] = useState<boolean>(false);
+
+  useEffect(() => {
+    return subscribeAuthExpired(() => {
+      setHasToken(false);
+      setUser(null);
+      setOrganizationId(null);
+    });
+  }, []);
 
   const refreshProfile = useCallback(async (): Promise<AuthUser | null> => {
     const token = getAccessToken();
@@ -70,11 +122,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (getAccessToken() && !user) {
+    if (getAccessToken() && (!user || !user.permissions)) {
       setIsLoading(true);
       void refreshProfile().finally(() => setIsLoading(false));
     }
   }, [user, refreshProfile]);
+
+  const hasPermission = useCallback(
+    (permissionKey: string): boolean => {
+      if (!user) return false;
+      if (user.scopeSummary?.isSuperAdmin || user.role === 'SUPER_ADMIN') return true;
+      if (user.scopeSummary?.deniedOrgPermissions?.some((k) => permMatches(k, permissionKey))) {
+        return false;
+      }
+      if (user.permissions?.some((k) => permMatches(k, permissionKey))) return true;
+      if (
+        user.scopeSummary?.scopedGrants?.some(
+          (g) => g.effect === 'ALLOW' && g.permissions.some((k) => permMatches(k, permissionKey)),
+        )
+      ) {
+        return true;
+      }
+      return false;
+    },
+    [user],
+  );
 
   const login = useCallback(
     async (email: string, password: string): Promise<void> => {
@@ -85,14 +157,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         skipRefresh: true,
       });
       setAccessToken(res.accessToken);
+      setHasToken(true);
       setUser(res.user);
       setStoredUser(res.user);
       if (res.user.organizationId) {
         setOrganizationId(res.user.organizationId);
         setStoredOrgId(res.user.organizationId);
-      } else {
-        await refreshProfile();
       }
+      await refreshProfile();
     },
     [refreshProfile],
   );
@@ -115,12 +187,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Clear local session regardless of server availability
     } finally {
       clearAuthStorage();
+      setHasToken(false);
       setUser(null);
       setOrganizationId(null);
     }
   }, []);
 
-  const isAuthenticated = Boolean(getAccessToken());
+  const isAuthenticated = hasToken && Boolean(getAccessToken());
 
   return (
     <AuthContext.Provider
@@ -129,6 +202,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         organizationId,
         isAuthenticated,
         isLoading,
+        hasPermission,
         login,
         register,
         logout,

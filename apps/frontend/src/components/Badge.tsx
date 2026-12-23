@@ -1,6 +1,18 @@
 import React from 'react';
 
-type Status = 'online' | 'offline' | 'warning' | 'error' | 'active' | 'inactive' | 'allowed' | 'blocked' | 'warned';
+type Status =
+  | 'online'
+  | 'offline'
+  | 'healthy'
+  | 'degraded'
+  | 'revoked'
+  | 'warning'
+  | 'error'
+  | 'active'
+  | 'inactive'
+  | 'allowed'
+  | 'blocked'
+  | 'warned';
 
 interface BadgeConfig {
   bg: string;
@@ -28,6 +40,24 @@ export function Badge({ status, children, showDot = true }: BadgeProps) {
       text: 'text-dark-100',
       dot: 'bg-dark-300',
       label: 'Offline',
+    },
+    healthy: {
+      bg: 'bg-success-900/50',
+      text: 'text-success-300',
+      dot: 'bg-success-400',
+      label: 'Healthy',
+    },
+    degraded: {
+      bg: 'bg-warning-900/50',
+      text: 'text-warning-300',
+      dot: 'bg-warning-400',
+      label: 'Degraded',
+    },
+    revoked: {
+      bg: 'bg-error-900/50',
+      text: 'text-error-300',
+      dot: 'bg-error-400',
+      label: 'Revoked',
     },
     active: {
       bg: 'bg-success-900/50',
@@ -72,14 +102,14 @@ export function Badge({ status, children, showDot = true }: BadgeProps) {
       label: 'Warned',
     },
   };
-  
-  const config = statusConfig[status];
-  
+
+  const config = statusConfig[status] ?? statusConfig.offline;
+
   return (
-    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all duration-200 ${config.bg} ${config.text}`}>
-      {showDot && (
-        <span className={`w-1.5 h-1.5 rounded-full ${config.dot}`}></span>
-      )}
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all duration-200 ${config.bg} ${config.text}`}
+    >
+      {showDot && <span className={`w-1.5 h-1.5 rounded-full ${config.dot}`}></span>}
       <span>{children || config.label}</span>
     </span>
   );

@@ -30,6 +30,8 @@ export interface User {
   firstName: string;
   lastName: string;
   email: string;
+  isEmailVerified?: boolean;
+  lastLoginAt?: string | null;
   organizationId?: string;
   role?: string;
 }
@@ -39,8 +41,15 @@ export interface AuthResponse {
   user: User;
 }
 
-export async function registerUser(data: RegisterData): Promise<AuthResponse> {
-  return apiRequest<AuthResponse>('/api/v1/auth/register', {
+export interface RegisterResponse {
+  requiresEmailVerification: boolean;
+  accessToken: string | null;
+  session: null;
+  user: User;
+}
+
+export async function registerUser(data: RegisterData): Promise<RegisterResponse> {
+  return apiRequest<RegisterResponse>('/api/v1/auth/register', {
     method: 'POST',
     body: data,
     skipAuth: true,
