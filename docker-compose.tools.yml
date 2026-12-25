@@ -1,0 +1,52 @@
+# ================================================================
+# Veyonix — Optional Local Developer Tools Overlay
+# Usage (development ONLY — never enable in staging/production):
+#   docker compose -f docker-compose.yml -f docker-compose.tools.yml up -d
+#
+# Security:
+#   - Isolated from docker-compose.yml so core application startup
+#     never requires pgAdmin credentials.
+#   - Fails closed unless PGADMIN_DEFAULT_EMAIL and
+#     PGADMIN_DEFAULT_PASSWORD are explicitly supplied via local .env.
+# ================================================================
+
+services:
+  # ── Redis Insight (optional local dev GUI) ────────────────────
+  redis-insight:
+    image: redis/redisinsight:latest
+    container_name: veyonix-redis-insight
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${REDIS_INSIGHT_PORT:-5540}:5540'
+    volumes:
+      - redis_insight_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - veyonix-network
+
+  # ── PgAdmin 4 (optional local dev GUI — zero default credentials) ──
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: veyonix-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:?PGADMIN_DEFAULT_EMAIL is required when using docker-compose.tools.yml}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:?PGADMIN_DEFAULT_PASSWORD is required when using docker-compose.tools.yml}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+    ports:
+      - '127.0.0.1:${PGADMIN_PORT:-5050}:80'
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - veyonix-network
+
+volumes:
+  redis_insight_data:
+    name: veyonix_redis_insight_data
+  pgadmin_data:
+    name: veyonix_pgadmin_data
