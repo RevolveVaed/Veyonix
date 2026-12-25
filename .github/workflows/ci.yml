@@ -2,7 +2,7 @@ name: Veyonix CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, feat/hardening-and-roadmap]
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
@@ -298,6 +298,9 @@ jobs:
         env:
           DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
 
+      - name: Run frontend runtime qualification tests
+        run: pnpm --filter=@veyonix/frontend test:runtime
+
       - name: Verify production ESM bundle, worker entrypoint & path aliases
         run: |
           test -f apps/backend/dist/server.js
@@ -345,6 +348,117 @@ jobs:
       - name: Run Rust workspace strict clippy (locked)
         working-directory: apps/agent
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install pinned WiX Toolset v4.0.6 and Util extension (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool install --global wix --version 4.0.6
+          wix --version
+          wix extension add --global WixToolset.Util.wixext/4.0.6
+          wix extension list --global
+
+      - name: Build and inspect unsigned Windows x64 MSI test artifact (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\apps\agent\installer\windows\build-and-sign-msi.ps1 -Version "0.1.0" -BuildUnsigned
+          $msi = Resolve-Path "apps\agent\dist-windows\veyonix-agent-0.1.0-x64.msi"
+          $hash = (Get-FileHash -Path $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "UNSIGNED_MSI_PATH=$msi"
+          Write-Host "UNSIGNED_MSI_SHA256=$hash"
+
+          # Inspect compiled MSI database tables via Windows Installer COM
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($msi.Path, 0))
+          function Query-MsiTable([string]$sql) {
+            $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($sql))
+            $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+            $rows = @()
+            while ($true) {
+              $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+              if (-not $rec) { break }
+              $cols = @()
+              $count = $rec.GetType().InvokeMember("FieldCount", "GetProperty", $null, $rec, $null)
+              for ($i = 1; $i -le $count; $i++) {
+                $cols += $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, @($i))
+              }
+              $rows += ($cols -join " | ")
+            }
+            $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+            return $rows
+          }
+
+          $props = Query-MsiTable "SELECT Property, Value FROM Property WHERE Property IN ('ProductName','ProductVersion','Manufacturer','UpgradeCode')"
+          $files = Query-MsiTable "SELECT FileName FROM File"
+          $svcs  = Query-MsiTable "SELECT Name, Arguments, StartType FROM ServiceInstall"
+          Write-Host "MSI Properties:`n$($props -join "`n")"
+          Write-Host "MSI Files:`n$($files -join "`n")"
+          Write-Host "MSI Services:`n$($svcs -join "`n")"
+
+          if (-not (($files -join "`n") -match "veyonix-agent\.exe")) { throw "veyonix-agent.exe missing from MSI File table" }
+          if (-not (($files -join "`n") -match "agent\.toml")) { throw "agent.toml missing from MSI File table" }
+          if (-not (($svcs -join "`n") -match "VeyonixAgent")) { throw "VeyonixAgent missing from MSI ServiceInstall table" }
+          if (-not (($svcs -join "`n") -match "run --service")) { throw "run --service arguments missing from MSI ServiceInstall table" }
+
+          $meta = [ordered]@{
+            msiFilename   = "veyonix-agent-0.1.0-x64.msi"
+            sha256        = $hash
+            buildVersion  = "0.1.0"
+            wixVersion    = "4.0.6"
+            agentVersion  = "0.1.0"
+            signingStatus = "UNSIGNED_TEST_ARTIFACT"
+            warning       = "NOT FOR PRODUCTION DEPLOYMENT — Authenticode and offline Ed25519 production signing are not performed in CI."
+            properties    = $props
+            services      = $svcs
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "apps\agent\dist-windows\BUILD-METADATA.json" -Encoding UTF8
+
+      - name: Verify ephemeral-key Ed25519 release-signer CLI roundtrip against built MSI (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location apps\agent
+          cargo build --locked --bin veyonix-release-signer
+          $signer = Resolve-Path "target\debug\veyonix-release-signer.exe"
+          $tmp = Join-Path $env:TEMP "veyonix-ci-signer-test"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            & $signer keygen-dev --output-key "$tmp\dev.key" --output-pub "$tmp\dev.pub"
+            if ($LASTEXITCODE -ne 0) { throw "keygen-dev failed" }
+            $pubHex = (Get-Content "$tmp\dev.pub" -Raw).Trim()
+            $msi = Resolve-Path "dist-windows\veyonix-agent-0.1.0-x64.msi"
+            $unsigned = Resolve-Path "dist-windows\unsigned-manifest-0.1.0.json"
+            & $signer sign --manifest $unsigned --artifact $msi --key-file "$tmp\dev.key" --key-id "ci-ephemeral-test-key" --output "$tmp\signed.json"
+            if ($LASTEXITCODE -ne 0) { throw "sign failed" }
+            $store = @{
+              trustedKeys = @{ "ci-ephemeral-test-key" = $pubHex }
+              revokedKeyIds = @()
+              allowedPublisherThumbprints = @()
+            }
+            $store | ConvertTo-Json -Depth 4 | Set-Content "$tmp\trust.json" -Encoding UTF8
+            & $signer verify --envelope "$tmp\signed.json" --trusted-keys "$tmp\trust.json" --current-version "0.0.1" --expected-os windows --expected-arch x86_64 --expected-channel stable --artifact $msi --allow-unsigned-test-thumbprint
+            if ($LASTEXITCODE -ne 0) { throw "verify failed" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+
+      - name: Upload unsigned Windows x64 MSI test artifact
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: veyonix-agent-windows-x64-unsigned-msi
+          path: |
+            apps/agent/dist-windows/veyonix-agent-0.1.0-x64.msi
+            apps/agent/dist-windows/BUILD-METADATA.json
+            apps/agent/dist-windows/unsigned-manifest-0.1.0.json
+            apps/agent/dist-windows/build-summary-0.1.0.json
+          retention-days: 7
 
   # ── Docker Production Build & Live SIGTERM Smoke Test (DEF-001 / DEF-016) ──
   docker:
@@ -500,3 +614,65 @@ jobs:
           test "$WORKER_EXIT" = "0"
           docker logs ci-worker | grep -q "Worker stopped gracefully"
           ! docker logs ci-worker 2>&1 | grep -qE "ci_rt_secret_987654|ci_maint_secret_987654|ci_strong_redis_secret_987654|ci-access-secret-minimum-32-characters-long"
+
+      - name: Verify Docker Compose migration orchestration, failure gating & pgAdmin credential hardening (T0I-DOCKER-001)
+        run: |
+          set -euo pipefail
+          COMPOSE_ENV=$(mktemp)
+          cat > "$COMPOSE_ENV" <<'EOF'
+          POSTGRES_USER=veyonix
+          POSTGRES_PASSWORD=ci_compose_owner_secret_987654
+          POSTGRES_RUNTIME_PASSWORD=ci_compose_rt_secret_987654
+          POSTGRES_MAINTENANCE_PASSWORD=ci_compose_maint_secret_987654
+          POSTGRES_DB=veyonix_compose_ci
+          REDIS_PASSWORD=ci_compose_redis_secret_987654
+          JWT_ACCESS_SECRET=ci-compose-access-secret-minimum-32-chars
+          JWT_REFRESH_SECRET=ci-compose-refresh-secret-minimum-32-chars
+          JWT_AGENT_SECRET=ci-compose-agent-secret-minimum-32-chars
+          EOF
+          trap 'docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app down -v >/dev/null 2>&1 || true; rm -f "$COMPOSE_ENV"' EXIT
+
+          # 1. Core Compose validates cleanly WITHOUT PGADMIN_DEFAULT_PASSWORD
+          docker compose --env-file "$COMPOSE_ENV" --profile app config -q
+
+          # 2. Optional tools overlay FAILS CLOSED without PGADMIN_DEFAULT_PASSWORD
+          if docker compose -f docker-compose.yml -f docker-compose.tools.yml --env-file "$COMPOSE_ENV" config -q 2>/dev/null; then
+            echo "ERROR: docker-compose.tools.yml unexpectedly allowed missing PGADMIN_DEFAULT_PASSWORD" >&2
+            exit 1
+          fi
+
+          # 3. Pre-build Compose images and prove migration failure PREVENTS API & Worker from starting
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app build
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" up -d postgres redis
+          for i in $(seq 1 30); do
+            docker exec veyonix-postgres pg_isready -U veyonix -d veyonix_compose_ci >/dev/null 2>&1 && break
+            sleep 1
+          done
+          BAD_ENV=$(mktemp)
+          sed 's/ci_compose_owner_secret_987654/wrong_owner_password_force_fail/' "$COMPOSE_ENV" > "$BAD_ENV"
+          if docker compose -p veyonix-ci-compose --env-file "$BAD_ENV" --profile app up -d --no-build --force-recreate migrate api worker 2>/dev/null; then
+            rm -f "$BAD_ENV"
+            echo "ERROR: Compose unexpectedly succeeded despite migration failure" >&2
+            exit 1
+          fi
+          rm -f "$BAD_ENV"
+          MIGRATE_FAIL_EXIT=$(docker inspect -f '{{.State.ExitCode}}' veyonix-migrate)
+          test "$MIGRATE_FAIL_EXIT" != "0"
+          test -z "$(docker ps -q --filter name=^/veyonix-api$)"
+          test -z "$(docker ps -q --filter name=^/veyonix-worker$)"
+
+          # 4. Valid Compose startup: postgres healthy -> migrate exit 0 -> api & worker start + idempotent rerun
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app up -d --no-build --force-recreate migrate api worker
+          MIGRATE_EXIT=$(docker inspect -f '{{.State.ExitCode}}' veyonix-migrate)
+          test "$MIGRATE_EXIT" = "0"
+          for i in $(seq 1 30); do
+            docker exec veyonix-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" && break
+            sleep 1
+          done
+          docker exec veyonix-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          docker exec veyonix-worker node --input-type=module -e "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          ! docker exec veyonix-api env | grep -q "^DATABASE_URL="
+          ! docker exec veyonix-worker env | grep -q "^DATABASE_URL="
+
+          # Repeated Compose startup with migrations already up to date succeeds cleanly
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app up -d
