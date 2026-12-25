@@ -21,14 +21,20 @@
 //!    or post-swap verification failure.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use veyonix_crypto::{sha256_hex, DeviceIdentity};
+use veyonix_crypto::{sha256_hex, verify_ed25519_hex, DeviceIdentity, ReleaseSigningKey};
 
 pub const PRODUCT_ID: &str = "veyonix-agent";
 pub const MANIFEST_SIGNING_DOMAIN: &str = "veyonix-release-manifest-v1";
+
+/// Versioned, length-prefixed domain separator for Tier 0J Signed Manifest Envelopes.
+pub const UPDATE_MANIFEST_DOMAIN_V1: &[u8] = b"VEYONIX-UPDATE-MANIFEST-V1";
+pub const MANIFEST_ENVELOPE_FORMAT_V1: u32 = 1;
+pub const ALLOWED_UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,8 +68,14 @@ pub struct RollbackJournal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateError {
     InvalidManifest(String),
+    DuplicateJsonField(String),
+    NonCanonicalPayload,
+    UnsupportedFormatVersion(u32),
     UntrustedSigningKey(String),
+    RevokedSigningKey(String),
     InvalidManifestSignature,
+    ManifestExpired { expired_at: String, now: String },
+    ChannelMismatch { expected: String, actual: String },
     InsecureArtifactUrl(String),
     PlatformMismatch { expected: String, actual: String },
     DowngradeRejected { current: String, proposed: String },
@@ -506,6 +518,629 @@ where
     Ok(journal)
 }
 
+// ─── Tier 0J: Versioned Signed-Envelope Release Manifest Architecture ────────
+
+/// Versioned Ed25519 signed update-manifest envelope.
+///
+/// The verifier authenticates `format_version`, `key_id`, and the exact UTF-8 bytes
+/// of `payload` BEFORE parsing `payload` into `UpdateManifestPayload`, preventing
+/// verify-one-parse-another and key-substitution vulnerabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedManifestEnvelope {
+    pub format_version: u32,
+    pub key_id: String,
+    pub payload: String,
+    pub signature: String,
+}
+
+/// Authenticated release metadata carried inside `SignedManifestEnvelope.payload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateManifestPayload {
+    pub product: String,
+    pub version: String,
+    pub build_id: String,
+    pub channel: String,
+    pub os: String,
+    pub arch: String,
+    pub artifact_url: String,
+    pub artifact_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_supported_version: Option<String>,
+    pub publisher_thumbprint: String,
+    pub released_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Local agent trust anchors for update verification.
+/// Public keys are explicitly pinned (never accepted from unsigned manifests / zero TOFU).
+/// Revoked key IDs take strict precedence over `trusted_keys`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseTrustStore {
+    pub trusted_keys: HashMap<String, String>,
+    #[serde(default)]
+    pub revoked_key_ids: HashSet<String>,
+    #[serde(default)]
+    pub allowed_publisher_thumbprints: Vec<String>,
+}
+
+/// Explicit runtime verification context for `verify_signed_manifest_envelope_json`.
+#[derive(Debug, Clone)]
+pub struct UpdateVerificationPolicy<'a> {
+    pub current_version: &'a str,
+    pub expected_os: &'a str,
+    pub expected_arch: &'a str,
+    pub expected_channel: &'a str,
+    pub now_utc: DateTime<Utc>,
+    pub require_authenticode_thumbprint: bool,
+}
+
+/// Authenticated output returned only after all cryptographic and policy checks succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedUpdateManifest {
+    pub key_id: String,
+    pub payload: UpdateManifestPayload,
+    pub parsed_version: SemVer,
+}
+
+fn validate_key_id(key_id: &str) -> Result<(), UpdateError> {
+    if key_id.is_empty()
+        || key_id.len() > 128
+        || !key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(UpdateError::InvalidManifest(format!(
+            "invalid signing keyId '{key_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Constructs the exact domain-separated, length-prefixed Ed25519 signing message:
+///
+/// ```text
+/// "VEYONIX-UPDATE-MANIFEST-V1" (26 bytes)
+/// || format_version (u32 big-endian)
+/// || len(key_id)    (u32 big-endian) || key_id UTF-8 bytes
+/// || len(payload)   (u32 big-endian) || payload UTF-8 bytes
+/// ```
+pub fn build_envelope_signing_message(
+    format_version: u32,
+    key_id: &str,
+    payload_bytes: &[u8],
+) -> Result<Vec<u8>, UpdateError> {
+    validate_key_id(key_id)?;
+    let key_len = u32::try_from(key_id.len())
+        .map_err(|_| UpdateError::InvalidManifest("keyId exceeds u32 length".to_string()))?;
+    let payload_len = u32::try_from(payload_bytes.len())
+        .map_err(|_| UpdateError::InvalidManifest("payload exceeds u32 length".to_string()))?;
+
+    let mut msg = Vec::with_capacity(
+        UPDATE_MANIFEST_DOMAIN_V1.len() + 4 + 4 + key_id.len() + 4 + payload_bytes.len(),
+    );
+    msg.extend_from_slice(UPDATE_MANIFEST_DOMAIN_V1);
+    msg.extend_from_slice(&format_version.to_be_bytes());
+    msg.extend_from_slice(&key_len.to_be_bytes());
+    msg.extend_from_slice(key_id.as_bytes());
+    msg.extend_from_slice(&payload_len.to_be_bytes());
+    msg.extend_from_slice(payload_bytes);
+    Ok(msg)
+}
+
+impl UpdateManifestPayload {
+    /// Validates basic structural invariants independent of signing.
+    pub fn validate_fields(&self) -> Result<(), UpdateError> {
+        reject_control_chars("product", &self.product)?;
+        reject_control_chars("version", &self.version)?;
+        reject_control_chars("buildId", &self.build_id)?;
+        reject_control_chars("channel", &self.channel)?;
+        reject_control_chars("os", &self.os)?;
+        reject_control_chars("arch", &self.arch)?;
+        reject_control_chars("artifactUrl", &self.artifact_url)?;
+        reject_control_chars("artifactSha256", &self.artifact_sha256)?;
+        reject_control_chars("publisherThumbprint", &self.publisher_thumbprint)?;
+        reject_control_chars("releasedAt", &self.released_at)?;
+        if let Some(min_v) = self.min_supported_version.as_deref() {
+            reject_control_chars("minSupportedVersion", min_v)?;
+        }
+        if let Some(exp) = self.expires_at.as_deref() {
+            reject_control_chars("expiresAt", exp)?;
+        }
+
+        if self.product != PRODUCT_ID {
+            return Err(UpdateError::InvalidManifest(format!(
+                "unexpected product '{}'",
+                self.product
+            )));
+        }
+        if self.build_id.trim().is_empty() {
+            return Err(UpdateError::InvalidManifest(
+                "buildId must not be empty".to_string(),
+            ));
+        }
+        if !ALLOWED_UPDATE_CHANNELS.contains(&self.channel.as_str()) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "unsupported update channel '{}'",
+                self.channel
+            )));
+        }
+        let _ = SemVer::parse(&self.version)?;
+        if let Some(min_v) = self.min_supported_version.as_deref() {
+            if !min_v.trim().is_empty() {
+                let _ = SemVer::parse(min_v)?;
+            }
+        }
+        if !self.artifact_url.starts_with("https://") || self.artifact_url.len() <= 8 {
+            return Err(UpdateError::InsecureArtifactUrl(self.artifact_url.clone()));
+        }
+        if self.artifact_sha256.len() != 64
+            || !self.artifact_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(UpdateError::InvalidManifest(
+                "artifactSha256 must be 64 hex characters".to_string(),
+            ));
+        }
+        DateTime::parse_from_rfc3339(&self.released_at).map_err(|e| {
+            UpdateError::InvalidManifest(format!(
+                "invalid RFC 3339 releasedAt '{}': {e}",
+                self.released_at
+            ))
+        })?;
+        if let Some(exp) = self.expires_at.as_deref() {
+            DateTime::parse_from_rfc3339(exp).map_err(|e| {
+                UpdateError::InvalidManifest(format!("invalid RFC 3339 expiresAt '{exp}': {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Produces a 100% deterministic, compact JSON string with lexicographically sorted keys
+    /// and normalized lowercase hex digests.
+    pub fn to_canonical_json(&self) -> Result<String, UpdateError> {
+        let mut map: BTreeMap<&'static str, serde_json::Value> = BTreeMap::new();
+        map.insert("arch", serde_json::Value::String(self.arch.clone()));
+        map.insert(
+            "artifactSha256",
+            serde_json::Value::String(self.artifact_sha256.to_ascii_lowercase()),
+        );
+        map.insert(
+            "artifactUrl",
+            serde_json::Value::String(self.artifact_url.clone()),
+        );
+        map.insert("buildId", serde_json::Value::String(self.build_id.clone()));
+        map.insert("channel", serde_json::Value::String(self.channel.clone()));
+        if let Some(ref exp) = self.expires_at {
+            map.insert("expiresAt", serde_json::Value::String(exp.clone()));
+        }
+        if let Some(ref min_v) = self.min_supported_version {
+            map.insert(
+                "minSupportedVersion",
+                serde_json::Value::String(min_v.clone()),
+            );
+        }
+        map.insert("os", serde_json::Value::String(self.os.clone()));
+        map.insert("product", serde_json::Value::String(self.product.clone()));
+        map.insert(
+            "publisherThumbprint",
+            serde_json::Value::String(self.publisher_thumbprint.trim().to_ascii_lowercase()),
+        );
+        map.insert(
+            "releasedAt",
+            serde_json::Value::String(self.released_at.clone()),
+        );
+        map.insert("version", serde_json::Value::String(self.version.clone()));
+
+        serde_json::to_string(&map).map_err(|e| {
+            UpdateError::InvalidManifest(format!("canonical JSON serialization failed: {e}"))
+        })
+    }
+}
+
+/// Strict RFC 8259 scanner rejecting duplicate keys at any object nesting level
+/// (including Unicode-escaped duplicates such as `"ver\u0073ion"` vs `"version"`).
+pub fn reject_duplicate_json_keys(input: &str) -> Result<(), UpdateError> {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        depth: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_string_token(&mut self) -> Result<String, UpdateError> {
+            if self.peek() != Some(b'"') {
+                return Err(UpdateError::InvalidManifest(
+                    "expected JSON string".to_string(),
+                ));
+            }
+            let start = self.pos;
+            self.pos += 1;
+            let mut escaped = false;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| UpdateError::InvalidManifest("invalid UTF-8".to_string()))?;
+                    return serde_json::from_str::<String>(slice).map_err(|e| {
+                        UpdateError::InvalidManifest(format!("invalid JSON string: {e}"))
+                    });
+                }
+            }
+            Err(UpdateError::InvalidManifest(
+                "unterminated JSON string".to_string(),
+            ))
+        }
+
+        fn parse_value(&mut self) -> Result<(), UpdateError> {
+            self.skip_ws();
+            self.depth += 1;
+            if self.depth > 32 {
+                return Err(UpdateError::InvalidManifest(
+                    "JSON nesting depth limit exceeded".to_string(),
+                ));
+            }
+            let res = match self.peek() {
+                Some(b'{') => self.parse_object(),
+                Some(b'[') => self.parse_array(),
+                Some(b'"') => self.parse_string_token().map(|_| ()),
+                Some(b't') => self.expect_literal(b"true"),
+                Some(b'f') => self.expect_literal(b"false"),
+                Some(b'n') => self.expect_literal(b"null"),
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                _ => Err(UpdateError::InvalidManifest(format!(
+                    "unexpected JSON token at offset {}",
+                    self.pos
+                ))),
+            };
+            self.depth -= 1;
+            res
+        }
+
+        fn expect_literal(&mut self, lit: &[u8]) -> Result<(), UpdateError> {
+            if self.bytes[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err(UpdateError::InvalidManifest(
+                    "invalid JSON literal".to_string(),
+                ))
+            }
+        }
+
+        fn parse_number(&mut self) -> Result<(), UpdateError> {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && matches!(
+                    self.bytes[self.pos],
+                    b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                )
+            {
+                self.pos += 1;
+            }
+            let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| UpdateError::InvalidManifest("invalid UTF-8 number".to_string()))?;
+            serde_json::from_str::<serde_json::Number>(slice)
+                .map(|_| ())
+                .map_err(|e| UpdateError::InvalidManifest(format!("invalid JSON number: {e}")))
+        }
+
+        fn parse_array(&mut self) -> Result<(), UpdateError> {
+            self.pos += 1; // '['
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.parse_value()?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(UpdateError::InvalidManifest(
+                            "expected ',' or ']' in JSON array".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+
+        fn parse_object(&mut self) -> Result<(), UpdateError> {
+            self.pos += 1; // '{'
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(());
+            }
+            let mut seen = HashSet::new();
+            loop {
+                self.skip_ws();
+                let key = self.parse_string_token()?;
+                if !seen.insert(key.clone()) {
+                    return Err(UpdateError::DuplicateJsonField(key));
+                }
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(UpdateError::InvalidManifest(
+                        "expected ':' after JSON object key".to_string(),
+                    ));
+                }
+                self.pos += 1;
+                self.parse_value()?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(UpdateError::InvalidManifest(
+                            "expected ',' or '}' in JSON object".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        bytes: input.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    scanner.parse_value()?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return Err(UpdateError::InvalidManifest(
+            "trailing non-whitespace characters after JSON document".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Signs an `UpdateManifestPayload` into a canonical `SignedManifestEnvelope` using a dedicated
+/// `ReleaseSigningKey` and immediately self-verifies the resulting Ed25519 signature.
+pub fn sign_manifest_envelope(
+    payload: &UpdateManifestPayload,
+    key_id: &str,
+    signing_key: &ReleaseSigningKey,
+) -> Result<SignedManifestEnvelope, UpdateError> {
+    validate_key_id(key_id)?;
+    payload.validate_fields()?;
+    let canonical_payload = payload.to_canonical_json()?;
+    let signing_msg = build_envelope_signing_message(
+        MANIFEST_ENVELOPE_FORMAT_V1,
+        key_id,
+        canonical_payload.as_bytes(),
+    )?;
+    let signature = signing_key
+        .sign_bytes(&signing_msg)
+        .map_err(|e| UpdateError::InvalidManifest(format!("Ed25519 signing failed: {e}")))?;
+
+    let verified = verify_ed25519_hex(signing_key.public_key_hex(), &signing_msg, &signature)
+        .map_err(|_| UpdateError::InvalidManifestSignature)?;
+    if !verified {
+        return Err(UpdateError::InvalidManifestSignature);
+    }
+
+    Ok(SignedManifestEnvelope {
+        format_version: MANIFEST_ENVELOPE_FORMAT_V1,
+        key_id: key_id.to_string(),
+        payload: canonical_payload,
+        signature,
+    })
+}
+
+/// Verifies a raw JSON `SignedManifestEnvelope` strictly fail-closed:
+/// 1. Rejects duplicate JSON fields & unknown envelope fields.
+/// 2. Verifies format version, key ID format, and trust-store membership (revocation takes precedence).
+/// 3. Verifies Ed25519 signature over domain-separated length-prefixed bytes BEFORE parsing payload.
+/// 4. Rejects duplicate JSON fields, unknown fields, and non-canonical formatting inside payload.
+/// 5. Enforces product, OS, architecture, channel, HTTPS URL, SHA-256 format, Authenticode thumbprint
+///    allowlist, manifest expiration (`expiresAt`), and strict SemVer anti-downgrade.
+pub fn verify_signed_manifest_envelope_json(
+    raw_envelope_json: &str,
+    policy: &UpdateVerificationPolicy<'_>,
+    trust_store: &ReleaseTrustStore,
+) -> Result<VerifiedUpdateManifest, UpdateError> {
+    // 1. Strict outer envelope duplicate-key check & deserialization
+    reject_duplicate_json_keys(raw_envelope_json)?;
+    let envelope: SignedManifestEnvelope = serde_json::from_str(raw_envelope_json)
+        .map_err(|e| UpdateError::InvalidManifest(format!("malformed signed envelope: {e}")))?;
+
+    if envelope.format_version != MANIFEST_ENVELOPE_FORMAT_V1 {
+        return Err(UpdateError::UnsupportedFormatVersion(
+            envelope.format_version,
+        ));
+    }
+    validate_key_id(&envelope.key_id)?;
+
+    // 2. Fail-closed trust store lookup (revocation checked first; zero TOFU)
+    if trust_store.revoked_key_ids.contains(&envelope.key_id) {
+        return Err(UpdateError::RevokedSigningKey(envelope.key_id.clone()));
+    }
+    if trust_store.trusted_keys.is_empty() {
+        return Err(UpdateError::UntrustedSigningKey(
+            "no trusted release signing keys configured".to_string(),
+        ));
+    }
+    let pub_key_hex = trust_store
+        .trusted_keys
+        .get(&envelope.key_id)
+        .ok_or_else(|| UpdateError::UntrustedSigningKey(envelope.key_id.clone()))?;
+
+    // 3. Verify exact domain-separated Ed25519 signature BEFORE parsing inner payload
+    let signing_msg = build_envelope_signing_message(
+        envelope.format_version,
+        &envelope.key_id,
+        envelope.payload.as_bytes(),
+    )?;
+    let sig_ok = verify_ed25519_hex(pub_key_hex, &signing_msg, &envelope.signature)
+        .map_err(|_| UpdateError::InvalidManifestSignature)?;
+    if !sig_ok {
+        return Err(UpdateError::InvalidManifestSignature);
+    }
+
+    // 4. Parse authenticated payload bytes strictly and verify canonical encoding
+    reject_duplicate_json_keys(&envelope.payload)?;
+    let payload: UpdateManifestPayload = serde_json::from_str(&envelope.payload)
+        .map_err(|e| UpdateError::InvalidManifest(format!("malformed manifest payload: {e}")))?;
+    payload.validate_fields()?;
+
+    let expected_canonical = payload.to_canonical_json()?;
+    if envelope.payload != expected_canonical {
+        return Err(UpdateError::NonCanonicalPayload);
+    }
+
+    // 5. Platform, channel, Authenticode publisher allowlist, expiry & anti-downgrade checks
+    if payload.os != policy.expected_os || payload.arch != policy.expected_arch {
+        return Err(UpdateError::PlatformMismatch {
+            expected: format!("{}/{}", policy.expected_os, policy.expected_arch),
+            actual: format!("{}/{}", payload.os, payload.arch),
+        });
+    }
+    if payload.channel != policy.expected_channel {
+        return Err(UpdateError::ChannelMismatch {
+            expected: policy.expected_channel.to_string(),
+            actual: payload.channel.clone(),
+        });
+    }
+
+    if policy.require_authenticode_thumbprint {
+        let thumb_lower = payload.publisher_thumbprint.trim().to_ascii_lowercase();
+        let valid_hex_thumb = (thumb_lower.len() == 40 || thumb_lower.len() == 64)
+            && thumb_lower.bytes().all(|b| b.is_ascii_hexdigit());
+        if trust_store.allowed_publisher_thumbprints.is_empty()
+            || !valid_hex_thumb
+            || !trust_store
+                .allowed_publisher_thumbprints
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&thumb_lower))
+        {
+            return Err(UpdateError::UntrustedPublisher(
+                payload.publisher_thumbprint.clone(),
+            ));
+        }
+    }
+
+    if let Some(ref exp_raw) = payload.expires_at {
+        let exp_dt = DateTime::parse_from_rfc3339(exp_raw)
+            .map_err(|e| UpdateError::InvalidManifest(format!("invalid expiresAt: {e}")))?
+            .with_timezone(&Utc);
+        if policy.now_utc >= exp_dt {
+            return Err(UpdateError::ManifestExpired {
+                expired_at: exp_raw.clone(),
+                now: policy.now_utc.to_rfc3339(),
+            });
+        }
+    }
+
+    let cur = SemVer::parse(policy.current_version)?;
+    let next = SemVer::parse(&payload.version)?;
+    if next <= cur {
+        return Err(UpdateError::DowngradeRejected {
+            current: policy.current_version.to_string(),
+            proposed: payload.version.clone(),
+        });
+    }
+    if let Some(min_raw) = payload.min_supported_version.as_deref() {
+        if !min_raw.trim().is_empty() {
+            let min = SemVer::parse(min_raw)?;
+            if cur < min {
+                return Err(UpdateError::BelowMinimumSupportedVersion {
+                    current: policy.current_version.to_string(),
+                    minimum: min_raw.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(VerifiedUpdateManifest {
+        key_id: envelope.key_id,
+        payload,
+        parsed_version: next,
+    })
+}
+
+/// Complete fail-closed update pipeline: verifies signed envelope JSON, verifies artifact SHA-256,
+/// optionally verifies Authenticode publisher hook, stages safely with symlink/traversal defenses,
+/// swaps atomically, and rolls back on health-check failure.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_apply_signed_envelope_update<A, H>(
+    raw_envelope_json: &str,
+    policy: &UpdateVerificationPolicy<'_>,
+    trust_store: &ReleaseTrustStore,
+    staging_dir: &Path,
+    active_binary_path: &Path,
+    artifact_bytes: &[u8],
+    authenticode_verifier: A,
+    post_swap_health_check: H,
+) -> Result<(VerifiedUpdateManifest, RollbackJournal), UpdateError>
+where
+    A: FnOnce(&[u8], &str) -> Result<(), UpdateError>,
+    H: FnOnce(&Path) -> Result<(), String>,
+{
+    let verified = verify_signed_manifest_envelope_json(raw_envelope_json, policy, trust_store)?;
+    verify_artifact_checksum(artifact_bytes, &verified.payload.artifact_sha256)?;
+    authenticode_verifier(artifact_bytes, &verified.payload.publisher_thumbprint)?;
+
+    let legacy_bridge = SignedUpdateManifest {
+        product: verified.payload.product.clone(),
+        version: verified.payload.version.clone(),
+        build_id: verified.payload.build_id.clone(),
+        channel: verified.payload.channel.clone(),
+        os: verified.payload.os.clone(),
+        arch: verified.payload.arch.clone(),
+        artifact_url: verified.payload.artifact_url.clone(),
+        artifact_sha256: verified.payload.artifact_sha256.clone(),
+        min_supported_version: verified.payload.min_supported_version.clone(),
+        publisher_thumbprint: verified.payload.publisher_thumbprint.clone(),
+        released_at: verified.payload.released_at.clone(),
+        signing_key_id: verified.key_id.clone(),
+        ed25519_signature: String::new(),
+    };
+
+    let journal = apply_staged_update_with_rollback(
+        staging_dir,
+        active_binary_path,
+        policy.current_version,
+        &legacy_bridge,
+        artifact_bytes,
+        post_swap_health_check,
+    )?;
+
+    Ok((verified, journal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +1492,402 @@ mod tests {
 
         assert_eq!(journal.state, "COMMITTED");
         assert_eq!(std::fs::read(&active_bin).unwrap(), new_bytes);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ─── Tier 0J Signed-Envelope Cryptographic & Adversarial Regression Tests ───
+
+    fn sample_payload(version: &str, artifact: &[u8]) -> UpdateManifestPayload {
+        UpdateManifestPayload {
+            product: PRODUCT_ID.to_string(),
+            version: version.to_string(),
+            build_id: "win-x64-20261225-01".to_string(),
+            channel: "stable".to_string(),
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            artifact_url: format!(
+                "https://releases.veyonix.example/windows/x86_64/veyonix-agent-{version}-x64.msi"
+            ),
+            artifact_sha256: sha256_hex(artifact),
+            min_supported_version: Some("0.1.0".to_string()),
+            publisher_thumbprint: "a".repeat(64),
+            released_at: "2026-12-25T00:00:00Z".to_string(),
+            expires_at: Some("2027-01-25T00:00:00Z".to_string()),
+        }
+    }
+
+    fn default_policy<'a>(current: &'a str) -> UpdateVerificationPolicy<'a> {
+        UpdateVerificationPolicy {
+            current_version: current,
+            expected_os: "windows",
+            expected_arch: "x86_64",
+            expected_channel: "stable",
+            now_utc: DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            require_authenticode_thumbprint: true,
+        }
+    }
+
+    fn make_signed_envelope_fixture(
+        version: &str,
+        artifact: &[u8],
+    ) -> (
+        String,
+        ReleaseTrustStore,
+        ReleaseSigningKey,
+        UpdateManifestPayload,
+    ) {
+        let key = ReleaseSigningKey::generate_ephemeral_test_key().unwrap();
+        let payload = sample_payload(version, artifact);
+        let envelope = sign_manifest_envelope(&payload, "release-key-2026-01", &key).unwrap();
+        let raw_json = serde_json::to_string(&envelope).unwrap();
+        let mut store = ReleaseTrustStore::default();
+        store.trusted_keys.insert(
+            "release-key-2026-01".to_string(),
+            key.public_key_hex().to_string(),
+        );
+        store.allowed_publisher_thumbprints.push("a".repeat(64));
+        (raw_json, store, key, payload)
+    }
+
+    #[test]
+    fn envelope_valid_signature_verifies_and_applies_atomically() {
+        let artifact = b"PE32+ verified signed msi bytes";
+        let (raw_json, store, _, _) = make_signed_envelope_fixture("0.2.0", artifact);
+        let tmp = std::env::temp_dir().join(format!("veyonix-env-ok-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let active = tmp.join("veyonix-agent.exe");
+        std::fs::write(&active, b"OLD_V0_1_0").unwrap();
+
+        let (verified, journal) = verify_and_apply_signed_envelope_update(
+            &raw_json,
+            &default_policy("0.1.0"),
+            &store,
+            &tmp.join("staging"),
+            &active,
+            artifact,
+            |_bytes, thumb| {
+                assert_eq!(thumb, "a".repeat(64));
+                Ok(())
+            },
+            |p| {
+                if std::fs::read(p).map_err(|e| e.to_string())? == artifact {
+                    Ok(())
+                } else {
+                    Err("unexpected active binary".to_string())
+                }
+            },
+        )
+        .expect("verified envelope should apply cleanly");
+
+        assert_eq!(verified.key_id, "release-key-2026-01");
+        assert_eq!(verified.parsed_version, SemVer::parse("0.2.0").unwrap());
+        assert_eq!(journal.state, "COMMITTED");
+        assert_eq!(std::fs::read(&active).unwrap(), artifact);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn envelope_rejects_invalid_and_bitflipped_signature() {
+        let artifact = b"artifact";
+        let (raw_json, store, _, _) = make_signed_envelope_fixture("0.2.0", artifact);
+        let mut env: SignedManifestEnvelope = serde_json::from_str(&raw_json).unwrap();
+        let first = if env.signature.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        env.signature = format!("{first}{}", &env.signature[1..]);
+        let tampered = serde_json::to_string(&env).unwrap();
+
+        let err = verify_signed_manifest_envelope_json(&tampered, &default_policy("0.1.0"), &store)
+            .unwrap_err();
+        assert_eq!(err, UpdateError::InvalidManifestSignature);
+    }
+
+    #[test]
+    fn envelope_rejects_modified_payload_and_modified_artifact() {
+        let artifact = b"genuine-release-payload";
+        let (raw_json, store, _, _) = make_signed_envelope_fixture("0.2.0", artifact);
+        let mut env: SignedManifestEnvelope = serde_json::from_str(&raw_json).unwrap();
+        env.payload = env.payload.replace("0.2.0", "0.3.0");
+        let modified_json = serde_json::to_string(&env).unwrap();
+        assert_eq!(
+            verify_signed_manifest_envelope_json(&modified_json, &default_policy("0.1.0"), &store)
+                .unwrap_err(),
+            UpdateError::InvalidManifestSignature
+        );
+
+        let tmp = std::env::temp_dir().join(format!("veyonix-env-art-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let active = tmp.join("veyonix-agent.exe");
+        std::fs::write(&active, b"OLD").unwrap();
+        let err = verify_and_apply_signed_envelope_update(
+            &raw_json,
+            &default_policy("0.1.0"),
+            &store,
+            &tmp.join("staging"),
+            &active,
+            b"tampered-release-payload",
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, UpdateError::ChecksumMismatch { .. }));
+        assert_eq!(std::fs::read(&active).unwrap(), b"OLD");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn envelope_rejects_unknown_wrong_revoked_and_substituted_key_id() {
+        let artifact = b"bytes";
+        let (raw_json, mut store, key, _) = make_signed_envelope_fixture("0.2.0", artifact);
+
+        // Unknown key
+        let mut env_unknown: SignedManifestEnvelope = serde_json::from_str(&raw_json).unwrap();
+        env_unknown.key_id = "unknown-key-99".to_string();
+        assert_eq!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_unknown).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            )
+            .unwrap_err(),
+            UpdateError::UntrustedSigningKey("unknown-key-99".to_string())
+        );
+
+        // Key-ID substitution attack (even if second keyId maps to SAME public key!)
+        store.trusted_keys.insert(
+            "release-key-2026-02".to_string(),
+            key.public_key_hex().to_string(),
+        );
+        let mut env_sub: SignedManifestEnvelope = serde_json::from_str(&raw_json).unwrap();
+        env_sub.key_id = "release-key-2026-02".to_string();
+        assert_eq!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_sub).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            )
+            .unwrap_err(),
+            UpdateError::InvalidManifestSignature
+        );
+
+        // Wrong key (different keypair registered under same keyId)
+        let other_key = ReleaseSigningKey::generate_ephemeral_test_key().unwrap();
+        let mut wrong_store = store.clone();
+        wrong_store.trusted_keys.insert(
+            "release-key-2026-01".to_string(),
+            other_key.public_key_hex().to_string(),
+        );
+        assert_eq!(
+            verify_signed_manifest_envelope_json(&raw_json, &default_policy("0.1.0"), &wrong_store)
+                .unwrap_err(),
+            UpdateError::InvalidManifestSignature
+        );
+
+        // Revoked key (takes precedence over trusted_keys)
+        store
+            .revoked_key_ids
+            .insert("release-key-2026-01".to_string());
+        assert_eq!(
+            verify_signed_manifest_envelope_json(&raw_json, &default_policy("0.1.0"), &store)
+                .unwrap_err(),
+            UpdateError::RevokedSigningKey("release-key-2026-01".to_string())
+        );
+    }
+
+    #[test]
+    fn envelope_rejects_duplicate_json_fields_unknown_fields_and_non_canonical_payload() {
+        let artifact = b"bytes";
+        let (raw_json, store, key, payload) = make_signed_envelope_fixture("0.2.0", artifact);
+
+        // 1. Duplicate field in outer envelope JSON (including unicode escape)
+        let dup_outer = format!(
+            r#"{{"formatVersion":1,"keyId":"release-key-2026-01","key\u0049d":"release-key-2026-01","payload":"{{}}","signature":"{}"}}"#,
+            "0".repeat(128)
+        );
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(&dup_outer, &default_policy("0.1.0"), &store),
+            Err(UpdateError::DuplicateJsonField(_))
+        ));
+
+        // 2. Duplicate field inside SIGNED inner payload
+        let dup_inner_payload = format!(
+            r#"{{"arch":"x86_64","artifactSha256":"{}","artifactUrl":"https://releases.veyonix.example/a.msi","buildId":"b1","channel":"stable","os":"windows","product":"veyonix-agent","publisherThumbprint":"{}","releasedAt":"2026-12-25T00:00:00Z","version":"0.2.0","version":"0.1.0"}}"#,
+            sha256_hex(artifact),
+            "a".repeat(64)
+        );
+        let msg_dup =
+            build_envelope_signing_message(1, "release-key-2026-01", dup_inner_payload.as_bytes())
+                .unwrap();
+        let sig_dup = key.sign_bytes(&msg_dup).unwrap();
+        let env_dup = SignedManifestEnvelope {
+            format_version: 1,
+            key_id: "release-key-2026-01".to_string(),
+            payload: dup_inner_payload,
+            signature: sig_dup,
+        };
+        assert_eq!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_dup).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            )
+            .unwrap_err(),
+            UpdateError::DuplicateJsonField("version".to_string())
+        );
+
+        // 3. Non-canonical JSON (extra whitespace / pretty-printed) signed by valid key
+        let non_canonical = serde_json::to_string_pretty(&payload).unwrap();
+        let msg_nc =
+            build_envelope_signing_message(1, "release-key-2026-01", non_canonical.as_bytes())
+                .unwrap();
+        let sig_nc = key.sign_bytes(&msg_nc).unwrap();
+        let env_nc = SignedManifestEnvelope {
+            format_version: 1,
+            key_id: "release-key-2026-01".to_string(),
+            payload: non_canonical,
+            signature: sig_nc,
+        };
+        assert_eq!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_nc).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            )
+            .unwrap_err(),
+            UpdateError::NonCanonicalPayload
+        );
+
+        // 4. Unknown field in outer envelope (deny_unknown_fields)
+        let injected_outer = raw_json.replacen('{', r#"{"roguePublicKey":"deadbeef","#, 1);
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(&injected_outer, &default_policy("0.1.0"), &store),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+
+        // 5. Unsupported formatVersion
+        let mut env_v2: SignedManifestEnvelope = serde_json::from_str(&raw_json).unwrap();
+        env_v2.format_version = 2;
+        assert_eq!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_v2).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            )
+            .unwrap_err(),
+            UpdateError::UnsupportedFormatVersion(2)
+        );
+    }
+
+    #[test]
+    fn envelope_rejects_product_arch_channel_mismatch_expired_and_downgrade() {
+        let artifact = b"bytes";
+        let key = ReleaseSigningKey::generate_ephemeral_test_key().unwrap();
+        let mut store = ReleaseTrustStore::default();
+        store.trusted_keys.insert(
+            "release-key-2026-01".to_string(),
+            key.public_key_hex().to_string(),
+        );
+        store.allowed_publisher_thumbprints.push("a".repeat(64));
+
+        // Wrong product (bypass sign helper validation by signing manually to prove verifier rejects it)
+        let mut wrong_prod = sample_payload("0.2.0", artifact);
+        wrong_prod.product = "evil-agent".to_string();
+        let wp_canon = wrong_prod.to_canonical_json().unwrap();
+        let wp_msg =
+            build_envelope_signing_message(1, "release-key-2026-01", wp_canon.as_bytes()).unwrap();
+        let wp_env = SignedManifestEnvelope {
+            format_version: 1,
+            key_id: "release-key-2026-01".to_string(),
+            payload: wp_canon,
+            signature: key.sign_bytes(&wp_msg).unwrap(),
+        };
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&wp_env).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            ),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+
+        // Architecture mismatch
+        let mut wrong_arch = sample_payload("0.2.0", artifact);
+        wrong_arch.arch = "aarch64".to_string();
+        let env_arch = sign_manifest_envelope(&wrong_arch, "release-key-2026-01", &key).unwrap();
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_arch).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            ),
+            Err(UpdateError::PlatformMismatch { .. })
+        ));
+
+        // Channel mismatch
+        let mut wrong_chan = sample_payload("0.2.0", artifact);
+        wrong_chan.channel = "canary".to_string();
+        let env_chan = sign_manifest_envelope(&wrong_chan, "release-key-2026-01", &key).unwrap();
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_chan).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            ),
+            Err(UpdateError::ChannelMismatch { .. })
+        ));
+
+        // Expired manifest
+        let mut expired = sample_payload("0.2.0", artifact);
+        expired.expires_at = Some("2026-12-25T11:59:59Z".to_string());
+        let env_exp = sign_manifest_envelope(&expired, "release-key-2026-01", &key).unwrap();
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(
+                &serde_json::to_string(&env_exp).unwrap(),
+                &default_policy("0.1.0"),
+                &store,
+            ),
+            Err(UpdateError::ManifestExpired { .. })
+        ));
+
+        // Equal-version replay & downgrade rejection
+        let (raw_020, store_020, _, _) = make_signed_envelope_fixture("0.2.0", artifact);
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(&raw_020, &default_policy("0.2.0"), &store_020),
+            Err(UpdateError::DowngradeRejected { .. })
+        ));
+        assert!(matches!(
+            verify_signed_manifest_envelope_json(&raw_020, &default_policy("0.2.1"), &store_020),
+            Err(UpdateError::DowngradeRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn envelope_rolls_back_atomically_on_failed_post_swap_health_check() {
+        let artifact = b"NEW_BINARY_THAT_FAILS_HEALTH";
+        let (raw_json, store, _, _) = make_signed_envelope_fixture("0.2.0", artifact);
+        let tmp = std::env::temp_dir().join(format!("veyonix-env-rb-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let active = tmp.join("veyonix-agent.exe");
+        std::fs::write(&active, b"KNOWN_GOOD_0_1_0").unwrap();
+
+        let err = verify_and_apply_signed_envelope_update(
+            &raw_json,
+            &default_policy("0.1.0"),
+            &store,
+            &tmp.join("staging"),
+            &active,
+            artifact,
+            |_, _| Ok(()),
+            |_| Err("simulated crash after swap".to_string()),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, UpdateError::ActivationFailedRolledBack(_)));
+        assert_eq!(std::fs::read(&active).unwrap(), b"KNOWN_GOOD_0_1_0");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

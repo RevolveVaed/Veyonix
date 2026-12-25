@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 pub mod orchestrator;
 pub mod service;
-pub mod updater;
+pub use veyonix_agent::updater;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

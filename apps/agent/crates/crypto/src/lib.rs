@@ -19,7 +19,7 @@ pub use dpapi::{
     validate_windows_dacl_sddl, verify_restricted_file_permissions, write_protected_file,
     WINDOWS_RESTRICTED_SDDL,
 };
-pub use identity::{generate, sha256_hex, DeviceIdentity};
+pub use identity::{generate, sha256_hex, verify_ed25519_hex, DeviceIdentity, ReleaseSigningKey};
 pub use storage_key::derive_key;
 
 use thiserror::Error;
