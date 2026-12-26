@@ -109,10 +109,13 @@ export async function createApp(): Promise<FastifyInstance> {
 
   // 5. Structured request completion logging hook (single source of truth; core request logging disabled)
   app.addHook('onResponse', (request, reply, done) => {
+    // T0K-BE-010: Strip query strings unconditionally so verification tokens, OTPs, or search PII never hit logs
+    const safeUrl =
+      typeof request.url === 'string' ? (request.url.split('?', 1)[0] ?? request.url) : request.url;
     request.log.info(
       {
         method: request.method,
-        url: request.url,
+        url: safeUrl,
         statusCode: reply.statusCode,
         responseTime: reply.elapsedTime,
         requestId: request.id,

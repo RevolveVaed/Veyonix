@@ -269,8 +269,8 @@ export class AdminPolicyController {
     const compiledPolicies: CompiledPolicy[] = [];
 
     for (const dev of targetDevices) {
-      // Deterministic per-device advisory lock (sorted by id above) serializes concurrent compiles
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${dev.id}))`;
+      // Deterministic 64-bit per-device advisory lock (sorted by id above) serializes concurrent compiles (T0K-DB-010)
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`device-policy:${dev.id}`}, 0))`;
 
       const devScope = {
         id: dev.id,
@@ -311,6 +311,11 @@ export class AdminPolicyController {
       const policyHash = crypto.createHash('sha256').update(canonical).digest('hex');
 
       const previous = await this.deps.compiledPolicyRepository.findByDeviceId(dev.id);
+      // T0K-DB-008: Skip inserting redundant identical compiled_policies rows when effective hash is unchanged
+      if (previous && previous.policyHash === policyHash) {
+        compiledPolicies.push(previous);
+        continue;
+      }
       const nextVersion = (previous?.version ?? 0) + 1;
 
       const saved = await this.deps.compiledPolicyRepository.create({
@@ -398,6 +403,171 @@ export class AdminPolicyController {
     await reply.status(201).send({ success: true, data: policy });
   }
 
+  /**
+   * T0K-BE-003: Evaluates hierarchical `policies.read` visibility for a policy,
+   * preventing scoped SITE/GROUP/DEVICE admins from reading sibling-scope or
+   * org-wide policies and honoring explicit DENY overrides.
+   */
+  private async filterReadablePolicies<
+    T extends {
+      id: string;
+      versions: Array<{ createdBy: string }>;
+      assignments: Array<{ targetType: PolicyTargetType; targetId: string }>;
+    },
+  >(tx: Prisma.TransactionClient, userId: string, orgId: string, policies: T[]): Promise<T[]> {
+    if (!this.deps.hierarchicalAuth || policies.length === 0) {
+      return policies;
+    }
+
+    const summary = await this.deps.hierarchicalAuth.getUserScopeSummary(userId, orgId);
+    if (summary.isSuperAdmin) {
+      return policies;
+    }
+    if (!summary.membershipActive) {
+      return [];
+    }
+
+    const orgDecision = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+      summary,
+      'policies.read',
+      { type: 'ORGANIZATION', organizationId: orgId },
+    );
+    const hasScopedReadDenies = summary.scopedGrants.some(
+      (g) =>
+        g.effect === 'DENY' &&
+        g.permissions.some((k) => k === 'policies.read' || k === 'policies.*'),
+    );
+
+    if (orgDecision.allowed && !hasScopedReadDenies) {
+      return policies;
+    }
+
+    // Batch-resolve siteIds for any GROUP and DEVICE assignments referenced by these policies
+    const allGroupIds = new Set<string>();
+    const allDeviceIds = new Set<string>();
+    for (const p of policies) {
+      for (const a of p.assignments) {
+        if (a.targetType === 'GROUP') allGroupIds.add(a.targetId);
+        if (a.targetType === 'DEVICE') allDeviceIds.add(a.targetId);
+      }
+    }
+
+    const [groups, devices, initialCreators] = await Promise.all([
+      allGroupIds.size > 0
+        ? tx.deviceGroup.findMany({
+            where: { id: { in: Array.from(allGroupIds) }, organizationId: orgId, deletedAt: null },
+            select: { id: true, siteId: true },
+          })
+        : Promise.resolve([]),
+      allDeviceIds.size > 0
+        ? tx.device.findMany({
+            where: { id: { in: Array.from(allDeviceIds) }, organizationId: orgId, deletedAt: null },
+            select: {
+              id: true,
+              siteId: true,
+              groupMemberships: {
+                where: { group: { deletedAt: null } },
+                select: { groupId: true, group: { select: { siteId: true } } },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      tx.policyVersion.findMany({
+        where: { policyId: { in: policies.map((p) => p.id) }, versionNumber: 1 },
+        select: { policyId: true, createdBy: true },
+      }),
+    ]);
+
+    const groupSiteById = new Map(groups.map((g) => [g.id, g.siteId]));
+    const deviceById = new Map(devices.map((d) => [d.id, d]));
+    const creatorByPolicyId = new Map(initialCreators.map((v) => [v.policyId, v.createdBy]));
+
+    const visible: T[] = [];
+    for (const policy of policies) {
+      if (policy.assignments.length === 0) {
+        if (orgDecision.allowed) {
+          visible.push(policy);
+          continue;
+        }
+        const creator =
+          creatorByPolicyId.get(policy.id) ??
+          policy.versions[policy.versions.length - 1]?.createdBy;
+        if (creator && creator === userId) {
+          visible.push(policy);
+        }
+        continue;
+      }
+
+      // Every assignment target on the policy must be readable by the caller (prevents sibling-scope & DENY leakage)
+      let allAssignmentsReadable = true;
+      for (const a of policy.assignments) {
+        if (
+          a.targetType === 'ORGANIZATION' ||
+          a.targetType === 'TENANT' ||
+          a.targetType === 'USER'
+        ) {
+          if (!orgDecision.allowed) {
+            allAssignmentsReadable = false;
+            break;
+          }
+        } else if (a.targetType === 'SITE') {
+          const dec = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+            summary,
+            'policies.read',
+            { type: 'SITE', organizationId: orgId, siteId: a.targetId },
+          );
+          if (!dec.allowed) {
+            allAssignmentsReadable = false;
+            break;
+          }
+        } else if (a.targetType === 'GROUP') {
+          const dec = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+            summary,
+            'policies.read',
+            {
+              type: 'GROUP',
+              organizationId: orgId,
+              siteId: groupSiteById.get(a.targetId) ?? null,
+              groupIds: [a.targetId],
+            },
+          );
+          if (!dec.allowed) {
+            allAssignmentsReadable = false;
+            break;
+          }
+        } else if (a.targetType === 'DEVICE') {
+          const dev = deviceById.get(a.targetId);
+          const groupSiteIds = dev
+            ? dev.groupMemberships
+                .map((m) => m.group?.siteId ?? null)
+                .filter((s): s is string => Boolean(s))
+            : [];
+          const dec = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+            summary,
+            'policies.read',
+            {
+              type: 'DEVICE',
+              organizationId: orgId,
+              deviceId: a.targetId,
+              siteId: dev?.siteId ?? null,
+              siteIds: groupSiteIds,
+              groupIds: dev ? dev.groupMemberships.map((m) => m.groupId) : [],
+            },
+          );
+          if (!dec.allowed) {
+            allAssignmentsReadable = false;
+            break;
+          }
+        }
+      }
+      if (allAssignmentsReadable) {
+        visible.push(policy);
+      }
+    }
+
+    return visible;
+  }
+
   async listPolicies(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     if (!request.user) {
       await reply.status(401).send({
@@ -408,9 +578,10 @@ export class AdminPolicyController {
     }
 
     const orgId = this.requireOrgId(request);
-    const policies = await withOrgContextForOrg(this.deps.prisma, orgId, () =>
-      this.deps.policyRepository.findByOrganizationId(orgId),
-    );
+    const policies = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx) => {
+      const rows = await this.deps.policyRepository.findByOrganizationId(orgId);
+      return this.filterReadablePolicies(tx, request.user!.id, orgId, rows);
+    });
     await reply.status(200).send({ success: true, data: policies });
   }
 
@@ -426,20 +597,27 @@ export class AdminPolicyController {
     const orgId = this.requireOrgId(request);
     const { id } = PolicyIdParamsSchema.parse(request.params);
 
-    const policy = await withOrgContextForOrg(this.deps.prisma, orgId, () =>
-      this.deps.policyRepository.findByIdInOrganization(id, orgId),
-    );
-    if (!policy) {
-      throw new PolicyNotFoundError(id);
-    }
+    const policy = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx) => {
+      const found = await this.deps.policyRepository.findByIdInOrganization(id, orgId);
+      if (!found) {
+        throw new PolicyNotFoundError(id);
+      }
+      const allowed = await this.filterReadablePolicies(tx, request.user!.id, orgId, [found]);
+      if (allowed.length === 0) {
+        throw new InsufficientPermissionsError(
+          'You do not have permission to view this policy within your assigned scope.',
+        );
+      }
+      return found;
+    });
 
     await reply.status(200).send({ success: true, data: policy });
   }
 
   /**
-   * T0G-SEC-005: Prevents SITE_ADMIN / GROUP_ADMIN callers from modifying, versioning,
-   * or deleting policies that are assigned to ORGANIZATION/TENANT/USER scopes, sibling
-   * sites/groups, or created by another administrator outside their scope.
+   * T0G-SEC-005 & T0K-BE-003: Prevents SITE_ADMIN / GROUP_ADMIN callers from modifying,
+   * versioning, assigning, or deleting policies that are assigned to ORGANIZATION/TENANT/USER
+   * scopes, sibling sites/groups, or created by another administrator outside their scope.
    */
   private async assertCanMutatePolicy(
     tx: Prisma.TransactionClient,
@@ -449,11 +627,21 @@ export class AdminPolicyController {
   ): Promise<void> {
     if (!this.deps.hierarchicalAuth) return;
 
-    const orgAllowed = await this.deps.hierarchicalAuth.canAccess(userId, 'policies.manage', {
-      type: 'ORGANIZATION',
-      organizationId: orgId,
-    });
-    if (orgAllowed.allowed) {
+    const summary = await this.deps.hierarchicalAuth.getUserScopeSummary(userId, orgId);
+    const orgAllowed = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+      summary,
+      'policies.manage',
+      {
+        type: 'ORGANIZATION',
+        organizationId: orgId,
+      },
+    );
+    const hasScopedManageDenies = summary.scopedGrants.some(
+      (g) =>
+        g.effect === 'DENY' &&
+        g.permissions.some((k) => k === 'policies.manage' || k === 'policies.*'),
+    );
+    if (orgAllowed.allowed && !hasScopedManageDenies) {
       return;
     }
 
@@ -463,7 +651,7 @@ export class AdminPolicyController {
     });
 
     if (activeAssignments.length === 0) {
-      if (policy.createdBy && policy.createdBy === userId) {
+      if (orgAllowed.allowed || (policy.createdBy && policy.createdBy === userId)) {
         return;
       }
       throw new InsufficientPermissionsError(
@@ -477,28 +665,66 @@ export class AdminPolicyController {
         assignment.targetType === 'TENANT' ||
         assignment.targetType === 'USER'
       ) {
-        throw new InsufficientPermissionsError(
-          `Policy has a ${assignment.targetType}-level assignment outside your authorized scope.`,
-        );
+        if (!orgAllowed.allowed) {
+          throw new InsufficientPermissionsError(
+            `Policy has a ${assignment.targetType}-level assignment outside your authorized scope.`,
+          );
+        }
+        continue;
       }
       if (assignment.targetType === 'SITE') {
-        await this.deps.hierarchicalAuth.assertAccess(userId, 'policies.manage', {
-          type: 'SITE',
-          organizationId: orgId,
-          siteId: assignment.targetId,
-        });
+        const decision = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+          summary,
+          'policies.manage',
+          { type: 'SITE', organizationId: orgId, siteId: assignment.targetId },
+        );
+        if (!decision.allowed) {
+          throw new InsufficientPermissionsError(
+            `Access denied for 'policies.manage' on SITE scope (${decision.reason}).`,
+          );
+        }
       } else if (assignment.targetType === 'GROUP') {
-        await this.deps.hierarchicalAuth.assertAccess(userId, 'policies.manage', {
-          type: 'GROUP',
-          organizationId: orgId,
-          groupId: assignment.targetId,
+        const grp = await tx.deviceGroup.findFirst({
+          where: { id: assignment.targetId, organizationId: orgId, deletedAt: null },
+          select: { siteId: true },
         });
+        const decision = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+          summary,
+          'policies.manage',
+          {
+            type: 'GROUP',
+            organizationId: orgId,
+            siteId: grp?.siteId ?? null,
+            groupIds: [assignment.targetId],
+          },
+        );
+        if (!decision.allowed) {
+          throw new InsufficientPermissionsError(
+            `Access denied for 'policies.manage' on GROUP scope (${decision.reason}).`,
+          );
+        }
       } else if (assignment.targetType === 'DEVICE') {
-        await this.deps.hierarchicalAuth.assertAccess(userId, 'policies.manage', {
-          type: 'DEVICE',
-          organizationId: orgId,
-          deviceId: assignment.targetId,
-        });
+        const hierarchy = await this.deps.hierarchicalAuth.resolveDeviceHierarchy(
+          orgId,
+          assignment.targetId,
+        );
+        const decision = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+          summary,
+          'policies.manage',
+          {
+            type: 'DEVICE',
+            organizationId: orgId,
+            deviceId: assignment.targetId,
+            siteId: hierarchy?.siteId ?? null,
+            siteIds: hierarchy?.groupSiteIds ?? [],
+            groupIds: hierarchy?.groupIds ?? [],
+          },
+        );
+        if (!decision.allowed) {
+          throw new InsufficientPermissionsError(
+            `Access denied for 'policies.manage' on DEVICE scope (${decision.reason}).`,
+          );
+        }
       }
     }
   }
@@ -660,6 +886,18 @@ export class AdminPolicyController {
         if (!existing) {
           throw new PolicyNotFoundError(id);
         }
+
+        // T0K-BE-003: Verify caller is authorized to mutate this policy BEFORE attaching a new scope
+        // (closes T0G-SEC-005 bypass where a SITE_ADMIN hijacks an unassigned ORG_ADMIN policy).
+        const initialVersion = await tx.policyVersion.findFirst({
+          where: { policyId: existing.id },
+          orderBy: { versionNumber: 'asc' },
+          select: { createdBy: true },
+        });
+        await this.assertCanMutatePolicy(tx, request.user!.id, orgId, {
+          id: existing.id,
+          createdBy: initialVersion?.createdBy ?? null,
+        });
 
         switch (dto.targetType) {
           case 'ORGANIZATION': {

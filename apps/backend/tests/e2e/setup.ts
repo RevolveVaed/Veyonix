@@ -1,7 +1,7 @@
 import { beforeAll, afterAll } from 'vitest';
 import Redis from 'ioredis';
 import { createPrismaClient } from '@/bootstrap/prisma';
-import { assertSafeTestDatabaseUrl } from '../helpers/test-db-guard';
+import { assertSafeTestDatabaseUrl, setE2eAdminPrisma } from '../helpers/test-db-guard';
 
 const safeTestDbUrl = assertSafeTestDatabaseUrl();
 // Ensure app config binds to the verified *_test database before createApp() runs
@@ -13,6 +13,7 @@ const managedPrisma = createPrismaClient({
   poolMax: 5,
 });
 const { prisma } = managedPrisma;
+setE2eAdminPrisma(prisma);
 
 async function clearTestRedisKeys(): Promise<void> {
   const redisUrl = process.env['REDIS_URL'] ?? 'redis://localhost:6379';
@@ -23,10 +24,16 @@ async function clearTestRedisKeys(): Promise<void> {
   try {
     const patterns = [
       'veyonix:rl:*',
+      'veyonix:session:*',
+      'veyonix:user:sessions:*',
+      'veyonix:permissions:*',
+      'veyonix:revoked:device:*',
+      'veyonix:policy:compiled:*',
       'session:*',
       'user:sessions:*',
       'permissions:*',
       'device:revoked:*',
+      'revoked:device:*',
       'policy:compiled:*',
     ];
     for (const pattern of patterns) {
@@ -84,5 +91,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  setE2eAdminPrisma(null);
   await managedPrisma.disconnect();
 });

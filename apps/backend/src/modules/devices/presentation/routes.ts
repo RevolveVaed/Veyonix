@@ -7,10 +7,12 @@ import {
   type AuthMiddlewareDeps,
 } from '../../identity/presentation/middlewares/authenticate.middleware';
 import {
+  createRequireAnyPermission,
   createRequireOrgScope,
   createRequirePermission,
   type PermissionMiddlewareDeps,
 } from '../../identity/presentation/middlewares/requirePermission.middleware';
+import { createIdentityRateLimit } from '@shared/guards/identity-rate-limit.middleware';
 import {
   createRequireDeviceAuth,
   type DeviceAuthMiddlewareDeps,
@@ -31,8 +33,27 @@ export async function deviceRoutes(
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
   const requireOrgScope = createRequireOrgScope(deps.permissionMiddlewareDeps);
   const requirePermission = createRequirePermission(deps.permissionMiddlewareDeps);
+  const requireAnyPermission = createRequireAnyPermission(deps.permissionMiddlewareDeps);
   const requireDeviceAuth = createRequireDeviceAuth(deps.deviceAuthMiddlewareDeps);
   const enrollRateLimit = { rateLimit: securityConfig.rateLimit.agentEnroll };
+  const telemetryBatchRateLimit = createIdentityRateLimit({
+    bucket: 'agent-telemetry',
+    max: 120,
+    windowMs: 60_000,
+    keyResolver: (req) => req.device?.id ?? req.ip ?? 'unknown',
+  });
+  const commandIssueRateLimit = createIdentityRateLimit({
+    bucket: 'c2-commands',
+    max: 60,
+    windowMs: 60_000,
+    keyResolver: (req) => `${req.user?.organizationId ?? 'no-org'}:${req.user?.id ?? req.ip}`,
+  });
+  const tokenGenRateLimit = createIdentityRateLimit({
+    bucket: 'enrollment-tokens',
+    max: 30,
+    windowMs: 60_000,
+    keyResolver: (req) => `${req.user?.organizationId ?? 'no-org'}:${req.user?.id ?? req.ip}`,
+  });
 
   // ── Canonical Agent v1 API (Ed25519-only — no shared-secret auth fallback) ──
   fastify.post(
@@ -86,7 +107,7 @@ export async function deviceRoutes(
   fastify.post(
     '/api/v1/agent/telemetry/batch',
     {
-      preHandler: [requireDeviceAuth],
+      preHandler: [requireDeviceAuth, telemetryBatchRateLimit],
       schema: { tags: ['Agent'], summary: 'Ingest idempotent device telemetry batch' },
     },
     (req, reply) => deps.agentApiController.ingestTelemetryBatch(req, reply),
@@ -136,6 +157,7 @@ export async function deviceRoutes(
         authenticate,
         requireOrgScope('orgId'),
         requirePermission('devices.manage', 'orgId'),
+        tokenGenRateLimit,
       ],
       schema: { tags: ['Devices'], summary: 'Generate a device enrollment token' },
     },
@@ -235,7 +257,8 @@ export async function deviceRoutes(
       preHandler: [
         authenticate,
         requireOrgScope('orgId'),
-        requirePermission('devices.manage', 'orgId'),
+        requireAnyPermission(['commands.execute', 'devices.manage'], 'orgId'),
+        commandIssueRateLimit,
       ],
       schema: { tags: ['Devices'], summary: 'Issue a durable command to a managed device' },
     },

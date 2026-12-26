@@ -4,6 +4,7 @@ import type Redis from 'ioredis';
 import {
   CommandStatus,
   CommandType,
+  DeviceStatus,
   type Device,
   type Prisma,
   type PrismaClient,
@@ -12,7 +13,7 @@ import { z } from 'zod';
 import { env } from '@config/index';
 import { classifyDeviceHeartbeat, type DeviceHeartbeatStatus } from '@config/agent';
 import { withOrgContextForOrg } from '@/bootstrap/prisma';
-import { dispatchAgentCommand } from '@/queues';
+import { dispatchAgentCommand, dispatchPolicySync } from '@/queues';
 import { RedisConnectionRegistry } from '@/websocket/redis-registry.adapter';
 import { AppError } from '@shared/errors/AppError';
 import { ForbiddenError } from '@shared/errors/DomainError';
@@ -22,6 +23,7 @@ import type { IEnrollmentTokenRepository } from '../../infrastructure/repositori
 import type { IDeviceAssignmentRepository } from '../../infrastructure/repositories/PrismaDeviceAssignmentRepository';
 import type { IMembershipRepository } from '../../../organizations/domain/repositories/IMembershipRepository';
 import type { RedisSessionCache } from '../../../identity/infrastructure/services/RedisSessionCache';
+import type { RedisPolicyCache } from '../../../policies/infrastructure/redis/RedisPolicyCache';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import type { HierarchicalAuthorizationService } from '../../../identity/application/services/HierarchicalAuthorizationService';
 import { DeviceNotFoundError } from '../../domain/errors/DeviceDomainError';
@@ -42,7 +44,10 @@ const GenerateTokenBodySchema = z.object({
 });
 const ListDevicesQuerySchema = z.object({
   q: z.string().max(128).optional(),
-  status: z.string().max(32).optional(),
+  status: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() ? val.trim().toUpperCase() : undefined),
+    z.enum(DeviceStatus).optional(),
+  ),
   heartbeatStatus: z.enum(['healthy', 'degraded', 'offline']).optional(),
   siteId: z.string().uuid().optional(),
   groupId: z.string().uuid().optional(),
@@ -57,12 +62,74 @@ const UpdateHierarchyBodySchema = z.object({
 const AssignDeviceBodySchema = z.object({
   userId: z.string().uuid(),
 });
+const MAX_COMMAND_PAYLOAD_BYTES = 16 * 1024;
+const EnableFocusModePayloadSchema = z
+  .object({
+    durationSecs: z.coerce.number().int().min(60).max(28800).optional(),
+    durationMinutes: z.coerce.number().int().min(1).max(480).optional(),
+    blockedDomains: z.array(z.string().min(1).max(255)).max(100).optional(),
+    blockedApps: z.array(z.string().min(1).max(255)).max(100).optional(),
+    reason: z.string().max(255).optional(),
+  })
+  .strict();
+const UpdateAgentPayloadSchema = z
+  .object({
+    channel: z.enum(['stable', 'beta', 'canary']).optional(),
+    targetVersion: z
+      .string()
+      .regex(/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/)
+      .max(64)
+      .optional(),
+    mandatory: z.boolean().optional(),
+  })
+  .strict();
+const GenericBoundedPayloadSchema = z
+  .object({
+    reason: z.string().max(255).optional(),
+    force: z.boolean().optional(),
+  })
+  .strict();
 const IssueCommandBodySchema = z.object({
   type: z.enum(CommandType),
   payload: z.record(z.string(), z.unknown()).optional().default({}),
   idempotencyKey: z.string().min(1).max(128).optional(),
   ttlSecs: z.coerce.number().int().min(30).max(86400).optional(),
 });
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonStringify(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJsonStringify(v)}`).join(',')}}`;
+}
+
+function validateCommandPayload(
+  type: CommandType,
+  rawPayload: Record<string, unknown>,
+): Record<string, unknown> {
+  const serializedSize = Buffer.byteLength(JSON.stringify(rawPayload), 'utf8');
+  if (serializedSize > MAX_COMMAND_PAYLOAD_BYTES) {
+    throw new AppError({
+      code: 'VALIDATION_ERROR',
+      message: `Command payload exceeds maximum allowed size (${MAX_COMMAND_PAYLOAD_BYTES} bytes).`,
+      statusCode: 422,
+    });
+  }
+  switch (type) {
+    case CommandType.ENABLE_FOCUS_MODE:
+      return EnableFocusModePayloadSchema.parse(rawPayload);
+    case CommandType.UPDATE_AGENT:
+      return UpdateAgentPayloadSchema.parse(rawPayload);
+    default:
+      return GenericBoundedPayloadSchema.parse(rawPayload);
+  }
+}
 
 export interface PublicDeviceDto {
   id: string;
@@ -141,6 +208,7 @@ export interface AdminDevicesControllerDeps {
   deviceAssignmentRepository: IDeviceAssignmentRepository;
   membershipRepository: IMembershipRepository;
   sessionCache: RedisSessionCache;
+  redisPolicyCache?: RedisPolicyCache;
   auditLogger: IAuditLogger;
   hierarchicalAuth: HierarchicalAuthorizationService;
 }
@@ -184,6 +252,7 @@ export class AdminDevicesController {
     expiresAt.setDate(expiresAt.getDate() + expiresInDays);
 
     const token = await withOrgContextForOrg(this.deps.prisma, orgId, async () => {
+      let resolvedSiteId: string | null = siteId ?? null;
       if (groupId) {
         const grp = await this.deps.prisma.deviceGroup.findFirst({
           where: { id: groupId, organizationId: orgId, deletedAt: null },
@@ -192,10 +261,11 @@ export class AdminDevicesController {
         if (!grp) {
           throw new ForbiddenError('Target group does not belong to this organization.');
         }
-        // T0G-SEC-002: Prevent cross-site token smuggling when both groupId and siteId are supplied
+        // T0G-SEC-002 & T0K-BE-006: Prevent cross-site token smuggling & inherit grp.siteId when omitted
         if (siteId && grp.siteId && grp.siteId !== siteId) {
           throw new ForbiddenError('Target group does not belong to the specified site.');
         }
+        resolvedSiteId = siteId ?? grp.siteId ?? null;
         if (siteId && !grp.siteId) {
           const site = await this.deps.prisma.site.findFirst({
             where: { id: siteId, organizationId: orgId, deletedAt: null },
@@ -236,10 +306,10 @@ export class AdminDevicesController {
         });
       }
 
-      return this.deps.prisma.enrollmentToken.create({
+      const createdToken = await this.deps.prisma.enrollmentToken.create({
         data: {
           organizationId: orgId,
-          siteId: siteId ?? null,
+          siteId: resolvedSiteId,
           groupId: groupId ?? null,
           tokenHash,
           expiresAt,
@@ -247,6 +317,26 @@ export class AdminDevicesController {
           createdBy: request.user!.id,
         },
       });
+
+      await this.deps.auditLogger.log({
+        action: 'INVITATION_CREATED',
+        actorId: request.user!.id,
+        targetId: createdToken.id,
+        organizationId: orgId,
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: {
+          resource: 'ENROLLMENT_TOKEN',
+          siteId: resolvedSiteId,
+          groupId: groupId ?? null,
+          maxUses,
+          expiresAt: expiresAt.toISOString(),
+        },
+      });
+
+      return createdToken;
     });
 
     await reply.status(201).send({
@@ -286,13 +376,26 @@ export class AdminDevicesController {
 
       const andClauses: Prisma.DeviceWhereInput[] = [scopeFilter.where];
       if (query.status) {
-        andClauses.push({ status: query.status.toUpperCase() as Device['status'] });
+        andClauses.push({ status: query.status });
       }
       if (query.siteId) {
         andClauses.push({ siteId: query.siteId });
       }
       if (query.groupId) {
         andClauses.push({ groupMemberships: { some: { groupId: query.groupId } } });
+      }
+      // T0K-BE-014: Push heartbeatStatus filtering and pagination into PostgreSQL
+      if (query.heartbeatStatus) {
+        const nowMs = Date.now();
+        const healthyCutoff = new Date(nowMs - env.HEARTBEAT_HEALTHY_MINUTES * 60_000);
+        const degradedCutoff = new Date(nowMs - env.HEARTBEAT_DEGRADED_MINUTES * 60_000);
+        if (query.heartbeatStatus === 'healthy') {
+          andClauses.push({ lastSeenAt: { gte: healthyCutoff } });
+        } else if (query.heartbeatStatus === 'degraded') {
+          andClauses.push({ lastSeenAt: { gte: degradedCutoff, lt: healthyCutoff } });
+        } else {
+          andClauses.push({ lastSeenAt: { lt: degradedCutoff } });
+        }
       }
       if (query.q && query.q.trim()) {
         const needle = query.q.trim();
@@ -306,25 +409,34 @@ export class AdminDevicesController {
         });
       }
 
-      const rows = await this.deps.prisma.device.findMany({
-        where: { AND: andClauses },
-        include: {
-          site: { select: { id: true, name: true } },
-          groupMemberships: { include: { group: { select: { id: true, name: true } } } },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
+      const where: Prisma.DeviceWhereInput = { AND: andClauses };
+      const isPaginated = query.paginated === 'true';
+      const take = isPaginated ? query.limit : 500;
+      const skip = isPaginated ? (query.page - 1) * query.limit : 0;
 
-      let mapped = rows.map(toPublicDeviceDto);
-      if (query.heartbeatStatus) {
-        mapped = mapped.filter((d) => d.heartbeatStatus === query.heartbeatStatus);
-      }
+      const [total, rows] = await Promise.all([
+        this.deps.prisma.device.count({ where }),
+        this.deps.prisma.device.findMany({
+          where,
+          include: {
+            site: { select: { id: true, name: true, deletedAt: true } },
+            groupMemberships: {
+              where: { group: { deletedAt: null } },
+              include: { group: { select: { id: true, name: true } } },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          take,
+          skip,
+        }),
+      ]);
 
-      const total = mapped.length;
-      if (query.paginated === 'true') {
-        const offset = (query.page - 1) * query.limit;
-        mapped = mapped.slice(offset, offset + query.limit);
-      }
+      const mapped = rows.map((row) =>
+        toPublicDeviceDto({
+          ...row,
+          site: row.site && !row.site.deletedAt ? { id: row.site.id, name: row.site.name } : null,
+        }),
+      );
 
       return { devices: mapped, total };
     });
@@ -362,12 +474,15 @@ export class AdminDevicesController {
 
     const { orgId, deviceId } = DeviceParamsSchema.parse(request.params);
 
-    const detail = await withOrgContextForOrg(this.deps.prisma, orgId, async () => {
+    const dbDetail = await withOrgContextForOrg(this.deps.prisma, orgId, async () => {
       const device = await this.deps.prisma.device.findFirst({
         where: { id: deviceId, organizationId: orgId, deletedAt: null },
         include: {
-          site: { select: { id: true, name: true } },
-          groupMemberships: { include: { group: { select: { id: true, name: true } } } },
+          site: { select: { id: true, name: true, deletedAt: true } },
+          groupMemberships: {
+            where: { group: { deletedAt: null } },
+            include: { group: { select: { id: true, name: true } } },
+          },
           assignments: {
             where: { removedAt: null },
             orderBy: { assignedAt: 'desc' },
@@ -423,29 +538,29 @@ export class AdminDevicesController {
         `,
       ]);
 
-      const connectionRegistry = new RedisConnectionRegistry({ redis: this.deps.redis });
-      const activeNode = await connectionRegistry.getAgentNode(device.id).catch(() => null);
-
-      // T0G-SEC-002: Audit telemetry activity reads on device detail and apply defense-in-depth sanitization
+      // T0G-SEC-002: Audit telemetry activity reads on device detail (participates cleanly in tx — no swallowed 25P02)
       if (recentActivity.length > 0) {
-        await this.deps.auditLogger
-          .log({
-            action: 'TELEMETRY_READ_AUDITED',
-            actorId: request.user!.id,
-            targetId: device.id,
-            organizationId: orgId,
-            source: 'WEB',
-            severity: 'INFO',
-            correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-            ipAddress: request.ip,
-            details: { endpoint: 'getDevice', returnedCount: recentActivity.length },
-          })
-          .catch(() => undefined);
+        await this.deps.auditLogger.log({
+          action: 'TELEMETRY_READ_AUDITED',
+          actorId: request.user!.id,
+          targetId: device.id,
+          organizationId: orgId,
+          source: 'WEB',
+          severity: 'INFO',
+          correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+          ipAddress: request.ip,
+          details: { endpoint: 'getDevice', returnedCount: recentActivity.length },
+        });
       }
 
       return {
-        device: toPublicDeviceDto(device),
-        connectedOverWs: Boolean(activeNode),
+        device: toPublicDeviceDto({
+          ...device,
+          site:
+            device.site && !device.site.deletedAt
+              ? { id: device.site.id, name: device.site.name }
+              : null,
+        }),
         compiledPolicy: compiledPolicy
           ? {
               id: compiledPolicy.id,
@@ -469,7 +584,7 @@ export class AdminDevicesController {
           status: c.status,
           errorCode: c.errorCode,
           errorMessage: c.errorMessage,
-          resultPayload: c.resultPayload,
+          resultPayload: sanitizeTelemetryPayload(c.resultPayload),
           createdAt: c.createdAt.toISOString(),
           ackedAt: c.ackedAt?.toISOString() ?? null,
           completedAt: c.completedAt?.toISOString() ?? null,
@@ -487,7 +602,13 @@ export class AdminDevicesController {
       };
     });
 
-    await reply.status(200).send({ success: true, data: detail });
+    // T0K-DB-006: Execute Redis WS presence check strictly outside PostgreSQL RLS transaction
+    const connectionRegistry = new RedisConnectionRegistry({ redis: this.deps.redis });
+    const activeNode = await connectionRegistry.getAgentNode(dbDetail.device.id).catch(() => null);
+
+    await reply
+      .status(200)
+      .send({ success: true, data: { ...dbDetail, connectedOverWs: Boolean(activeNode) } });
   }
 
   async updateHierarchy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -537,20 +658,51 @@ export class AdminDevicesController {
         });
       }
 
+      const effectiveSiteId = dto.siteId !== undefined ? dto.siteId : hierarchy.siteId;
+
       if (dto.groupIds !== undefined) {
-        for (const gid of dto.groupIds) {
-          const grp = await this.deps.prisma.deviceGroup.findFirst({
-            where: { id: gid, organizationId: orgId, deletedAt: null },
-            select: { id: true, siteId: true },
-          });
+        const requestedGroupIds = Array.from(new Set(dto.groupIds));
+        // T0K-BE-006: Prevent unauthorized detachment of a device from groups outside caller's scope
+        const removedGroupIds = hierarchy.groupIds.filter(
+          (gid) => !requestedGroupIds.includes(gid),
+        );
+        const allGroupsToCheck = Array.from(new Set([...requestedGroupIds, ...removedGroupIds]));
+
+        const groupRows =
+          allGroupsToCheck.length > 0
+            ? await this.deps.prisma.deviceGroup.findMany({
+                where: { id: { in: allGroupsToCheck }, organizationId: orgId, deletedAt: null },
+                select: { id: true, siteId: true },
+              })
+            : [];
+        const groupById = new Map(groupRows.map((g) => [g.id, g]));
+
+        for (const gid of requestedGroupIds) {
+          const grp = groupById.get(gid);
           if (!grp) {
             throw new ForbiddenError(`Target group '${gid}' does not belong to this organization.`);
+          }
+          // T0K-BE-006: Enforce site-group consistency (prevent cross-site device/group split)
+          if (grp.siteId && effectiveSiteId && grp.siteId !== effectiveSiteId) {
+            throw new ForbiddenError(
+              `Target group '${gid}' belongs to a different site than the device's target site.`,
+            );
           }
           await this.deps.hierarchicalAuth.assertAccess(request.user!.id, 'devices.manage', {
             type: 'GROUP',
             organizationId: orgId,
             groupId: grp.id,
             siteId: grp.siteId,
+          });
+        }
+
+        for (const removedGid of removedGroupIds) {
+          const grp = groupById.get(removedGid);
+          await this.deps.hierarchicalAuth.assertAccess(request.user!.id, 'devices.manage', {
+            type: 'GROUP',
+            organizationId: orgId,
+            groupId: removedGid,
+            siteId: grp?.siteId ?? null,
           });
         }
       }
@@ -563,25 +715,64 @@ export class AdminDevicesController {
       }
 
       if (dto.groupIds !== undefined) {
+        const uniqueGroupIds = Array.from(new Set(dto.groupIds));
         await this.deps.prisma.deviceGroupMembership.deleteMany({
           where: { deviceId },
         });
-        for (const gid of Array.from(new Set(dto.groupIds))) {
-          await this.deps.prisma.deviceGroupMembership.create({
-            data: { deviceId, groupId: gid },
+        if (uniqueGroupIds.length > 0) {
+          await this.deps.prisma.deviceGroupMembership.createMany({
+            data: uniqueGroupIds.map((gid) => ({ deviceId, groupId: gid })),
+            skipDuplicates: true,
           });
         }
       }
 
-      const refreshed = await this.deps.prisma.device.findFirst({
-        where: { id: deviceId, organizationId: orgId },
-        include: {
-          site: { select: { id: true, name: true } },
-          groupMemberships: { include: { group: { select: { id: true, name: true } } } },
+      await this.deps.auditLogger.log({
+        action: 'ORGANIZATION_UPDATED',
+        actorId: request.user!.id,
+        targetId: deviceId,
+        organizationId: orgId,
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: {
+          event: 'DEVICE_HIERARCHY_UPDATED',
+          previousSiteId: hierarchy.siteId,
+          nextSiteId: effectiveSiteId,
+          previousGroupIds: hierarchy.groupIds,
+          nextGroupIds:
+            dto.groupIds !== undefined ? Array.from(new Set(dto.groupIds)) : hierarchy.groupIds,
         },
       });
-      return toPublicDeviceDto(refreshed!);
+
+      const refreshed = await this.deps.prisma.device.findFirst({
+        where: { id: deviceId, organizationId: orgId, deletedAt: null },
+        include: {
+          site: { select: { id: true, name: true, deletedAt: true } },
+          groupMemberships: {
+            where: { group: { deletedAt: null } },
+            include: { group: { select: { id: true, name: true } } },
+          },
+        },
+      });
+      return toPublicDeviceDto({
+        ...refreshed!,
+        site:
+          refreshed!.site && !refreshed!.site.deletedAt
+            ? { id: refreshed!.site.id, name: refreshed!.site.name }
+            : null,
+      });
     });
+
+    // T0K-REDIS-002 / T0K-BE-006: Post-commit policy cache invalidation & async policy sync
+    await this.deps.redisPolicyCache?.invalidate(deviceId, orgId).catch(() => undefined);
+    await dispatchPolicySync({
+      organizationId: orgId,
+      deviceId,
+      policyIds: [],
+      reason: 'DEVICE_HIERARCHY_UPDATED',
+    }).catch(() => undefined);
 
     await reply.status(200).send({ success: true, data: updated });
   }
@@ -625,6 +816,15 @@ export class AdminDevicesController {
         assignedBy: request.user!.id,
       });
     });
+
+    // T0K-REDIS-002: Recompute USER-scoped policies after device user assignment changes
+    await this.deps.redisPolicyCache?.invalidate(deviceId, orgId).catch(() => undefined);
+    await dispatchPolicySync({
+      organizationId: orgId,
+      deviceId,
+      policyIds: [],
+      reason: 'DEVICE_USER_ASSIGNED',
+    }).catch(() => undefined);
 
     await reply.status(201).send({ success: true, data: assignment });
   }
@@ -712,6 +912,10 @@ export class AdminDevicesController {
       });
     }
 
+    // T0K-BE-008: Strict per-CommandType payload validation & 16 KB cap
+    const validatedPayload = validateCommandPayload(dto.type, dto.payload);
+    const canonicalPayload = stableJsonStringify(validatedPayload);
+
     const ttlSecs = dto.ttlSecs ?? env.AGENT_COMMAND_DEFAULT_TTL_SECS;
     const expiresAt = new Date(Date.now() + ttlSecs * 1000);
 
@@ -721,10 +925,21 @@ export class AdminDevicesController {
         throw new DeviceNotFoundError(deviceId);
       }
 
+      // T0K-BE-008: Never persist or dispatch C2 commands to REVOKED / SUSPENDED / PENDING devices
+      if (device.status !== DeviceStatus.ACTIVE) {
+        throw new AppError({
+          code: 'DEVICE_NOT_ACTIVE',
+          message: `Cannot issue command to device '${device.id}' in status '${device.status}'.`,
+          statusCode: 409,
+        });
+      }
+
       // Enforce hierarchical RBAC on exact DEVICE scope
-      // T0G-SEC-002: Explicit DENY on requiredPermission MUST fail closed immediately and NEVER fall back!
+      // T0G-SEC-002 & T0K-BE-008: Explicit DENY on requiredPermission fails closed immediately;
+      // high-impact `devices.manage` commands NEVER fall back; `commands.execute` commands allow
+      // legacy `devices.manage` fallback ONLY when no explicit DENY matched.
       const requiredPerm = spec?.requiredPermission ?? 'devices.manage';
-      const hasCommandsExec = await this.deps.hierarchicalAuth.canAccess(
+      const hasRequiredPerm = await this.deps.hierarchicalAuth.canAccess(
         request.user!.id,
         requiredPerm,
         {
@@ -733,13 +948,12 @@ export class AdminDevicesController {
           deviceId: device.id,
         },
       );
-      if (!hasCommandsExec.allowed) {
-        if (hasCommandsExec.reason.startsWith('EXPLICIT_')) {
+      if (!hasRequiredPerm.allowed) {
+        if (requiredPerm === 'devices.manage' || hasRequiredPerm.reason.startsWith('EXPLICIT_')) {
           throw new ForbiddenError(
-            `Access denied for '${requiredPerm}' on DEVICE scope (${hasCommandsExec.reason}).`,
+            `Access denied for '${requiredPerm}' on DEVICE scope (${hasRequiredPerm.reason}).`,
           );
         }
-        // Fallback to devices.manage ONLY when no explicit DENY matched (legacy ORG_ADMIN compat)
         await this.deps.hierarchicalAuth.assertAccess(request.user!.id, 'devices.manage', {
           type: 'DEVICE',
           organizationId: orgId,
@@ -747,7 +961,33 @@ export class AdminDevicesController {
         });
       }
 
-      // Idempotency key deduplication (T0G-SEC-003: prevent cross-device leak when reusing key on different device)
+      // Idempotency key deduplication (T0G-SEC-003 & T0K-BE-008: enforce deviceId, type, AND payload match)
+      const checkIdempotencyConflict = (existing: {
+        deviceId: string;
+        type: CommandType;
+        payload: unknown;
+      }) => {
+        if (existing.deviceId !== device.id) {
+          throw new AppError({
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              'This idempotencyKey is already bound to a command targeting a different device.',
+            statusCode: 409,
+          });
+        }
+        if (
+          existing.type !== dto.type ||
+          stableJsonStringify(existing.payload ?? {}) !== canonicalPayload
+        ) {
+          throw new AppError({
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              'This idempotencyKey was already used with a different command type or payload.',
+            statusCode: 409,
+          });
+        }
+      };
+
       if (dto.idempotencyKey) {
         const existing = await this.deps.prisma.deviceCommand.findUnique({
           where: {
@@ -758,31 +998,49 @@ export class AdminDevicesController {
           },
         });
         if (existing) {
-          if (existing.deviceId !== device.id) {
-            throw new AppError({
-              code: 'IDEMPOTENCY_KEY_CONFLICT',
-              message:
-                'This idempotencyKey is already bound to a command targeting a different device.',
-              statusCode: 409,
-            });
-          }
+          checkIdempotencyConflict(existing);
           return { deduplicated: true as const, device, command: existing };
         }
       }
 
       // PostgreSQL is the durable source of truth — always persist BEFORE attempting Redis dispatch
-      const created = await this.deps.prisma.deviceCommand.create({
-        data: {
-          organizationId: orgId,
-          deviceId: device.id,
-          issuedByUserId: request.user!.id,
-          type: dto.type,
-          payload: dto.payload as Prisma.InputJsonValue,
-          status: CommandStatus.PENDING,
-          idempotencyKey: dto.idempotencyKey ?? null,
-          expiresAt,
-        },
-      });
+      let created;
+      try {
+        created = await this.deps.prisma.deviceCommand.create({
+          data: {
+            organizationId: orgId,
+            deviceId: device.id,
+            issuedByUserId: request.user!.id,
+            type: dto.type,
+            payload: validatedPayload as Prisma.InputJsonValue,
+            status: CommandStatus.PENDING,
+            idempotencyKey: dto.idempotencyKey ?? null,
+            expiresAt,
+          },
+        });
+      } catch (err: unknown) {
+        // Handle concurrent duplicate idempotencyKey race cleanly (T0K-DB-010)
+        if (
+          dto.idempotencyKey &&
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { code?: unknown }).code === 'P2002'
+        ) {
+          const raced = await this.deps.prisma.deviceCommand.findUnique({
+            where: {
+              organizationId_idempotencyKey: {
+                organizationId: orgId,
+                idempotencyKey: dto.idempotencyKey,
+              },
+            },
+          });
+          if (raced) {
+            checkIdempotencyConflict(raced);
+            return { deduplicated: true as const, device, command: raced };
+          }
+        }
+        throw err;
+      }
 
       await this.deps.auditLogger.log({
         action: 'COMMAND_ISSUED',
@@ -809,8 +1067,9 @@ export class AdminDevicesController {
 
     const connectionRegistry = new RedisConnectionRegistry({ redis: this.deps.redis });
     const nodeAddress = await connectionRegistry.getAgentNode(device.id).catch(() => null);
+    let deliveredDirect = false;
     if (nodeAddress) {
-      await this.deps.redis
+      const receivers = await this.deps.redis
         .publish(
           RedisConnectionRegistry.getNodeChannel(nodeAddress),
           JSON.stringify({
@@ -824,8 +1083,10 @@ export class AdminDevicesController {
             },
           }),
         )
-        .catch(() => undefined);
-    } else {
+        .catch(() => 0);
+      deliveredDirect = receivers > 0;
+    }
+    if (!deliveredDirect) {
       await dispatchAgentCommand({
         organizationId: orgId,
         deviceId: device.id,

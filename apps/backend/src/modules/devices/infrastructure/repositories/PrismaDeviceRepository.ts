@@ -27,6 +27,7 @@ export class PrismaDeviceRepository implements IDeviceRepository {
     return this.prisma.device.findMany({
       where: { organizationId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
+      take: 500,
     });
   }
 
@@ -39,9 +40,10 @@ export class PrismaDeviceRepository implements IDeviceRepository {
   }
 
   async revoke(id: string): Promise<Device> {
+    const now = new Date();
     return this.prisma.device.update({
       where: { id },
-      data: { status: DeviceStatus.REVOKED, updatedAt: new Date() },
+      data: { status: DeviceStatus.REVOKED, revokedAt: now, updatedAt: now },
     });
   }
 }

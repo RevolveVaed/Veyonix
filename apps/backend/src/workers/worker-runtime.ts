@@ -6,9 +6,10 @@
  * for queue transport, cache invalidation, and cross-node WebSocket Pub/Sub fanout.
  */
 import * as crypto from 'node:crypto';
-import { Worker, type Job } from 'bullmq';
+import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import Redis from 'ioredis';
 import pino from 'pino';
+import { z } from 'zod';
 
 import { env } from '@config/index';
 import { resolveMaintenanceDatabaseUrl, resolveRuntimeDatabaseUrl } from '@config/database';
@@ -22,21 +23,28 @@ import {
   createPrismaClient,
   resolveDeviceScope,
   runCleanupExpiredRecords,
+  runEnsureTelemetryPartition,
   withOrgContext,
 } from '@/bootstrap/prisma';
 import { ForbiddenError } from '@shared/errors/DomainError';
 import {
   createMailTransportFromConfig,
+  MailDeliveryError,
   sanitizeMailError,
   type IMailTransport,
 } from '@shared/mail/MailTransport';
 import {
+  derivePasswordResetToken,
   deriveVerificationToken,
   verificationTokenMatchesHash,
 } from '@modules/identity/infrastructure/services/VerificationTokenService';
 import {
   buildBullMqConnection,
+  cleanupQueue,
   closeAllQueues,
+  dispatchEmailVerification,
+  dispatchPasswordResetEmail,
+  getBullMqPrefix,
   type AgentCommandJobData,
   type AnalyticsJobData,
   type EmailJobData,
@@ -51,7 +59,99 @@ import { TargetType } from '@modules/policies/domain/entities/PolicyAssignment.e
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
 import { veyonixMetrics } from '@modules/metrics/metrics.registry';
 import { EXPIRABLE_COMMAND_STATUSES } from '@modules/devices/domain/command-state';
-import { CommandStatus, type PolicyTargetType, type Prisma } from '@/generated/prisma/client';
+import {
+  CommandStatus,
+  DeviceStatus,
+  type PolicyTargetType,
+  type Prisma,
+} from '@/generated/prisma/client';
+
+// T0K-REDIS-006: Strict runtime Zod validation schemas for every BullMQ worker queue
+const PolicySyncJobSchema = z.object({
+  organizationId: z.string().uuid(),
+  deviceId: z.string().uuid(),
+  policyIds: z.array(z.string()).default([]),
+  reason: z.string().min(1).max(64).default('POLICY_UPDATED'),
+});
+
+const AgentCommandJobSchema = z.object({
+  organizationId: z.string().uuid(),
+  deviceId: z.string().uuid(),
+  commandId: z.string().uuid(),
+  type: z.string().min(1).max(64).optional(),
+  payload: z.unknown().optional(),
+});
+
+const CleanupJobSchema = z
+  .object({
+    pruneDedupOlderThanDays: z.coerce.number().int().min(1).max(3650).optional(),
+    ensurePartitions: z.boolean().optional().default(true),
+    sweepOutbox: z.boolean().optional().default(true),
+  })
+  .default({ ensurePartitions: true, sweepOutbox: true });
+
+const EmailVerificationJobSchema = z.object({
+  kind: z.literal('email-verification'),
+  emailVerificationId: z.string().uuid(),
+  userId: z.string().uuid(),
+  organizationId: z.string().uuid().nullable(),
+  correlationId: z.string().nullable().optional(),
+});
+
+const PasswordResetJobSchema = z.object({
+  kind: z.literal('password-reset'),
+  passwordResetId: z.string().uuid(),
+  userId: z.string().uuid(),
+  correlationId: z.string().nullable().optional(),
+});
+
+const GenericEmailJobSchema = z.object({
+  kind: z.literal('generic').optional(),
+  to: z.string().email(),
+  subject: z.string().min(1).max(255),
+  template: z.string().min(1).max(128),
+  variables: z.record(z.string(), z.unknown()).default({}),
+});
+
+const AnalyticsJobSchema = z.object({
+  type: z.string().min(1).max(64),
+  deviceId: z.string().min(1).max(128),
+  payload: z.record(z.string(), z.unknown()).default({}),
+});
+
+const NotificationJobSchema = z.object({
+  userId: z.string().min(1).max(128),
+  organizationId: z.string().max(128),
+  title: z.string().min(1).max(255),
+  body: z.string().min(1).max(2000),
+  channels: z.array(z.string().max(32)).min(1).max(10),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+const ReportJobSchema = z.object({
+  reportId: z.string().min(1).max(128),
+  organizationId: z.string().uuid(),
+  type: z.string().min(1).max(64),
+  parameters: z.record(z.string(), z.unknown()).default({}),
+  requestedBy: z.string().min(1).max(128),
+});
+
+const WebhookJobSchema = z.object({
+  webhookId: z.string().min(1).max(128),
+  event: z.string().min(1).max(128),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  deliveryId: z.string().min(1).max(128),
+  attempt: z.coerce.number().int().nonnegative().default(1),
+});
+
+function parseJobOrUnrecoverable<T>(schema: z.ZodType<T>, raw: unknown, queueName: string): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const summary = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new UnrecoverableError(`Invalid ${queueName} job payload: ${summary}`);
+  }
+  return parsed.data;
+}
 
 export interface CleanupJobData {
   pruneDedupOlderThanDays?: number;
@@ -193,6 +293,7 @@ export async function startWorkerRuntime(
   const policyCompiler = new PolicyCompilerService();
 
   const workers: Worker[] = [];
+  const bullPrefix = getBullMqPrefix();
 
   const registerWorker = <T>(
     queueName: string,
@@ -208,15 +309,43 @@ export async function startWorkerRuntime(
           return result;
         } catch (err) {
           veyonixMetrics.workerJobsProcessedTotal.inc({ queue: queueName, status: 'failed' });
-          logger.error({ err, queue: queueName, jobId: job.id }, 'BullMQ worker job failed');
+          logger.error(
+            {
+              err,
+              queue: queueName,
+              jobId: job.id,
+              attemptsMade: job.attemptsMade,
+              unrecoverable: err instanceof UnrecoverableError,
+            },
+            'BullMQ worker job failed',
+          );
           throw err;
         }
       },
-      { connection, concurrency },
+      { connection, prefix: bullPrefix, concurrency },
     );
 
     worker.on('error', (err) => {
       logger.error({ err, queue: queueName }, 'BullMQ worker connection error');
+    });
+    worker.on('stalled', (jobId) => {
+      logger.warn({ queue: queueName, jobId }, 'BullMQ worker job stalled — will be retried');
+    });
+    worker.on('failed', (job, err) => {
+      const maxAttempts = job?.opts?.attempts ?? 1;
+      if (!job || job.attemptsMade >= maxAttempts || err instanceof UnrecoverableError) {
+        logger.error(
+          {
+            queue: queueName,
+            jobId: job?.id,
+            jobName: job?.name,
+            attemptsMade: job?.attemptsMade,
+            maxAttempts,
+            error: err?.message,
+          },
+          'BullMQ job reached terminal failure state (exhausted retries or unrecoverable)',
+        );
+      }
     });
 
     workers.push(worker as Worker);
@@ -228,10 +357,11 @@ export async function startWorkerRuntime(
     QueueNames.POLICY_SYNC,
     env.WORKER_CONCURRENCY_POLICY_SYNC,
     async (job) => {
-      const { deviceId, organizationId, reason } = job.data;
-      if (!organizationId) {
-        throw new Error('policy-sync job rejected: missing required organizationId');
-      }
+      const { deviceId, organizationId, reason } = parseJobOrUnrecoverable(
+        PolicySyncJobSchema,
+        job.data,
+        QueueNames.POLICY_SYNC,
+      );
 
       const scope = await resolveDeviceScope(prisma, deviceId);
       if (!scope || scope.deletedAt) {
@@ -242,7 +372,7 @@ export async function startWorkerRuntime(
         return { skipped: true };
       }
       if (scope.organizationId !== organizationId) {
-        throw new Error(
+        throw new UnrecoverableError(
           `policy-sync job rejected: cross-tenant organizationId mismatch for device ${deviceId}`,
         );
       }
@@ -251,8 +381,8 @@ export async function startWorkerRuntime(
         prisma,
         { tenantId: scope.tenantId, organizationId: scope.organizationId },
         async (tx) => {
-          // Deterministic per-device lock serializes concurrent compilations (DEF-020)
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${deviceId}))`;
+          // Deterministic 64-bit per-device lock serializes concurrent compilations (DEF-020 / T0K-DB-010)
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`device-policy:${deviceId}`}, 0))`;
 
           const device = await prisma.device.findFirst({
             where: { id: deviceId, organizationId: scope.organizationId, deletedAt: null },
@@ -337,6 +467,10 @@ export async function startWorkerRuntime(
             where: { deviceId: device.id },
             orderBy: { version: 'desc' },
           });
+          // T0K-DB-008: Avoid inserting unbounded duplicate compiled_policies rows when hash is unchanged
+          if (latestCompiled && latestCompiled.policyHash === policyHash) {
+            return latestCompiled;
+          }
           const nextVersion = (latestCompiled?.version ?? 0) + 1;
 
           const savedCompiled = await prisma.compiledPolicy.create({
@@ -392,19 +526,24 @@ export async function startWorkerRuntime(
     QueueNames.AGENT,
     env.WORKER_CONCURRENCY_AGENT,
     async (job) => {
-      const { commandId, deviceId, organizationId } = job.data;
-      if (!organizationId) {
-        throw new Error('agent command job rejected: missing required organizationId');
-      }
+      const { commandId, deviceId, organizationId } = parseJobOrUnrecoverable(
+        AgentCommandJobSchema,
+        job.data,
+        QueueNames.AGENT,
+      );
 
       const scope = await resolveDeviceScope(prisma, deviceId);
       if (!scope || scope.deletedAt) {
         return { skipped: true, reason: 'DEVICE_NOT_FOUND' };
       }
       if (scope.organizationId !== organizationId) {
-        throw new Error(
+        throw new UnrecoverableError(
           `agent command job rejected: cross-tenant organizationId mismatch for device ${deviceId}`,
         );
+      }
+      // T0K-BE-009: Never dispatch queued commands to revoked or suspended devices
+      if (scope.status !== DeviceStatus.ACTIVE) {
+        return { skipped: true, reason: 'DEVICE_NOT_ACTIVE', status: scope.status };
       }
 
       const precheck = await withOrgContext(
@@ -453,7 +592,7 @@ export async function startWorkerRuntime(
         return { deliveredViaWs: false };
       }
 
-      await redis.publish(
+      const receivers = await redis.publish(
         RedisConnectionRegistry.getNodeChannel(nodeAddress),
         JSON.stringify({
           type: 'command.dispatch',
@@ -466,6 +605,15 @@ export async function startWorkerRuntime(
           },
         }),
       );
+
+      // T0K-BE-009: Only transition PENDING -> DELIVERED if an active WS node actually received the publish
+      if (receivers === 0) {
+        logger.debug(
+          { commandId, deviceId, nodeAddress },
+          'No active WebSocket subscriber on target node; leaving command PENDING for polling fallback',
+        );
+        return { deliveredViaWs: false, nodeAddress, receivers: 0 };
+      }
 
       const deliveredTransition = await withOrgContext(
         prisma,
@@ -489,21 +637,22 @@ export async function startWorkerRuntime(
     },
   );
 
-  // 3. Cleanup & Retention Worker (controlled maintenance-only SECURITY DEFINER boundary)
+  // 3. Cleanup, Telemetry Partition Provisioning & Email Outbox Recovery Worker
   registerWorker<CleanupJobData>(
     QueueNames.CLEANUP,
     env.WORKER_CONCURRENCY_CLEANUP,
     async (job) => {
+      const parsed = parseJobOrUnrecoverable(CleanupJobSchema, job.data ?? {}, QueueNames.CLEANUP);
       const now = new Date();
       const retentionDays = Math.max(
         1,
-        job.data?.pruneDedupOlderThanDays ?? env.TELEMETRY_DEDUP_RETENTION_DAYS,
+        parsed.pruneDedupOlderThanDays ?? env.TELEMETRY_DEDUP_RETENTION_DAYS,
       );
       const cutoff = new Date(now.getTime() - retentionDays * 86_400_000);
 
       if (!maintenancePrisma) {
         if (env.RLS_ENFORCE_RUNTIME_ROLE) {
-          throw new ForbiddenError(
+          throw new UnrecoverableError(
             'DEF-016: DATABASE_MAINTENANCE_URL is required for scheduled cleanup jobs when RLS_ENFORCE_RUNTIME_ROLE=true.',
           );
         }
@@ -516,15 +665,91 @@ export async function startWorkerRuntime(
         { authorized: true },
       );
 
+      // T0K-DB-007: Proactively ensure current + next 2 months telemetry partitions exist & are hardened
+      const ensuredPartitions: string[] = [];
+      if (parsed.ensurePartitions) {
+        for (let offset = 0; offset <= 2; offset += 1) {
+          const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
+          const year = target.getUTCFullYear();
+          const month = target.getUTCMonth() + 1;
+          for (const parent of ['telemetry_host_metrics', 'telemetry_activity_events'] as const) {
+            try {
+              const pName = await runEnsureTelemetryPartition(
+                maintenancePrisma,
+                parent,
+                year,
+                month,
+                {
+                  authorized: true,
+                },
+              );
+              if (pName) ensuredPartitions.push(pName);
+            } catch (err) {
+              logger.warn(
+                { err, parent, year, month },
+                'Telemetry partition pre-provisioning warning',
+              );
+            }
+          }
+        }
+      }
+
+      // T0K-REDIS-003: Outbox recovery sweep for PENDING email verifications / password resets
+      // that missed initial Redis enqueue during a transient outage.
+      let recoveredEmails = 0;
+      if (parsed.sweepOutbox) {
+        const staleBefore = new Date(now.getTime() - 60_000);
+        const pendingVerifications = await prisma.emailVerification.findMany({
+          where: {
+            deliveryStatus: 'PENDING',
+            usedAt: null,
+            expiresAt: { gt: now },
+            createdAt: { lt: staleBefore },
+            tokenNonce: { not: null },
+          },
+          select: { id: true, userId: true, organizationId: true },
+          take: 100,
+        });
+        for (const rec of pendingVerifications) {
+          await dispatchEmailVerification({
+            emailVerificationId: rec.id,
+            userId: rec.userId,
+            organizationId: rec.organizationId,
+          }).catch(() => undefined);
+          recoveredEmails += 1;
+        }
+
+        const pendingResets = await prisma.passwordReset.findMany({
+          where: {
+            deliveryStatus: 'PENDING',
+            usedAt: null,
+            expiresAt: { gt: now },
+            createdAt: { lt: staleBefore },
+            tokenNonce: { not: null },
+          },
+          select: { id: true, userId: true },
+          take: 100,
+        });
+        for (const rec of pendingResets) {
+          await dispatchPasswordResetEmail({
+            passwordResetId: rec.id,
+            userId: rec.userId,
+          }).catch(() => undefined);
+          recoveredEmails += 1;
+        }
+      }
+
       logger.info(
         {
           expiredCommands,
           prunedDedup,
           retentionDays,
+          ensuredPartitionsCount: ensuredPartitions.length,
+          recoveredEmails,
         },
         'Cleanup maintenance job completed',
       );
-      return { expiredCommands, prunedDedup };
+      return { expiredCommands, prunedDedup, ensuredPartitions, recoveredEmails };
     },
   );
 
@@ -533,19 +758,21 @@ export async function startWorkerRuntime(
     QueueNames.ANALYTICS,
     env.WORKER_CONCURRENCY_ANALYTICS,
     async (job) => {
+      const parsed = parseJobOrUnrecoverable(AnalyticsJobSchema, job.data, QueueNames.ANALYTICS);
       logger.debug(
-        { jobId: job.id, type: job.data.type, deviceId: job.data.deviceId },
+        { jobId: job.id, type: parsed.type, deviceId: parsed.deviceId },
         'Processed analytics event',
       );
       return { processed: true };
     },
   );
 
-  // 5. Email Delivery Worker (DEF-018: zero plaintext secrets in Redis, idempotent retries, fail-closed)
+  // 5. Email Delivery Worker (DEF-018 & T0K-REDIS-003: zero plaintext secrets in Redis, idempotent retries, fail-closed)
   registerWorker<EmailJobData>(QueueNames.EMAIL, env.WORKER_CONCURRENCY_EMAIL, async (job) => {
-    const data = job.data;
+    const rawData = job.data as unknown as Record<string, unknown> | undefined;
 
-    if (data.kind === 'email-verification') {
+    if (rawData?.['kind'] === 'email-verification') {
+      const data = parseJobOrUnrecoverable(EmailVerificationJobSchema, rawData, QueueNames.EMAIL);
       const record = await prisma.emailVerification.findUnique({
         where: { id: data.emailVerificationId },
         include: {
@@ -565,14 +792,16 @@ export async function startWorkerRuntime(
         return { skipped: true, reason: 'VERIFICATION_NOT_FOUND' };
       }
       if (record.userId !== data.userId) {
-        throw new Error('DEF-018: Email verification job user mismatch rejected.');
+        throw new UnrecoverableError('DEF-018: Email verification job user mismatch rejected.');
       }
       if (
         data.organizationId !== null &&
         record.organizationId !== null &&
         record.organizationId !== data.organizationId
       ) {
-        throw new Error('DEF-018: Email verification job organization mismatch rejected.');
+        throw new UnrecoverableError(
+          'DEF-018: Email verification job organization mismatch rejected.',
+        );
       }
       if (record.usedAt || record.user.isEmailVerified || record.deliveryStatus === 'SENT') {
         return { skipped: true, idempotent: true, deliveryStatus: record.deliveryStatus };
@@ -593,7 +822,7 @@ export async function startWorkerRuntime(
             lastError: 'Missing token derivation nonce',
           },
         });
-        throw new Error('Email verification record lacks derivation nonce.');
+        throw new UnrecoverableError('Email verification record lacks derivation nonce.');
       }
 
       const token = deriveVerificationToken({
@@ -612,7 +841,7 @@ export async function startWorkerRuntime(
             lastError: 'Derived verification token hash mismatch',
           },
         });
-        throw new Error('Email verification token hash verification failed.');
+        throw new UnrecoverableError('Email verification token hash verification failed.');
       }
 
       const verifyUrl = `${env.APP_BASE_URL.replace(/\/+$/, '')}/verify-email?token=${encodeURIComponent(token)}`;
@@ -678,11 +907,136 @@ export async function startWorkerRuntime(
           },
           'Email verification delivery failed',
         );
+        if (err instanceof MailDeliveryError && !err.retryable) {
+          throw new UnrecoverableError(`Email verification delivery failed: ${sanitizedError}`);
+        }
         throw new Error(`Email verification delivery failed: ${sanitizedError}`);
       }
     }
 
-    // Generic template emails fail safely via configured mailTransport (never fake success)
+    // T0K-REDIS-003: Non-secret HKDF password-reset delivery
+    if (rawData?.['kind'] === 'password-reset') {
+      const data = parseJobOrUnrecoverable(PasswordResetJobSchema, rawData, QueueNames.EMAIL);
+      const record = await prisma.passwordReset.findUnique({
+        where: { id: data.passwordResetId },
+        include: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              firstName: true,
+              isActive: true,
+              deletedAt: true,
+            },
+          },
+        },
+      });
+      if (!record || !record.user || record.user.deletedAt || !record.user.isActive) {
+        return { skipped: true, reason: 'PASSWORD_RESET_NOT_FOUND' };
+      }
+      if (record.userId !== data.userId) {
+        throw new UnrecoverableError('T0K-REDIS-003: Password reset job user mismatch rejected.');
+      }
+      if (record.usedAt || record.deliveryStatus === 'SENT') {
+        return { skipped: true, idempotent: true, deliveryStatus: record.deliveryStatus };
+      }
+      if (record.expiresAt.getTime() <= Date.now()) {
+        await prisma.passwordReset.update({
+          where: { id: record.id },
+          data: { deliveryStatus: 'EXPIRED' },
+        });
+        return { skipped: true, expired: true };
+      }
+      if (!record.tokenNonce) {
+        await prisma.passwordReset.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'FAILED',
+            deliveryAttempts: { increment: 1 },
+            lastError: 'Missing token derivation nonce',
+          },
+        });
+        throw new UnrecoverableError('Password reset record lacks derivation nonce.');
+      }
+
+      const rawToken = derivePasswordResetToken({
+        passwordResetId: record.id,
+        userId: record.userId,
+        nonce: record.tokenNonce,
+      });
+      if (!verificationTokenMatchesHash(rawToken, record.tokenHash)) {
+        await prisma.passwordReset.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'FAILED',
+            deliveryAttempts: { increment: 1 },
+            lastError: 'Derived password reset token hash mismatch',
+          },
+        });
+        throw new UnrecoverableError('Password reset token hash verification failed.');
+      }
+
+      const resetUrl = `${env.APP_BASE_URL.replace(/\/+$/, '')}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      try {
+        const sendResult = await mailTransport.send({
+          to: record.user.email,
+          subject: 'Reset your Veyonix password',
+          text: [
+            `Hello ${record.user.firstName},`,
+            '',
+            'Use the single-use link below to reset your Veyonix password:',
+            resetUrl,
+            '',
+            'If you did not request a password reset, you can safely ignore this email.',
+          ].join('\n'),
+        });
+
+        await prisma.passwordReset.update({
+          where: { id: record.id },
+          data: {
+            deliveryStatus: 'SENT',
+            deliveryAttempts: { increment: 1 },
+            deliveredAt: new Date(),
+            lastError: null,
+          },
+        });
+        logger.info(
+          {
+            jobId: job.id,
+            passwordResetId: record.id,
+            userId: record.userId,
+            provider: sendResult.provider,
+            messageId: sendResult.messageId,
+          },
+          'Password reset email dispatched',
+        );
+        return {
+          sent: true,
+          provider: sendResult.provider,
+          messageId: sendResult.messageId,
+          passwordResetId: record.id,
+        };
+      } catch (err) {
+        const sanitizedError = sanitizeMailError(err);
+        await prisma.passwordReset
+          .update({
+            where: { id: record.id },
+            data: {
+              deliveryStatus: 'FAILED',
+              deliveryAttempts: { increment: 1 },
+              lastError: sanitizedError,
+            },
+          })
+          .catch(() => undefined);
+        if (err instanceof MailDeliveryError && !err.retryable) {
+          throw new UnrecoverableError(`Password reset delivery failed: ${sanitizedError}`);
+        }
+        throw new Error(`Password reset delivery failed: ${sanitizedError}`);
+      }
+    }
+
+    // Generic template emails validated via Zod and dispatched via configured mailTransport
+    const data = parseJobOrUnrecoverable(GenericEmailJobSchema, rawData, QueueNames.EMAIL);
     const sendResult = await mailTransport.send({
       to: data.to,
       subject: data.subject,
@@ -699,8 +1053,13 @@ export async function startWorkerRuntime(
     QueueNames.NOTIFICATIONS,
     env.WORKER_CONCURRENCY_NOTIFICATIONS,
     async (job) => {
+      const parsed = parseJobOrUnrecoverable(
+        NotificationJobSchema,
+        job.data,
+        QueueNames.NOTIFICATIONS,
+      );
       logger.info(
-        { jobId: job.id, organizationId: job.data.organizationId, channels: job.data.channels },
+        { jobId: job.id, organizationId: parsed.organizationId, channels: parsed.channels },
         'Notification dispatched',
       );
       return { dispatched: true };
@@ -708,24 +1067,46 @@ export async function startWorkerRuntime(
   );
 
   registerWorker<ReportJobData>(QueueNames.REPORTS, env.WORKER_CONCURRENCY_REPORTS, async (job) => {
+    const parsed = parseJobOrUnrecoverable(ReportJobSchema, job.data, QueueNames.REPORTS);
     logger.info(
-      { jobId: job.id, reportId: job.data.reportId, organizationId: job.data.organizationId },
+      { jobId: job.id, reportId: parsed.reportId, organizationId: parsed.organizationId },
       'Report generation completed',
     );
-    return { reportId: job.data.reportId, status: 'COMPLETED' };
+    return { reportId: parsed.reportId, status: 'COMPLETED' };
   });
 
   registerWorker<WebhookJobData>(
     QueueNames.WEBHOOKS,
     env.WORKER_CONCURRENCY_WEBHOOKS,
     async (job) => {
+      const parsed = parseJobOrUnrecoverable(WebhookJobSchema, job.data, QueueNames.WEBHOOKS);
       logger.info(
-        { jobId: job.id, webhookId: job.data.webhookId, event: job.data.event },
+        { jobId: job.id, webhookId: parsed.webhookId, event: parsed.event },
         'Webhook delivery processed',
       );
       return { delivered: true };
     },
   );
+
+  // T0K-REDIS-004: Register idempotent hourly BullMQ Job Scheduler for cleanup, partition provisioning & outbox recovery
+  if (maintenancePrisma) {
+    await cleanupQueue
+      .upsertJobScheduler(
+        'veyonix-periodic-cleanup',
+        { every: 3_600_000 },
+        {
+          name: 'scheduled-cleanup',
+          data: {
+            pruneDedupOlderThanDays: env.TELEMETRY_DEDUP_RETENTION_DAYS,
+            ensurePartitions: true,
+            sweepOutbox: true,
+          },
+        },
+      )
+      .catch((err) => {
+        logger.warn({ err }, 'Could not register periodic cleanup BullMQ job scheduler');
+      });
+  }
 
   let closed = false;
 

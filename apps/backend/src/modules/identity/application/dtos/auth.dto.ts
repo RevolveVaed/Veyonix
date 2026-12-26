@@ -19,8 +19,8 @@ export const RegisterUserSchema = z.object({
 export type RegisterUserDto = z.infer<typeof RegisterUserSchema>;
 
 export const LoginUserSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(128),
   organizationId: z.string().uuid().optional(),
   rememberMe: z.boolean().optional().default(false),
   deviceName: z.string().max(200).optional(),

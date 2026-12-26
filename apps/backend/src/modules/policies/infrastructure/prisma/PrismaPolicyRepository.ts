@@ -75,8 +75,8 @@ export class PrismaPolicyRepository {
     return this.prisma.policy.findFirst({
       where: { id, organizationId, deletedAt: null },
       include: {
-        versions: { orderBy: { versionNumber: 'desc' } },
-        assignments: { orderBy: { createdAt: 'desc' } },
+        versions: { orderBy: { versionNumber: 'desc' }, take: 50 },
+        assignments: { orderBy: { createdAt: 'desc' }, take: 200 },
       },
     });
   }
@@ -86,9 +86,10 @@ export class PrismaPolicyRepository {
       where: { organizationId, deletedAt: null },
       include: {
         versions: { orderBy: { versionNumber: 'desc' }, take: 1 },
-        assignments: { orderBy: { createdAt: 'desc' } },
+        assignments: { orderBy: { createdAt: 'desc' }, take: 200 },
       },
       orderBy: { createdAt: 'desc' },
+      take: 200,
     });
   }
 

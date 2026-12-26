@@ -78,7 +78,9 @@ function makeExistingActiveMembership(
   });
 }
 
-function makeValidDto(overrides: Partial<{ userId: string; organizationId: string; roleId?: string }> = {}) {
+function makeValidDto(
+  overrides: Partial<{ userId: string; organizationId: string; roleId?: string }> = {},
+) {
   return {
     userId: 'user-uuid-0002',
     organizationId: 'org-uuid-0001',
@@ -115,9 +117,7 @@ describe('InviteUserUseCase', () => {
     const org = makeActiveOrg();
     organizationRepository.findById.mockResolvedValue(org);
     membershipRepository.findByUserAndOrganization.mockResolvedValue(null);
-    membershipRepository.create.mockImplementation(
-      async (m: OrganizationMembershipEntity) => m,
-    );
+    membershipRepository.create.mockImplementation(async (m: OrganizationMembershipEntity) => m);
     membershipRepository.getRoles.mockResolvedValue([]);
 
     const dto = makeValidDto();
@@ -148,9 +148,7 @@ describe('InviteUserUseCase', () => {
   it('throws OrganizationNotFoundError when org does not exist', async () => {
     organizationRepository.findById.mockResolvedValue(null);
 
-    await expect(useCase.execute(makeValidDto(), ctx)).rejects.toThrow(
-      OrganizationNotFoundError,
-    );
+    await expect(useCase.execute(makeValidDto(), ctx)).rejects.toThrow(OrganizationNotFoundError);
     expect(membershipRepository.create).not.toHaveBeenCalled();
   });
 
@@ -173,9 +171,7 @@ describe('InviteUserUseCase', () => {
     const inactiveOrg = makeActiveOrg({ isActive: false });
     organizationRepository.findById.mockResolvedValue(inactiveOrg);
 
-    await expect(useCase.execute(makeValidDto(), ctx)).rejects.toThrow(
-      OrganizationInactiveError,
-    );
+    await expect(useCase.execute(makeValidDto(), ctx)).rejects.toThrow(OrganizationInactiveError);
     expect(membershipRepository.create).not.toHaveBeenCalled();
   });
 
@@ -212,22 +208,41 @@ describe('InviteUserUseCase', () => {
   });
 
   // -------------------------------------------------------------------------
-  it('does NOT throw when an existing membership is inactive (re-invite allowed)', async () => {
+  it('reactivates an existing inactive membership via update (no P2002 create collision)', async () => {
     const org = makeActiveOrg();
     organizationRepository.findById.mockResolvedValue(org);
 
-    // Existing membership is inactive — should be allowed through
+    // Existing membership is inactive — should reactivate in place rather than inserting a duplicate row
     const inactiveMembership = makeExistingActiveMembership({ isActive: false });
     membershipRepository.findByUserAndOrganization.mockResolvedValue(inactiveMembership);
-    membershipRepository.create.mockImplementation(
-      async (m: OrganizationMembershipEntity) => m,
-    );
+    membershipRepository.update.mockImplementation(async (m: OrganizationMembershipEntity) => m);
 
     const dto = makeValidDto();
     const { result } = await useCase.execute(dto, ctx);
 
     expect(result.isActive).toBe(true);
-    expect(membershipRepository.create).toHaveBeenCalledOnce();
+    expect(membershipRepository.update).toHaveBeenCalledOnce();
+    expect(membershipRepository.create).not.toHaveBeenCalled();
+  });
+
+  // -------------------------------------------------------------------------
+  it('T0K-BE-001: rejects non-SUPER_ADMIN direct userId membership injection', async () => {
+    const org = makeActiveOrg();
+    organizationRepository.findById.mockResolvedValue(org);
+    const nonSuperRoleRepo = {
+      isSuperAdmin: vi.fn().mockResolvedValue(false),
+    };
+    const guardedUseCase = new InviteUserUseCase({
+      organizationRepository,
+      membershipRepository,
+      auditLogger,
+      roleRepository: nonSuperRoleRepo as never,
+    });
+
+    await expect(guardedUseCase.execute(makeValidDto(), ctx)).rejects.toThrow(
+      'Direct membership creation by userId is restricted to platform SUPER_ADMIN',
+    );
+    expect(membershipRepository.create).not.toHaveBeenCalled();
   });
 
   // -------------------------------------------------------------------------
@@ -238,27 +253,20 @@ describe('InviteUserUseCase', () => {
     membershipRepository.findByUserAndOrganization.mockResolvedValue(null);
 
     let savedMembership!: OrganizationMembershipEntity;
-    membershipRepository.create.mockImplementation(
-      async (m: OrganizationMembershipEntity) => {
-        savedMembership = m;
-        return m;
-      },
-    );
+    membershipRepository.create.mockImplementation(async (m: OrganizationMembershipEntity) => {
+      savedMembership = m;
+      return m;
+    });
 
     // Simulate getRoles returning the assigned role after assignRole is called
-    membershipRepository.getRoles.mockResolvedValue([
-      { roleId, roleName: 'Admin' },
-    ]);
+    membershipRepository.getRoles.mockResolvedValue([{ roleId, roleName: 'Admin' }]);
 
     const dto = makeValidDto({ roleId });
     const { result } = await useCase.execute(dto, ctx);
 
     // assignRole was called with the saved membership id and the provided roleId
     expect(membershipRepository.assignRole).toHaveBeenCalledOnce();
-    expect(membershipRepository.assignRole).toHaveBeenCalledWith(
-      savedMembership.id,
-      roleId,
-    );
+    expect(membershipRepository.assignRole).toHaveBeenCalledWith(savedMembership.id, roleId);
 
     // Roles are reflected in the result DTO
     expect(result.roles).toHaveLength(1);
@@ -271,9 +279,7 @@ describe('InviteUserUseCase', () => {
     const org = makeActiveOrg();
     organizationRepository.findById.mockResolvedValue(org);
     membershipRepository.findByUserAndOrganization.mockResolvedValue(null);
-    membershipRepository.create.mockImplementation(
-      async (m: OrganizationMembershipEntity) => m,
-    );
+    membershipRepository.create.mockImplementation(async (m: OrganizationMembershipEntity) => m);
 
     await useCase.execute(makeValidDto(), ctx); // no roleId
 
@@ -288,12 +294,10 @@ describe('InviteUserUseCase', () => {
     membershipRepository.findByUserAndOrganization.mockResolvedValue(null);
 
     let createdId!: string;
-    membershipRepository.create.mockImplementation(
-      async (m: OrganizationMembershipEntity) => {
-        createdId = m.id;
-        return m;
-      },
-    );
+    membershipRepository.create.mockImplementation(async (m: OrganizationMembershipEntity) => {
+      createdId = m.id;
+      return m;
+    });
 
     const dto = makeValidDto();
     const { event } = await useCase.execute(dto, ctx);

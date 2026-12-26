@@ -5,6 +5,7 @@ import type { FastifyInstance } from 'fastify';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { createApp } from '@/app';
 import { withOrgContext } from '@/bootstrap/prisma';
+import { getE2eAdminPrisma } from '../../helpers/test-db-guard';
 import {
   authenticateAgentWithEd25519,
   generateTestEd25519Identity,
@@ -71,6 +72,7 @@ describe('Tier 0G — Adversarial Security Audit & Release Candidate Qualificati
   const nextIp = (): string => `10.95.0.${ipCounter++}`;
 
   async function ensureRole(name: string, perms: string[], priority: number): Promise<string> {
+    const adminPrisma = getE2eAdminPrisma();
     let role = await prisma.role.findFirst({ where: { name, organizationId: null } });
     if (!role) {
       role = await prisma.role.create({
@@ -78,12 +80,12 @@ describe('Tier 0G — Adversarial Security Audit & Release Candidate Qualificati
       });
     }
     for (const key of perms) {
-      const p = await prisma.permission.upsert({
+      const p = await adminPrisma.permission.upsert({
         where: { key },
         update: {},
         create: { key, description: key },
       });
-      await prisma.rolePermission.upsert({
+      await adminPrisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: role.id, permissionId: p.id } },
         update: {},
         create: { roleId: role.id, permissionId: p.id },

@@ -9,7 +9,7 @@ import { Queue } from 'bullmq';
 
 import { createApp } from '@/app';
 import { createPrismaClient } from '@/bootstrap/prisma';
-import { buildBullMqConnection } from '@/queues';
+import { buildBullMqConnection, getBullMqPrefix } from '@/queues';
 import { QueueNames } from '@config/queues';
 import { startWorkerRuntime } from '@/workers/worker-runtime';
 import { getActiveTraceContext } from '@/telemetry/otel';
@@ -153,8 +153,9 @@ describe('Phase 3 — Standalone BullMQ Worker Runtime & Observability (OTel + P
     });
 
     const connection = buildBullMqConnection();
-    const testCleanupQueue = new Queue(QueueNames.CLEANUP, { connection });
-    const testPolicySyncQueue = new Queue(QueueNames.POLICY_SYNC, { connection });
+    const prefix = getBullMqPrefix();
+    const testCleanupQueue = new Queue(QueueNames.CLEANUP, { connection, prefix });
+    const testPolicySyncQueue = new Queue(QueueNames.POLICY_SYNC, { connection, prefix });
     const workerRuntime = await startWorkerRuntime();
     try {
       await testCleanupQueue.add('expire-commands-test', { pruneDedupOlderThanDays: 45 });

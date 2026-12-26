@@ -106,6 +106,92 @@ const queueMap: Record<QueueName, Queue> = {
  *     payload: { email: user.email, role: user.role },
  *   });
  */
+/**
+ * Sanitizes BullMQ v5 custom jobId values (BullMQ v5 forbids `:` in custom jobId — T0K-REDIS-001).
+ */
+export function buildSafeBullMqJobId(type: string, aggregateId: string, suffix?: string): string {
+  const safeType = type.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const safeAgg = aggregateId.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const safeSuffix = (suffix ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).replace(
+    /[^a-zA-Z0-9_-]/g,
+    '-',
+  );
+  return `${safeType}-${safeAgg}-${safeSuffix}`;
+}
+
+/**
+ * Translates a typed `DomainEvent` into the exact queue DTO expected by the target
+ * BullMQ worker (prevents poison-pill schema mismatches — T0K-REDIS-001).
+ */
+export function adaptDomainEventForQueue<T>(
+  queueName: QueueName,
+  event: DomainEvent<T>,
+): Record<string, unknown> | null {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  switch (queueName) {
+    case 'notifications':
+      return {
+        userId: typeof payload['userId'] === 'string' ? payload['userId'] : event.aggregateId,
+        organizationId: event.organizationId ?? '',
+        title: typeof payload['type'] === 'string' ? payload['type'] : event.type,
+        body:
+          typeof payload['message'] === 'string'
+            ? payload['message']
+            : `Domain event ${event.type} occurred.`,
+        channels: ['in-app'],
+        metadata: {
+          eventType: event.type,
+          aggregateId: event.aggregateId,
+          occurredAt: event.occurredAt,
+          ...(typeof payload['severity'] === 'string' ? { severity: payload['severity'] } : {}),
+          ...(typeof payload['deviceId'] === 'string' ? { deviceId: payload['deviceId'] } : {}),
+        },
+      };
+    case 'analytics': {
+      const deviceId =
+        typeof payload['deviceId'] === 'string' ? payload['deviceId'] : event.aggregateId;
+      return {
+        type: 'BEHAVIOR_EVENT',
+        deviceId,
+        payload: {
+          eventType: event.type,
+          organizationId: event.organizationId ?? null,
+          occurredAt: event.occurredAt,
+          ...payload,
+        },
+      };
+    }
+    case 'policy-sync':
+      if (!event.organizationId || typeof payload['deviceId'] !== 'string') {
+        return null;
+      }
+      return {
+        organizationId: event.organizationId,
+        deviceId: payload['deviceId'],
+        policyIds: Array.isArray(payload['policyIds']) ? payload['policyIds'] : [],
+        reason: 'POLICY_UPDATED',
+      };
+    case 'agent':
+      if (
+        !event.organizationId ||
+        typeof payload['deviceId'] !== 'string' ||
+        typeof payload['commandId'] !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        organizationId: event.organizationId,
+        deviceId: payload['deviceId'],
+        commandId: payload['commandId'],
+        type: typeof payload['type'] === 'string' ? payload['type'] : 'REFRESH_POLICY',
+        payload: payload['payload'] ?? {},
+      };
+    case 'email':
+      // Security-sensitive emails MUST use dedicated DEF-018 dispatchers (never generic event-bus payloads)
+      return null;
+  }
+}
+
 export async function publishEvent<T>(
   type: DomainEventType,
   options: {
@@ -114,7 +200,7 @@ export async function publishEvent<T>(
     payload: T;
     metadata?: Record<string, unknown>;
   },
-): Promise<void> {
+): Promise<{ queued: number; failed: number }> {
   const event: DomainEvent<T> = {
     type,
     occurredAt: new Date().toISOString(),
@@ -125,12 +211,33 @@ export async function publishEvent<T>(
   };
 
   const routes = eventRoutes[type] ?? [];
+  const tasks: Array<{ queueName: QueueName; promise: Promise<unknown> }> = [];
 
-  await Promise.allSettled(
-    routes.map((queueName) =>
-      queueMap[queueName].add(type, event, {
-        jobId: `${type}:${options.aggregateId}:${Date.now()}`,
+  for (const queueName of routes) {
+    const adapted = adaptDomainEventForQueue(queueName, event);
+    if (!adapted) continue;
+    tasks.push({
+      queueName,
+      promise: queueMap[queueName].add(type, adapted, {
+        jobId: buildSafeBullMqJobId(type, options.aggregateId),
       }),
-    ),
-  );
+    });
+  }
+
+  const results = await Promise.allSettled(tasks.map((t) => t.promise));
+  let queued = 0;
+  let failed = 0;
+  results.forEach((res, idx) => {
+    if (res.status === 'fulfilled') {
+      queued += 1;
+    } else {
+      failed += 1;
+      const qName = tasks[idx]?.queueName ?? 'unknown';
+      const errMsg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      process.stderr.write(
+        `[event-bus] Failed to enqueue domain event '${type}' onto '${qName}': ${errMsg}\n`,
+      );
+    }
+  });
+  return { queued, failed };
 }

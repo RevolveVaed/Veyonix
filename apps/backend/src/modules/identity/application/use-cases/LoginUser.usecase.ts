@@ -39,6 +39,10 @@ export interface LoginUserDeps {
   };
 }
 
+// Precomputed Argon2id dummy hash used to equalize login latency when email does not exist (T0K-BE-015)
+const DUMMY_PASSWORD_HASH =
+  '$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$1n6pG1v4N7xL6a9c8b5e3f2d0a1c4b6e8f0a2c4d6e8';
+
 export class LoginUserUseCase {
   constructor(private readonly deps: LoginUserDeps) {}
 
@@ -52,13 +56,15 @@ export class LoginUserUseCase {
     const user = await this.deps.userRepository.findByNormalizedEmail(normalizedEmail.value);
 
     if (!user) {
+      // Mitigate email-existence timing oracle by performing dummy password verification
+      await this.deps.passwordHasher.verify(dto.password, DUMMY_PASSWORD_HASH).catch(() => false);
       await this.deps.auditLogger.log({
         action: 'LOGIN_FAILED',
         source: 'WEB',
         severity: 'WARNING',
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress,
-        details: { email: dto.email, reason: 'USER_NOT_FOUND' },
+        details: { reason: 'USER_NOT_FOUND' },
       });
       throw new InvalidCredentialsError();
     }
@@ -123,6 +129,14 @@ export class LoginUserUseCase {
       }
       if (membership?.organizationId) {
         orgId = membership.organizationId;
+      } else {
+        // T0K-BE-007: Reject login for non-SUPER_ADMIN users with zero active organization memberships
+        const isSuperAdmin = this.deps.roleRepository.isSuperAdmin
+          ? await this.deps.roleRepository.isSuperAdmin(user.id)
+          : false;
+        if (!isSuperAdmin) {
+          throw new AccountInactiveError();
+        }
       }
     }
 

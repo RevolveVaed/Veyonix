@@ -35,32 +35,43 @@ export class IdentityUsersController {
       return;
     }
 
-    const permissions = request.user.organizationId
-      ? await this.deps.roleRepository.getPermissionsForUser(user.id, request.user.organizationId)
-      : [];
-
     const orgId = request.user.organizationId;
-    const { scopeSummary, assignedDevices } = orgId
+    const { scopeSummary, assignedDevices, permissions } = orgId
       ? await withOrgContextForOrg(this.deps.prisma, orgId, async () => {
           const summary = await this.deps.hierarchicalAuth.getUserScopeSummary(user.id, orgId);
-          const assignments = await this.deps.prisma.deviceAssignment.findMany({
-            where: { organizationId: orgId, userId: user.id, removedAt: null },
-            include: {
-              device: {
-                select: {
-                  id: true,
-                  hostname: true,
-                  os: true,
-                  status: true,
-                  agentVersion: true,
-                  lastSeenAt: true,
+          // T0K-BE-007 & T0K-DB-010: Only return active, non-deleted assigned devices when membership is active
+          const assignments = summary.membershipActive
+            ? await this.deps.prisma.deviceAssignment.findMany({
+                where: {
+                  organizationId: orgId,
+                  userId: user.id,
+                  removedAt: null,
+                  device: { deletedAt: null },
                 },
-              },
-            },
-            take: 20,
-          });
+                include: {
+                  device: {
+                    select: {
+                      id: true,
+                      hostname: true,
+                      os: true,
+                      status: true,
+                      agentVersion: true,
+                      lastSeenAt: true,
+                    },
+                  },
+                },
+                take: 20,
+              })
+            : [];
+          // T0K-BE-018 / T0K-FE-008: Derive effective org permissions directly from HierarchicalAuthorizationService
+          const effectivePermissions = summary.isSuperAdmin
+            ? ['*.*']
+            : summary.membershipActive
+              ? summary.orgPermissions
+              : [];
           return {
             scopeSummary: summary,
+            permissions: effectivePermissions,
             assignedDevices: assignments.map((a) => ({
               id: a.device.id,
               hostname: a.device.hostname,
@@ -71,7 +82,7 @@ export class IdentityUsersController {
             })),
           };
         })
-      : { scopeSummary: null, assignedDevices: [] };
+      : { scopeSummary: null, assignedDevices: [], permissions: [] };
 
     await reply.status(200).send({
       success: true,

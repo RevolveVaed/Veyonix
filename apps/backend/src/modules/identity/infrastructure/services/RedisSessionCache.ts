@@ -13,13 +13,34 @@ import { env } from '@config/index';
  * 3. Scopes cached permissions strictly by `(userId, organizationId)` to prevent
  *    cross-organization permission leakage.
  */
-export class RedisSessionCache {
-  private readonly keyPrefix = 'session:';
-  private readonly userSessionsPrefix = 'user:sessions:';
-  private readonly permKeyPrefix = 'permissions:';
-  private readonly revokedDevicePrefix = 'revoked:device:';
+/**
+ * Lua script to add a session ID to `user:sessions:{userId}` and ONLY extend
+ * (never shrink!) the Set TTL so a shorter login session never truncates an
+ * earlier longer `rememberMe` session tracking TTL (T0K-REDIS-008).
+ */
+const TRACK_USER_SESSION_LUA = `
+redis.call('SADD', KEYS[1], ARGV[1])
+local currentTtl = redis.call('TTL', KEYS[1])
+local requestedTtl = tonumber(ARGV[2])
+if currentTtl < 0 or currentTtl < requestedTtl then
+  redis.call('EXPIRE', KEYS[1], requestedTtl)
+end
+return 1
+`;
 
-  constructor(private readonly redis: Redis) {}
+export class RedisSessionCache {
+  private readonly keyPrefix: string;
+  private readonly userSessionsPrefix: string;
+  private readonly permKeyPrefix: string;
+  private readonly revokedDevicePrefix: string;
+
+  constructor(private readonly redis: Redis) {
+    const ns = env.REDIS_KEY_PREFIX;
+    this.keyPrefix = `${ns}session:`;
+    this.userSessionsPrefix = `${ns}user:sessions:`;
+    this.permKeyPrefix = `${ns}permissions:`;
+    this.revokedDevicePrefix = `${ns}revoked:device:`;
+  }
 
   private sessionKey(sessionId: string): string {
     return `${this.keyPrefix}${sessionId}`;
@@ -39,14 +60,14 @@ export class RedisSessionCache {
 
   async setSessionValid(sessionId: string, userId: string, ttlSeconds: number): Promise<void> {
     try {
-      const pipeline = this.redis.pipeline();
-      pipeline.setex(this.sessionKey(sessionId), ttlSeconds, userId);
-      pipeline.sadd(this.userSessionsKey(userId), sessionId);
-      pipeline.expire(this.userSessionsKey(userId), ttlSeconds);
-      const results = await pipeline.exec();
-      if (!results || results.some(([err]) => err !== null)) {
-        throw new Error('Redis pipeline failed while persisting session');
-      }
+      await this.redis.setex(this.sessionKey(sessionId), ttlSeconds, userId);
+      await this.redis.eval(
+        TRACK_USER_SESSION_LUA,
+        1,
+        this.userSessionsKey(userId),
+        sessionId,
+        String(ttlSeconds),
+      );
     } catch {
       throw new ServiceUnavailableError('Session store is temporarily unavailable.');
     }

@@ -4,6 +4,7 @@ import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { createApp } from '@/app';
+import { getE2eAdminPrisma } from '../../helpers/test-db-guard';
 import {
   authenticateAgentWithEd25519,
   generateTestEd25519Identity,
@@ -39,10 +40,11 @@ describe('Phase 4 & 5 — Canonical Agent v1 Ed25519 Protocol, Durable C2, Parti
     baseUrl = address;
     wsUrl = address.replace(/^http/, 'ws');
 
-    // Seed permissions & ORG_ADMIN role
+    // Seed permissions & ORG_ADMIN role (using owner-role fixture client; veyonix_runtime has catalog DML revoked under T0K-DB-004)
+    const adminPrisma = getE2eAdminPrisma();
     const permIds: string[] = [];
     for (const key of PERMS) {
-      const p = await prisma.permission.upsert({
+      const p = await adminPrisma.permission.upsert({
         where: { key },
         update: {},
         create: { key, description: key },
@@ -59,7 +61,7 @@ describe('Phase 4 & 5 — Canonical Agent v1 Ed25519 Protocol, Durable C2, Parti
       });
     }
     for (const permissionId of permIds) {
-      await prisma.rolePermission.upsert({
+      await adminPrisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: orgAdminRole.id, permissionId } },
         update: {},
         create: { roleId: orgAdminRole.id, permissionId },

@@ -35,6 +35,17 @@ export class InviteUserUseCase {
     dto: InviteUserDto,
     ctx: InviteUserContext,
   ): Promise<{ result: MembershipResultDto; event: UserJoinedOrganizationEvent }> {
+    // 0. T0K-BE-001 (P0): Prevent cross-tenant unconsented membership injection by non-SUPER_ADMIN actors.
+    //    Adding an existing userId directly without invitation acceptance is restricted to platform SUPER_ADMIN.
+    if (this.deps.roleRepository?.isSuperAdmin) {
+      const actorIsSuperAdmin = await this.deps.roleRepository.isSuperAdmin(ctx.actorId);
+      if (!actorIsSuperAdmin) {
+        throw new InsufficientPermissionsError(
+          'Direct membership creation by userId is restricted to platform SUPER_ADMIN. Use organization invitations instead.',
+        );
+      }
+    }
+
     // 1. Validate organization exists and is active
     const org = await this.deps.organizationRepository.findById(dto.organizationId);
     if (!org) throw new OrganizationNotFoundError(dto.organizationId);
@@ -82,12 +93,18 @@ export class InviteUserUseCase {
       }
     }
 
-    // 4. Create the membership
-    const membership = OrganizationMembershipEntity.create({
-      userId: dto.userId,
-      organizationId: dto.organizationId,
-    });
-    const saved = await this.deps.membershipRepository.create(membership);
+    // 4. Create or reactivate the membership (avoids P2002 collision on previously deactivated members)
+    let saved: OrganizationMembershipEntity;
+    if (existing && !existing.isActive) {
+      existing.activate();
+      saved = await this.deps.membershipRepository.update(existing);
+    } else {
+      const membership = OrganizationMembershipEntity.create({
+        userId: dto.userId,
+        organizationId: dto.organizationId,
+      });
+      saved = await this.deps.membershipRepository.create(membership);
+    }
 
     // 5. Assign initial role if provided
     if (dto.roleId) {

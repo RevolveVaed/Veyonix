@@ -337,25 +337,28 @@ export async function withOrgContext<T>(
   }
 
   const raw = unwrapPrismaClient(prisma);
-  return raw.$transaction(async (tx) => {
-    await tx.$executeRaw`
-      SELECT
-        set_config('app.scope_mode', 'ORG', true),
-        set_config('app.tenant_id', ${context.tenantId}, true),
-        set_config('app.organization_id', ${context.organizationId}, true),
-        set_config('app.device_id', '', true),
-        set_config('app.tenant_admin_authorized', 'false', true)
-    `;
-    return rlsTxStorage.run(
-      {
-        tx,
-        scopeMode: 'ORG',
-        tenantId: context.tenantId,
-        organizationId: context.organizationId,
-      },
-      () => fn(tx),
-    );
-  });
+  return raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`
+        SELECT
+          set_config('app.scope_mode', 'ORG', true),
+          set_config('app.tenant_id', ${context.tenantId}, true),
+          set_config('app.organization_id', ${context.organizationId}, true),
+          set_config('app.device_id', '', true),
+          set_config('app.tenant_admin_authorized', 'false', true)
+      `;
+      return rlsTxStorage.run(
+        {
+          tx,
+          scopeMode: 'ORG',
+          tenantId: context.tenantId,
+          organizationId: context.organizationId,
+        },
+        () => fn(tx),
+      );
+    },
+    { maxWait: 5_000, timeout: 15_000 },
+  );
 }
 
 /**
@@ -404,24 +407,27 @@ export async function withTenantAdminContext<T>(
   }
 
   const raw = unwrapPrismaClient(prisma);
-  return raw.$transaction(async (tx) => {
-    await tx.$executeRaw`
-      SELECT
-        set_config('app.scope_mode', 'TENANT_ADMIN', true),
-        set_config('app.tenant_id', ${context.tenantId}, true),
-        set_config('app.organization_id', '', true),
-        set_config('app.device_id', '', true),
-        set_config('app.tenant_admin_authorized', 'true', true)
-    `;
-    return rlsTxStorage.run(
-      {
-        tx,
-        scopeMode: 'TENANT_ADMIN',
-        tenantId: context.tenantId,
-      },
-      () => fn(tx),
-    );
-  });
+  return raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`
+        SELECT
+          set_config('app.scope_mode', 'TENANT_ADMIN', true),
+          set_config('app.tenant_id', ${context.tenantId}, true),
+          set_config('app.organization_id', '', true),
+          set_config('app.device_id', '', true),
+          set_config('app.tenant_admin_authorized', 'true', true)
+      `;
+      return rlsTxStorage.run(
+        {
+          tx,
+          scopeMode: 'TENANT_ADMIN',
+          tenantId: context.tenantId,
+        },
+        () => fn(tx),
+      );
+    },
+    { maxWait: 5_000, timeout: 15_000 },
+  );
 }
 
 /**
@@ -459,26 +465,29 @@ export async function withDeviceContext<T>(
   }
 
   const raw = unwrapPrismaClient(prisma);
-  return raw.$transaction(async (tx) => {
-    await tx.$executeRaw`
-      SELECT
-        set_config('app.scope_mode', 'DEVICE', true),
-        set_config('app.tenant_id', ${context.tenantId}, true),
-        set_config('app.organization_id', ${context.organizationId}, true),
-        set_config('app.device_id', ${context.deviceId}, true),
-        set_config('app.tenant_admin_authorized', 'false', true)
-    `;
-    return rlsTxStorage.run(
-      {
-        tx,
-        scopeMode: 'DEVICE',
-        tenantId: context.tenantId,
-        organizationId: context.organizationId,
-        deviceId: context.deviceId,
-      },
-      () => fn(tx),
-    );
-  });
+  return raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`
+        SELECT
+          set_config('app.scope_mode', 'DEVICE', true),
+          set_config('app.tenant_id', ${context.tenantId}, true),
+          set_config('app.organization_id', ${context.organizationId}, true),
+          set_config('app.device_id', ${context.deviceId}, true),
+          set_config('app.tenant_admin_authorized', 'false', true)
+      `;
+      return rlsTxStorage.run(
+        {
+          tx,
+          scopeMode: 'DEVICE',
+          tenantId: context.tenantId,
+          organizationId: context.organizationId,
+          deviceId: context.deviceId,
+        },
+        () => fn(tx),
+      );
+    },
+    { maxWait: 5_000, timeout: 15_000 },
+  );
 }
 
 /**
@@ -575,13 +584,16 @@ export async function runCleanupExpiredRecords(
   }
   const batchLimit = options.batchLimit ?? 10_000;
   const raw = unwrapPrismaClient(prisma);
-  const rows = await raw.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT set_config('app.maintenance_authorized', 'true', true)`;
-    return tx.$queryRaw<Array<{ expiredCommands: bigint; prunedDedup: bigint }>>`
-      SELECT "expiredCommands", "prunedDedup"
-      FROM veyonix_cleanup_expired_records(${dedupCutoff}, ${batchLimit}::integer)
-    `;
-  });
+  const rows = await raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.maintenance_authorized', 'true', true)`;
+      return tx.$queryRaw<Array<{ expiredCommands: bigint; prunedDedup: bigint }>>`
+        SELECT "expiredCommands", "prunedDedup"
+        FROM veyonix_cleanup_expired_records(${dedupCutoff}, ${batchLimit}::integer)
+      `;
+    },
+    { maxWait: 10_000, timeout: 60_000 },
+  );
   const row = rows[0];
   return {
     expiredCommands: Number(row?.expiredCommands ?? 0),
@@ -615,24 +627,27 @@ export async function runDropExpiredTelemetryPartition(
   const defaultRetentionDays = options.defaultRetentionDays ?? 90;
   const dryRun = options.dryRun ?? true;
   const raw = unwrapPrismaClient(prisma);
-  const rows = await raw.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT set_config('app.maintenance_authorized', 'true', true)`;
-    return tx.$queryRaw<
-      Array<{
-        partitionName: string;
-        action: string;
-        reason: string;
-        affectedOrgCount: bigint;
-      }>
-    >`
-      SELECT "partitionName", "action", "reason", "affectedOrgCount"
-      FROM veyonix_drop_expired_telemetry_partition(
-        ${partitionName},
-        ${defaultRetentionDays}::integer,
-        ${dryRun}::boolean
-      )
-    `;
-  });
+  const rows = await raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.maintenance_authorized', 'true', true)`;
+      return tx.$queryRaw<
+        Array<{
+          partitionName: string;
+          action: string;
+          reason: string;
+          affectedOrgCount: bigint;
+        }>
+      >`
+        SELECT "partitionName", "action", "reason", "affectedOrgCount"
+        FROM veyonix_drop_expired_telemetry_partition(
+          ${partitionName},
+          ${defaultRetentionDays}::integer,
+          ${dryRun}::boolean
+        )
+      `;
+    },
+    { maxWait: 10_000, timeout: 60_000 },
+  );
   const row = rows[0];
   return {
     partitionName: row?.partitionName ?? partitionName,
@@ -640,4 +655,38 @@ export async function runDropExpiredTelemetryPartition(
     reason: row?.reason ?? '',
     affectedOrgCount: Number(row?.affectedOrgCount ?? 0n),
   };
+}
+
+/**
+ * Controlled SECURITY DEFINER telemetry partition provisioning via `veyonix_maintenance`
+ * (T0K-DB-007). Ensures upcoming monthly partitions exist & are hardened before telemetry
+ * would otherwise fall into the non-droppable `_default` partition.
+ */
+export async function runEnsureTelemetryPartition(
+  prisma: PrismaClient,
+  parentTable: 'telemetry_host_metrics' | 'telemetry_activity_events',
+  year: number,
+  month: number,
+  options: { authorized: boolean } = { authorized: false },
+): Promise<string> {
+  if (!options.authorized) {
+    throw new ForbiddenError(
+      'Telemetry partition provisioning requires maintenance authorization.',
+    );
+  }
+  const raw = unwrapPrismaClient(prisma);
+  const rows = await raw.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.maintenance_authorized', 'true', true)`;
+      return tx.$queryRaw<Array<{ partitionName: string }>>`
+        SELECT veyonix_maintenance_ensure_telemetry_partition(
+          ${parentTable}::text,
+          ${year}::integer,
+          ${month}::integer
+        ) AS "partitionName"
+      `;
+    },
+    { maxWait: 10_000, timeout: 30_000 },
+  );
+  return rows[0]?.partitionName ?? '';
 }

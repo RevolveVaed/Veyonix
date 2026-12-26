@@ -19,6 +19,13 @@ export async function registerIdentityRoutes(
 ): Promise<void> {
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
   const authRateLimit = { rateLimit: securityConfig.rateLimit.auth };
+  // T0K-BE-013: Refresh tokens rotate every 15m; use a NAT-safe ceiling so school/enterprise NATs don't self-DoS
+  const refreshRateLimit = {
+    rateLimit: {
+      max: Math.max(securityConfig.rateLimit.auth.max, 60),
+      timeWindow: securityConfig.rateLimit.auth.timeWindow,
+    },
+  };
 
   // ── Auth Routes ─────────────────────────────────────────────────────────
   fastify.post(
@@ -64,7 +71,7 @@ export async function registerIdentityRoutes(
   fastify.post(
     '/api/v1/auth/refresh',
     {
-      config: authRateLimit,
+      config: refreshRateLimit,
       schema: {
         tags: ['Auth'],
         summary: 'Rotate refresh token and issue new access token',

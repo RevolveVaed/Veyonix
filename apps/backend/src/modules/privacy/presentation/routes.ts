@@ -9,6 +9,7 @@ import {
   createRequirePermission,
   type PermissionMiddlewareDeps,
 } from '@modules/identity/presentation/middlewares/requirePermission.middleware';
+import { createIdentityRateLimit } from '@shared/guards/identity-rate-limit.middleware';
 
 export interface PrivacyRoutesDeps {
   privacyController: PrivacyController;
@@ -23,6 +24,12 @@ export async function registerPrivacyRoutes(
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
   const requireOrgScope = createRequireOrgScope(deps.permissionMiddlewareDeps);
   const requirePermission = createRequirePermission(deps.permissionMiddlewareDeps);
+  const privacyMutationRateLimit = createIdentityRateLimit({
+    bucket: 'privacy-ops',
+    max: 30,
+    windowMs: 60_000,
+    keyResolver: (req) => `${req.user?.organizationId ?? 'no-org'}:${req.user?.id ?? req.ip}`,
+  });
 
   fastify.get(
     '/api/v1/organizations/:orgId/privacy/retention-policies',
@@ -63,6 +70,7 @@ export async function registerPrivacyRoutes(
         authenticate,
         requireOrgScope('orgId'),
         requirePermission('privacy.retention.manage', 'orgId'),
+        privacyMutationRateLimit,
       ],
       schema: { tags: ['Privacy'], summary: 'Dry-run or execute organization retention cleanup' },
     },
@@ -92,6 +100,7 @@ export async function registerPrivacyRoutes(
         authenticate,
         requireOrgScope('orgId'),
         requirePermission('privacy.export', 'orgId'),
+        privacyMutationRateLimit,
       ],
       schema: { tags: ['Privacy'], summary: 'Generate a scoped, sanitized privacy data export' },
     },
@@ -121,6 +130,7 @@ export async function registerPrivacyRoutes(
         authenticate,
         requireOrgScope('orgId'),
         requirePermission('privacy.erase', 'orgId'),
+        privacyMutationRateLimit,
       ],
       schema: {
         tags: ['Privacy'],

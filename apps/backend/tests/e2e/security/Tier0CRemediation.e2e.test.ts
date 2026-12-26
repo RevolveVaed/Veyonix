@@ -6,7 +6,7 @@ import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 
 import { createApp } from '@/app';
-import { buildBullMqConnection } from '@/queues';
+import { buildBullMqConnection, getBullMqPrefix } from '@/queues';
 import { QueueNames } from '@config/queues';
 import { redisConfig, redisUrl } from '@config/redis';
 import { startWorkerRuntime } from '@/workers/worker-runtime';
@@ -22,6 +22,7 @@ import {
   type PrismaClient,
 } from '@/generated/prisma/client';
 import { generateTestEd25519Identity, signChallenge } from '../../helpers/ed25519-agent';
+import { getE2eAdminPrisma } from '../../helpers/test-db-guard';
 
 interface CapturedEmail {
   data: string;
@@ -131,7 +132,10 @@ describe('Tier 0C Security Remediation E2E (DEF-018 & DEF-020)', () => {
       fromAddress: 'noreply@veyonix.local',
     });
 
-    const emailQueue = new Queue(QueueNames.EMAIL, { connection: buildBullMqConnection() });
+    const emailQueue = new Queue(QueueNames.EMAIL, {
+      connection: buildBullMqConnection(),
+      prefix: getBullMqPrefix(),
+    });
     const workerRuntime = await startWorkerRuntime(undefined, {
       mailTransport: smtpTransport,
       closeQueues: false,
@@ -245,7 +249,10 @@ describe('Tier 0C Security Remediation E2E (DEF-018 & DEF-020)', () => {
       mailTransport: new UnconfiguredMailTransport('No SMTP configured'),
       closeQueues: false,
     });
-    const failQueue = new Queue(QueueNames.EMAIL, { connection: buildBullMqConnection() });
+    const failQueue = new Queue(QueueNames.EMAIL, {
+      connection: buildBullMqConnection(),
+      prefix: getBullMqPrefix(),
+    });
     try {
       const failEmail = `t0c-fail-${crypto.randomUUID()}@example.com`;
       const regFail = await app.inject({
@@ -297,13 +304,14 @@ describe('Tier 0C Security Remediation E2E (DEF-018 & DEF-020)', () => {
         data: { name: 'ORG_ADMIN', isSystem: true, isDefault: false, priority: 800 },
       });
     }
+    const adminPrisma = getE2eAdminPrisma();
     for (const key of requiredPerms) {
-      const p = await prisma.permission.upsert({
+      const p = await adminPrisma.permission.upsert({
         where: { key },
         update: {},
         create: { key, description: key },
       });
-      await prisma.rolePermission.upsert({
+      await adminPrisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: orgAdminRole.id, permissionId: p.id } },
         update: {},
         create: { roleId: orgAdminRole.id, permissionId: p.id },

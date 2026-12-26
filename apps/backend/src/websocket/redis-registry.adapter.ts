@@ -29,9 +29,12 @@ return 0
 `;
 
 /**
- * Lua compare-and-EXPIRE script (IRA-007) ensuring a stale node's periodic
+ * Lua compare-and-EXPIRE script (IRA-007 & T0K-REDIS-007) ensuring a stale node's periodic
  * liveness refresh NEVER overwrites a newer reconnected node's Redis routing key.
- * Returns 1 if the caller still owns the key and TTL was refreshed, 0 otherwise.
+ * Returns:
+ *   1  = caller owns key and TTL was refreshed
+ *   0  = key is missing (e.g., Redis restarted/evicted — caller may verify DB ACTIVE & re-register)
+ *  -1  = key is owned by a different node or newer connectionId (caller MUST disconnect)
  */
 const REFRESH_IF_OWNER_LUA = `
 local current = redis.call('GET', KEYS[1])
@@ -39,9 +42,10 @@ if not current then
   return 0
 end
 if current == ARGV[1] then
-  return redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+  return 1
 end
-return 0
+return -1
 `;
 
 export interface AgentConnectionRecord {
@@ -117,21 +121,36 @@ export class RedisConnectionRegistry implements ConnectionRegistry {
    * for `(orgId, nodeAddress, connectionId)`. Returns `false` if ownership has
    * moved to another node or newer connection (never overwrites).
    */
+  async refreshAgentStatus(
+    deviceId: string,
+    orgId: string,
+    nodeAddress: string,
+    connectionId: string,
+  ): Promise<'refreshed' | 'missing' | 'superseded'> {
+    const expectedValue = serializeConnectionRecord(orgId, nodeAddress, connectionId);
+    const result = Number(
+      await this.redis.eval(
+        REFRESH_IF_OWNER_LUA,
+        1,
+        this.deviceKey(deviceId),
+        expectedValue,
+        String(this.ttlSeconds),
+      ),
+    );
+    if (result === 1) return 'refreshed';
+    if (result === 0) return 'missing';
+    return 'superseded';
+  }
+
   async refreshAgent(
     deviceId: string,
     orgId: string,
     nodeAddress: string,
     connectionId: string,
   ): Promise<boolean> {
-    const expectedValue = serializeConnectionRecord(orgId, nodeAddress, connectionId);
-    const refreshed = await this.redis.eval(
-      REFRESH_IF_OWNER_LUA,
-      1,
-      this.deviceKey(deviceId),
-      expectedValue,
-      String(this.ttlSeconds),
+    return (
+      (await this.refreshAgentStatus(deviceId, orgId, nodeAddress, connectionId)) === 'refreshed'
     );
-    return Number(refreshed) === 1;
   }
 
   async unregisterAgent(deviceId: string): Promise<void> {

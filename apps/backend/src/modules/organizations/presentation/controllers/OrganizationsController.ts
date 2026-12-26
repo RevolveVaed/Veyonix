@@ -1,7 +1,12 @@
 import { classifyDeviceHeartbeat } from '@config/agent';
 import { withOrgContextForOrg } from '@/bootstrap/prisma';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import type { PrismaClient, RbacAssignmentEffect, RbacScopeType } from '@/generated/prisma/client';
+import {
+  IdentityAuditAction,
+  type PrismaClient,
+  type RbacAssignmentEffect,
+  type RbacScopeType,
+} from '@/generated/prisma/client';
 import { z } from 'zod';
 import {
   CreateOrganizationSchema,
@@ -21,6 +26,7 @@ import type { ListOrganizationMembersUseCase } from '../../application/use-cases
 import type { IRoleRepository } from '../../../identity/domain/repositories/IRoleRepository';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import type { HierarchicalAuthorizationService } from '../../../identity/application/services/HierarchicalAuthorizationService';
+import type { RedisSessionCache } from '../../../identity/infrastructure/services/RedisSessionCache';
 
 const OrgIdParamSchema = z.object({ id: z.string().uuid() });
 const ScopedAssignmentParamSchema = z.object({
@@ -49,7 +55,7 @@ const RevokeScopedRoleBodySchema = z.object({
 });
 const AuditLogQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
-  action: z.string().max(64).optional(),
+  action: z.enum(IdentityAuditAction).optional(),
 });
 
 export interface OrganizationsControllerDeps {
@@ -57,6 +63,7 @@ export interface OrganizationsControllerDeps {
   roleRepository: IRoleRepository;
   auditLogger: IAuditLogger;
   hierarchicalAuth: HierarchicalAuthorizationService;
+  sessionCache?: RedisSessionCache;
   createOrganizationUseCase: CreateOrganizationUseCase;
   updateOrganizationUseCase: UpdateOrganizationUseCase;
   inviteUserUseCase: InviteUserUseCase;
@@ -86,12 +93,22 @@ export class OrganizationsController {
       ? await this.deps.roleRepository.isSuperAdmin(request.user.id)
       : false;
     if (!isSuperAdmin) {
-      const callerOrg = request.user.organizationId
-        ? await this.deps.prisma.organization.findFirst({
-            where: { id: request.user.organizationId, deletedAt: null },
-            select: { tenantId: true },
-          })
-        : null;
+      if (!request.user.organizationId) {
+        throw new InsufficientPermissionsError(
+          'An active organization context is required to create an organization.',
+        );
+      }
+      // T0K-BE-005: Require ORGANIZATION-level organizations.manage (never allow SITE/GROUP/DEVICE scoped grants to spawn orgs)
+      await withOrgContextForOrg(this.deps.prisma, request.user.organizationId, () =>
+        this.deps.hierarchicalAuth.assertAccess(request.user!.id, 'organizations.manage', {
+          type: 'ORGANIZATION',
+          organizationId: request.user!.organizationId,
+        }),
+      );
+      const callerOrg = await this.deps.prisma.organization.findFirst({
+        where: { id: request.user.organizationId, deletedAt: null },
+        select: { tenantId: true },
+      });
       if (!callerOrg || callerOrg.tenantId !== dto.tenantId) {
         throw new InsufficientPermissionsError(
           'You cannot create an organization inside another tenant.',
@@ -169,6 +186,17 @@ export class OrganizationsController {
         .status(401)
         .send({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' } });
       return;
+    }
+
+    // T0K-BE-001 (P0): Restrict direct userId membership creation strictly to platform SUPER_ADMIN
+    // to prevent cross-tenant unconsented membership injection & subsequent PII exfiltration.
+    const isSuperAdmin = this.deps.roleRepository.isSuperAdmin
+      ? await this.deps.roleRepository.isSuperAdmin(request.user.id)
+      : false;
+    if (!isSuperAdmin) {
+      throw new InsufficientPermissionsError(
+        'Direct membership creation by userId is restricted to platform SUPER_ADMIN. Use organization invitations instead.',
+      );
     }
 
     const dto = InviteUserSchema.parse(request.body);
@@ -280,19 +308,46 @@ export class OrganizationsController {
               agentVersion: true,
               lastPolicyHash: true,
               lastSeenAt: true,
-              site: { select: { name: true } },
+              site: { select: { name: true, deletedAt: true } },
             },
+            orderBy: { createdAt: 'desc' },
+            take: 2000,
           });
 
       const since24h = new Date(Date.now() - 86_400_000);
+      const ingestPruneFloor = new Date(since24h.getTime() - 86_400_000);
       const allowedDeviceIds = orgDevices.map((d) => d.id);
       const isOrgScoped = scopeFilter.unrestricted;
-      const orgAuditAllowed = isOrgScoped
-        ? { allowed: true }
-        : await this.deps.hierarchicalAuth.canAccess(request.user!.id, 'audit.read', {
-            type: 'ORGANIZATION',
-            organizationId: orgId,
-          });
+
+      // T0K-BE-002: ALWAYS enforce audit.read permission explicitly (never derive audit access from devices.read!)
+      const orgAuditAllowed = await this.deps.hierarchicalAuth.canAccess(
+        request.user!.id,
+        'audit.read',
+        {
+          type: 'ORGANIZATION',
+          organizationId: orgId,
+        },
+      );
+      let auditAllowedDeviceIds: string[] = [];
+      let canReadScopedAudit = false;
+      if (!orgAuditAllowed.allowed) {
+        const auditScopeFilter = await this.deps.hierarchicalAuth.buildDeviceScopeFilter(
+          request.user!.id,
+          orgId,
+          'audit.read',
+        );
+        if (!auditScopeFilter.impossible) {
+          canReadScopedAudit = true;
+          auditAllowedDeviceIds = (
+            await this.deps.prisma.device.findMany({
+              where: auditScopeFilter.where,
+              select: { id: true },
+              take: 2000,
+            })
+          ).map((d) => d.id);
+        }
+      }
+
       const visibleSiteIds = isOrgScoped
         ? null
         : Array.from(
@@ -307,38 +362,48 @@ export class OrganizationsController {
                 orderBy: { createdAt: 'desc' },
                 take: 15,
               })
-            : this.deps.prisma.auditLog.findMany({
-                where: {
-                  organizationId: orgId,
-                  OR: [
-                    { actorId: request.user!.id },
-                    ...(allowedDeviceIds.length > 0
-                      ? [{ targetId: { in: allowedDeviceIds } }]
-                      : []),
-                  ],
-                },
-                orderBy: { createdAt: 'desc' },
-                take: 15,
-              }),
+            : canReadScopedAudit
+              ? this.deps.prisma.auditLog.findMany({
+                  where: {
+                    organizationId: orgId,
+                    OR: [
+                      { actorId: request.user!.id },
+                      ...(auditAllowedDeviceIds.length > 0
+                        ? [{ targetId: { in: auditAllowedDeviceIds } }]
+                        : []),
+                    ],
+                  },
+                  orderBy: { createdAt: 'desc' },
+                  take: 15,
+                })
+              : Promise.resolve([]),
           this.deps.prisma.policy.count({
             where: { organizationId: orgId, deletedAt: null },
           }),
+          // T0K-DB-008: Push DISTINCT ON to PostgreSQL instead of transferring every historical compiled_policies row to Node.js
           allowedDeviceIds.length === 0 && !isOrgScoped
-            ? Promise.resolve([])
-            : this.deps.prisma.compiledPolicy.findMany({
-                where: {
-                  organizationId: orgId,
-                  ...(!isOrgScoped ? { deviceId: { in: allowedDeviceIds } } : {}),
-                },
-                distinct: ['deviceId'],
-                orderBy: { version: 'desc' },
-                select: { deviceId: true, policyHash: true },
-              }),
+            ? Promise.resolve([] as Array<{ deviceId: string; policyHash: string }>)
+            : isOrgScoped
+              ? this.deps.prisma.$queryRaw<Array<{ deviceId: string; policyHash: string }>>`
+                  SELECT DISTINCT ON ("deviceId") "deviceId", "policyHash"
+                  FROM "compiled_policies"
+                  WHERE "organizationId" = ${orgId}::uuid
+                  ORDER BY "deviceId", "version" DESC
+                `
+              : this.deps.prisma.$queryRaw<Array<{ deviceId: string; policyHash: string }>>`
+                  SELECT DISTINCT ON ("deviceId") "deviceId", "policyHash"
+                  FROM "compiled_policies"
+                  WHERE "organizationId" = ${orgId}::uuid
+                    AND "deviceId" = ANY(${allowedDeviceIds}::uuid[])
+                  ORDER BY "deviceId", "version" DESC
+                `,
           isOrgScoped
             ? this.deps.prisma.$queryRaw<Array<{ cnt: bigint }>>`
                 SELECT count(*)::bigint AS cnt
                 FROM "telemetry_activity_events"
-                WHERE "organizationId" = ${orgId}::uuid AND "occurredAt" >= ${since24h}
+                WHERE "organizationId" = ${orgId}::uuid
+                  AND "ingestedAt" >= ${ingestPruneFloor}
+                  AND "occurredAt" >= ${since24h}
               `
             : allowedDeviceIds.length > 0
               ? this.deps.prisma.$queryRaw<Array<{ cnt: bigint }>>`
@@ -346,6 +411,7 @@ export class OrganizationsController {
                   FROM "telemetry_activity_events"
                   WHERE "organizationId" = ${orgId}::uuid
                     AND "deviceId" = ANY(${allowedDeviceIds}::uuid[])
+                    AND "ingestedAt" >= ${ingestPruneFloor}
                     AND "occurredAt" >= ${since24h}
                 `
               : Promise.resolve([{ cnt: 0n }]),
@@ -390,7 +456,7 @@ export class OrganizationsController {
         status: d.status.toLowerCase(),
         heartbeatStatus: classifyDeviceHeartbeat(d.lastSeenAt, nowMs),
         agentVersion: d.agentVersion,
-        siteName: d.site?.name ?? null,
+        siteName: d.site && !d.site.deletedAt ? d.site.name : null,
         policyInSync: expectedHash ? d.lastPolicyHash === expectedHash : null,
         lastSeen: d.lastSeenAt ? d.lastSeenAt.toISOString() : null,
       };
@@ -519,23 +585,32 @@ export class OrganizationsController {
     }
     const { id } = OrgIdParamSchema.parse(request.params);
     const sites = await withOrgContextForOrg(this.deps.prisma, id, async () => {
-      const orgSites = await this.deps.prisma.site.findMany({
-        where: { organizationId: id, deletedAt: null },
-        include: { _count: { select: { devices: true, deviceGroups: true } } },
-        orderBy: { name: 'asc' },
-      });
-      const orgAllowed = await this.deps.hierarchicalAuth.canAccess(
-        request.user!.id,
-        'sites.read',
-        { type: 'ORGANIZATION', organizationId: id },
-      );
-      if (orgAllowed.allowed) {
-        return orgSites;
-      }
-      // T0G-SEC-001: Filter sites strictly to caller's authorized Site / Group scopes
-      const summary = await this.deps.hierarchicalAuth.getUserScopeSummary(request.user!.id, id);
+      const [orgSites, summary] = await Promise.all([
+        this.deps.prisma.site.findMany({
+          where: { organizationId: id, deletedAt: null },
+          include: {
+            _count: {
+              select: {
+                devices: { where: { deletedAt: null } },
+                deviceGroups: { where: { deletedAt: null } },
+              },
+            },
+          },
+          orderBy: { name: 'asc' },
+          take: 200,
+        }),
+        this.deps.hierarchicalAuth.getUserScopeSummary(request.user!.id, id),
+      ]);
+
+      // T0K-BE-004: Always evaluate EVERY site against explicit DENY overrides (never short-circuit on org allow),
+      // and only derive parent-site visibility from GROUP grants holding `sites.read` (never overriding explicit DENY).
       const allowedGroupIds = summary.scopedGrants
-        .filter((g) => g.effect === 'ALLOW' && g.scopeType === 'GROUP')
+        .filter(
+          (g) =>
+            g.effect === 'ALLOW' &&
+            g.scopeType === 'GROUP' &&
+            g.permissions.some((p) => p === 'sites.read' || p === 'sites.*'),
+        )
         .map((g) => g.scopeId);
       const groupSites =
         allowedGroupIds.length > 0
@@ -550,18 +625,17 @@ export class OrganizationsController {
                 .filter((s): s is string => Boolean(s)),
             )
           : new Set<string>();
-      const visible = [];
-      for (const site of orgSites) {
-        const decision = await this.deps.hierarchicalAuth.canAccess(
-          request.user!.id,
+
+      return orgSites.filter((site) => {
+        const decision = this.deps.hierarchicalAuth.evaluateSummaryForTarget(
+          summary,
           'sites.read',
           { type: 'SITE', organizationId: id, siteId: site.id },
         );
-        if (decision.allowed || groupSites.has(site.id)) {
-          visible.push(site);
-        }
-      }
-      return visible;
+        if (decision.allowed) return true;
+        if (decision.reason.startsWith('EXPLICIT_')) return false;
+        return groupSites.has(site.id);
+      });
     });
     await reply.status(200).send({ success: true, data: sites });
   }
@@ -619,35 +693,35 @@ export class OrganizationsController {
     }
     const { id } = OrgIdParamSchema.parse(request.params);
     const groups = await withOrgContextForOrg(this.deps.prisma, id, async () => {
-      const orgGroups = await this.deps.prisma.deviceGroup.findMany({
-        where: { organizationId: id, deletedAt: null },
-        include: {
-          site: { select: { id: true, name: true } },
-          _count: { select: { memberships: true } },
-        },
-        orderBy: { name: 'asc' },
-      });
-      const orgAllowed = await this.deps.hierarchicalAuth.canAccess(
-        request.user!.id,
-        'groups.read',
-        { type: 'ORGANIZATION', organizationId: id },
-      );
-      if (orgAllowed.allowed) {
-        return orgGroups;
-      }
-      // T0G-SEC-001: Filter groups strictly to caller's authorized Site / Group scopes
-      const visible = [];
-      for (const grp of orgGroups) {
-        const decision = await this.deps.hierarchicalAuth.canAccess(
-          request.user!.id,
-          'groups.read',
-          { type: 'GROUP', organizationId: id, groupId: grp.id, siteId: grp.siteId },
-        );
-        if (decision.allowed) {
-          visible.push(grp);
-        }
-      }
-      return visible;
+      const [orgGroups, summary] = await Promise.all([
+        this.deps.prisma.deviceGroup.findMany({
+          where: { organizationId: id, deletedAt: null },
+          include: {
+            site: { select: { id: true, name: true, deletedAt: true } },
+            _count: { select: { memberships: { where: { device: { deletedAt: null } } } } },
+          },
+          orderBy: { name: 'asc' },
+          take: 200,
+        }),
+        this.deps.hierarchicalAuth.getUserScopeSummary(request.user!.id, id),
+      ]);
+
+      // T0K-BE-004: Always evaluate EVERY group against explicit SITE/GROUP DENY overrides
+      // in memory using the single loaded summary (eliminates 3N N+1 loop AND DENY bypass).
+      return orgGroups
+        .filter(
+          (grp) =>
+            this.deps.hierarchicalAuth.evaluateSummaryForTarget(summary, 'groups.read', {
+              type: 'GROUP',
+              organizationId: id,
+              siteId: grp.siteId,
+              groupIds: [grp.id],
+            }).allowed,
+        )
+        .map((grp) => ({
+          ...grp,
+          site: grp.site && !grp.site.deletedAt ? { id: grp.site.id, name: grp.site.name } : null,
+        }));
     });
     await reply.status(200).send({ success: true, data: groups });
   }
@@ -799,6 +873,7 @@ export class OrganizationsController {
         ipAddress: request.ip,
       });
     });
+    await this.deps.sessionCache?.invalidatePermissions(dto.userId, id).catch(() => undefined);
     await reply.status(201).send({ success: true, data: created });
   }
 
@@ -828,6 +903,7 @@ export class OrganizationsController {
         ipAddress: request.ip,
       });
     });
+    await this.deps.sessionCache?.invalidatePermissions(revoked.userId, id).catch(() => undefined);
     await reply.status(200).send({ success: true, data: revoked });
   }
 

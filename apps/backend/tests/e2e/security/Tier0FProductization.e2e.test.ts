@@ -11,6 +11,7 @@ import {
 } from '@/bootstrap/prisma';
 import { resolveMaintenanceDatabaseUrl } from '@config/database';
 import { env } from '@config/index';
+import { getE2eAdminPrisma } from '../../helpers/test-db-guard';
 import {
   authenticateAgentWithEd25519,
   generateTestEd25519Identity,
@@ -77,6 +78,7 @@ describe('Tier 0F — Hierarchical RBAC, C2 Capabilities & Privacy Engineering E
   const nextIp = (): string => `10.90.0.${ipCounter++}`;
 
   async function ensureRole(name: string, perms: string[], priority: number): Promise<string> {
+    const adminPrisma = getE2eAdminPrisma();
     let role = await prisma.role.findFirst({ where: { name, organizationId: null } });
     if (!role) {
       role = await prisma.role.create({
@@ -84,12 +86,12 @@ describe('Tier 0F — Hierarchical RBAC, C2 Capabilities & Privacy Engineering E
       });
     }
     for (const key of perms) {
-      const p = await prisma.permission.upsert({
+      const p = await adminPrisma.permission.upsert({
         where: { key },
         update: {},
         create: { key, description: key },
       });
-      await prisma.rolePermission.upsert({
+      await adminPrisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: role.id, permissionId: p.id } },
         update: {},
         create: { roleId: role.id, permissionId: p.id },

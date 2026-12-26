@@ -13,6 +13,7 @@ import {
   createRequireDeviceAuth,
   type DeviceAuthMiddlewareDeps,
 } from '../../../devices/presentation/middlewares/requireDeviceAuth.middleware';
+import { createIdentityRateLimit } from '@shared/guards/identity-rate-limit.middleware';
 
 export interface PolicyRoutesDeps {
   adminPolicyController: AdminPolicyController;
@@ -26,12 +27,18 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
   const authenticate = createAuthMiddleware(deps.authMiddlewareDeps);
   const requirePermission = createRequirePermission(deps.permissionMiddlewareDeps);
   const requireDeviceAuth = createRequireDeviceAuth(deps.deviceAuthMiddlewareDeps);
+  const policyWriteRateLimit = createIdentityRateLimit({
+    bucket: 'policy-mutations',
+    max: 60,
+    windowMs: 60_000,
+    keyResolver: (req) => `${req.user?.organizationId ?? 'no-org'}:${req.user?.id ?? req.ip}`,
+  });
 
   // ── Admin Policy Routes (Authenticated + Org-Scoped RBAC) ───────────────
   app.post(
     '/',
     {
-      preHandler: [authenticate, requirePermission('policies.manage')],
+      preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
       schema: { tags: ['Policies'], summary: 'Create a new policy with initial version' },
     },
     (req, reply) => deps.adminPolicyController.createPolicy(req, reply),
@@ -70,7 +77,7 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
   app.patch(
     '/:id',
     {
-      preHandler: [authenticate, requirePermission('policies.manage')],
+      preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
       schema: { tags: ['Policies'], summary: 'Update policy metadata or status' },
     },
     (req, reply) => deps.adminPolicyController.updatePolicy(req, reply),
@@ -79,7 +86,7 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
   app.delete(
     '/:id',
     {
-      preHandler: [authenticate, requirePermission('policies.manage')],
+      preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
       schema: { tags: ['Policies'], summary: 'Soft-delete and archive a policy' },
     },
     (req, reply) => deps.adminPolicyController.deletePolicy(req, reply),
@@ -88,7 +95,7 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
   app.post(
     '/:id/versions',
     {
-      preHandler: [authenticate, requirePermission('policies.manage')],
+      preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
       schema: { tags: ['Policies'], summary: 'Create a new version for a policy' },
     },
     (req, reply) => deps.adminPolicyController.createVersion(req, reply),
@@ -97,7 +104,7 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
   app.post(
     '/:id/assignments',
     {
-      preHandler: [authenticate, requirePermission('policies.manage')],
+      preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
       schema: { tags: ['Policies'], summary: 'Assign a policy to a device, user, or organization' },
     },
     (req, reply) => deps.adminPolicyController.assignPolicy(req, reply),

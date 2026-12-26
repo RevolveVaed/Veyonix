@@ -210,39 +210,63 @@ export class HierarchicalAuthorizationService {
   }
 
   /**
-   * Resolves a device's authoritative hierarchy (siteId + groupIds) from PostgreSQL
+   * Resolves a device's authoritative hierarchy (siteId + groupIds + groupSiteIds) from PostgreSQL
    * inside the active RLS transaction, never trusting client-supplied IDs.
    */
   async resolveDeviceHierarchy(
     organizationId: string,
     deviceId: string,
-  ): Promise<{ id: string; siteId: string | null; groupIds: string[] } | null> {
+  ): Promise<{
+    id: string;
+    siteId: string | null;
+    groupIds: string[];
+    groupSiteIds: string[];
+  } | null> {
     const device = await this.deps.prisma.device.findFirst({
       where: { id: deviceId, organizationId, deletedAt: null },
       select: {
         id: true,
         siteId: true,
-        groupMemberships: { select: { groupId: true } },
+        groupMemberships: {
+          where: { group: { deletedAt: null } },
+          select: { groupId: true, group: { select: { siteId: true } } },
+        },
       },
     });
     if (!device) return null;
+    const groupSiteIds = Array.from(
+      new Set(
+        device.groupMemberships
+          .map((m) => m.group?.siteId ?? null)
+          .filter((s): s is string => Boolean(s)),
+      ),
+    );
     return {
       id: device.id,
       siteId: device.siteId,
       groupIds: device.groupMemberships.map((m) => m.groupId),
+      groupSiteIds,
     };
   }
 
   /**
-   * Evaluates whether `userId` holds `permissionKey` for `target` under strict
-   * `Organization -> Site -> Group -> Device` hierarchy with explicit DENY precedence.
+   * Pure synchronous evaluation of a pre-loaded `UserScopeSummary` against a resolved target.
+   * Eliminates N+1 DB queries in list endpoints while guaranteeing explicit DENY precedence
+   * at every matching scope (including SITE/GROUP/DEVICE denies over ORGANIZATION allows).
    */
-  async canAccess(
-    userId: string,
+  evaluateSummaryForTarget(
+    summary: UserScopeSummary,
     permissionKey: string,
-    target: ScopeTarget,
-  ): Promise<{ allowed: boolean; reason: string }> {
-    const summary = await this.getUserScopeSummary(userId, target.organizationId);
+    target: {
+      type: 'ORGANIZATION' | 'SITE' | 'GROUP' | 'DEVICE';
+      organizationId: string;
+      siteId?: string | null;
+      siteIds?: string[];
+      groupSiteIds?: string[];
+      groupIds?: string[];
+      deviceId?: string | null;
+    },
+  ): { allowed: boolean; reason: string } {
     if (summary.isSuperAdmin) {
       return { allowed: true, reason: 'PLATFORM_SUPER_ADMIN' };
     }
@@ -250,46 +274,20 @@ export class HierarchicalAuthorizationService {
       return { allowed: false, reason: 'INACTIVE_OR_MISSING_MEMBERSHIP' };
     }
 
-    // Check explicit org-wide DENY first
     if (summary.deniedOrgPermissions.some((k) => permissionMatches(k, permissionKey))) {
       return { allowed: false, reason: 'EXPLICIT_ORG_DENY' };
     }
 
-    // Resolve concrete hierarchy scope IDs for the target
-    let targetSiteId: string | null = null;
-    let targetGroupIds: string[] = [];
-    let targetDeviceId: string | null = null;
-
-    if (target.type === 'SITE') {
-      targetSiteId = target.siteId;
-    } else if (target.type === 'GROUP') {
-      targetGroupIds = [target.groupId];
-      if (target.siteId !== undefined) {
-        targetSiteId = target.siteId;
-      } else {
-        const grp = await this.deps.prisma.deviceGroup.findFirst({
-          where: { id: target.groupId, organizationId: target.organizationId, deletedAt: null },
-          select: { siteId: true },
-        });
-        if (!grp) {
-          return { allowed: false, reason: 'GROUP_NOT_IN_ORGANIZATION' };
-        }
-        targetSiteId = grp.siteId;
-      }
-    } else if (target.type === 'DEVICE') {
-      targetDeviceId = target.deviceId;
-      if (target.siteId !== undefined && target.groupIds !== undefined) {
-        targetSiteId = target.siteId;
-        targetGroupIds = target.groupIds;
-      } else {
-        const hierarchy = await this.resolveDeviceHierarchy(target.organizationId, target.deviceId);
-        if (!hierarchy) {
-          return { allowed: false, reason: 'DEVICE_NOT_IN_ORGANIZATION' };
-        }
-        targetSiteId = hierarchy.siteId;
-        targetGroupIds = hierarchy.groupIds;
-      }
+    const effectiveSiteIds = new Set<string>();
+    if (target.siteId) effectiveSiteIds.add(target.siteId);
+    for (const sid of target.siteIds ?? []) {
+      if (sid) effectiveSiteIds.add(sid);
     }
+    for (const sid of target.groupSiteIds ?? []) {
+      if (sid) effectiveSiteIds.add(sid);
+    }
+    const targetGroupIds = target.groupIds ?? [];
+    const targetDeviceId = target.deviceId ?? null;
 
     const grantAppliesToTarget = (grant: ScopedGrantRecord): boolean => {
       if (!grant.permissions.some((k) => permissionMatches(k, permissionKey))) {
@@ -299,7 +297,7 @@ export class HierarchicalAuthorizationService {
         case 'ORGANIZATION':
           return grant.scopeId === target.organizationId;
         case 'SITE':
-          return targetSiteId !== null && grant.scopeId === targetSiteId;
+          return effectiveSiteIds.has(grant.scopeId);
         case 'GROUP':
           return targetGroupIds.includes(grant.scopeId);
         case 'DEVICE':
@@ -327,6 +325,87 @@ export class HierarchicalAuthorizationService {
     }
 
     return { allowed: false, reason: 'NO_MATCHING_SCOPE_GRANT' };
+  }
+
+  /**
+   * Evaluates whether `userId` holds `permissionKey` for `target` under strict
+   * `Organization -> Site -> Group -> Device` hierarchy with explicit DENY precedence.
+   */
+  async canAccess(
+    userId: string,
+    permissionKey: string,
+    target: ScopeTarget,
+  ): Promise<{ allowed: boolean; reason: string }> {
+    const summary = await this.getUserScopeSummary(userId, target.organizationId);
+    if (summary.isSuperAdmin) {
+      return { allowed: true, reason: 'PLATFORM_SUPER_ADMIN' };
+    }
+    if (!summary.membershipActive) {
+      return { allowed: false, reason: 'INACTIVE_OR_MISSING_MEMBERSHIP' };
+    }
+
+    // Check explicit org-wide DENY first
+    if (summary.deniedOrgPermissions.some((k) => permissionMatches(k, permissionKey))) {
+      return { allowed: false, reason: 'EXPLICIT_ORG_DENY' };
+    }
+
+    // Resolve concrete hierarchy scope IDs for the target
+    let targetSiteId: string | null = null;
+    let targetSiteIds: string[] = [];
+    let targetGroupIds: string[] = [];
+    let targetDeviceId: string | null = null;
+
+    if (target.type === 'SITE') {
+      targetSiteId = target.siteId;
+    } else if (target.type === 'GROUP') {
+      targetGroupIds = [target.groupId];
+      if (target.siteId !== undefined) {
+        targetSiteId = target.siteId;
+      } else {
+        const grp = await this.deps.prisma.deviceGroup.findFirst({
+          where: { id: target.groupId, organizationId: target.organizationId, deletedAt: null },
+          select: { siteId: true },
+        });
+        if (!grp) {
+          return { allowed: false, reason: 'GROUP_NOT_IN_ORGANIZATION' };
+        }
+        targetSiteId = grp.siteId;
+      }
+    } else if (target.type === 'DEVICE') {
+      targetDeviceId = target.deviceId;
+      if (target.siteId !== undefined && target.groupIds !== undefined) {
+        targetSiteId = target.siteId;
+        targetGroupIds = target.groupIds;
+        if (!targetSiteId && targetGroupIds.length > 0) {
+          const grps = await this.deps.prisma.deviceGroup.findMany({
+            where: {
+              id: { in: targetGroupIds },
+              organizationId: target.organizationId,
+              deletedAt: null,
+            },
+            select: { siteId: true },
+          });
+          targetSiteIds = grps.map((g) => g.siteId).filter((s): s is string => Boolean(s));
+        }
+      } else {
+        const hierarchy = await this.resolveDeviceHierarchy(target.organizationId, target.deviceId);
+        if (!hierarchy) {
+          return { allowed: false, reason: 'DEVICE_NOT_IN_ORGANIZATION' };
+        }
+        targetSiteId = hierarchy.siteId;
+        targetGroupIds = hierarchy.groupIds;
+        targetSiteIds = hierarchy.groupSiteIds;
+      }
+    }
+
+    return this.evaluateSummaryForTarget(summary, permissionKey, {
+      type: target.type,
+      organizationId: target.organizationId,
+      siteId: targetSiteId,
+      siteIds: targetSiteIds,
+      groupIds: targetGroupIds,
+      deviceId: targetDeviceId,
+    });
   }
 
   async assertAccess(userId: string, permissionKey: string, target: ScopeTarget): Promise<void> {
@@ -381,7 +460,14 @@ export class HierarchicalAuthorizationService {
 
     const notFilters: Prisma.DeviceWhereInput[] = [];
     if (deniedDeviceIds.length > 0) notFilters.push({ id: { in: deniedDeviceIds } });
-    if (deniedSiteIds.length > 0) notFilters.push({ siteId: { in: deniedSiteIds } });
+    if (deniedSiteIds.length > 0) {
+      notFilters.push({ siteId: { in: deniedSiteIds } });
+      notFilters.push({
+        groupMemberships: {
+          some: { group: { siteId: { in: deniedSiteIds }, deletedAt: null } },
+        },
+      });
+    }
     if (deniedGroupIds.length > 0) {
       notFilters.push({ groupMemberships: { some: { groupId: { in: deniedGroupIds } } } });
     }
@@ -443,18 +529,54 @@ export class HierarchicalAuthorizationService {
         deletedAt: null,
         OR: [{ organizationId: null }, { organizationId: input.organizationId }],
       },
-      select: { id: true, name: true },
+      select: { id: true, name: true, priority: true },
     });
     if (!role) {
       throw new NotFoundError(`Role '${input.roleId}' not found.`);
     }
 
-    if (role.name === 'SUPER_ADMIN') {
-      const actorSuper = this.deps.roleRepository.isSuperAdmin
-        ? await this.deps.roleRepository.isSuperAdmin(input.actorId)
-        : false;
-      if (!actorSuper) {
-        throw new ForbiddenError('Only a platform SUPER_ADMIN may assign SUPER_ADMIN.');
+    const actorSuper = this.deps.roleRepository.isSuperAdmin
+      ? await this.deps.roleRepository.isSuperAdmin(input.actorId)
+      : false;
+
+    if (!actorSuper) {
+      if (role.name === 'SUPER_ADMIN' || role.name === 'TENANT_ADMIN') {
+        throw new ForbiddenError(`Only a platform SUPER_ADMIN may assign the ${role.name} role.`);
+      }
+
+      // Enforce role priority ceiling across both legacy org roles and active ORG-scoped ALLOW grants (T0K-BE-005)
+      let actorMaxPriority = -1;
+      if (this.deps.roleRepository.getRolesForUserInOrganization) {
+        const legacyRoles = await this.deps.roleRepository.getRolesForUserInOrganization(
+          input.actorId,
+          input.organizationId,
+        );
+        for (const r of legacyRoles) {
+          if (r.name === 'SITE_ADMIN' || r.name === 'GROUP_ADMIN' || r.name === 'DEVICE_OPERATOR') {
+            continue;
+          }
+          actorMaxPriority = Math.max(actorMaxPriority, r.priority);
+        }
+      }
+      const actorOrgScoped = await this.deps.prisma.scopedRoleAssignment.findMany({
+        where: {
+          organizationId: input.organizationId,
+          userId: input.actorId,
+          scopeType: 'ORGANIZATION',
+          scopeId: input.organizationId,
+          effect: 'ALLOW',
+          revokedAt: null,
+        },
+        include: { role: { select: { priority: true, deletedAt: true } } },
+      });
+      for (const a of actorOrgScoped) {
+        if (!a.role.deletedAt) {
+          actorMaxPriority = Math.max(actorMaxPriority, a.role.priority);
+        }
+      }
+
+      if (actorMaxPriority < 0 || role.priority > actorMaxPriority) {
+        throw new ForbiddenError('You cannot assign a role with higher privilege than your own.');
       }
     }
 

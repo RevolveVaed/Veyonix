@@ -79,8 +79,18 @@ const MAX_OBJECT_KEYS = 64;
 // Separate non-global regex for `.test()` so `lastIndex` state can NEVER cause alternate-match bypasses!
 const JWT_LIKE_TEST_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
 const JWT_LIKE_REPLACE_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const BEARER_LIKE_REPLACE_REGEX = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const BEARER_LIKE_REPLACE_REGEX = /\b(Bearer|Basic|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const EMBEDDED_URL_REGEX = /^(https?|ftp|wss?):\/\/|^\/\/[a-z0-9.-]+\.[a-z]{2,}/i;
+const INLINE_URL_REPLACE_REGEX =
+  /\b(?:https?|ftp|wss?|postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|mysql|amqps?):\/\/[^\s"'<>]+/gi;
+const CONNECTION_URI_SCHEME_REGEX =
+  /^(postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|mysql|amqps?):\/\//i;
+const PEM_BLOCK_REPLACE_REGEX =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const KNOWN_API_KEY_REPLACE_REGEX =
+  /\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})\b/g;
+const INLINE_KV_SECRET_REPLACE_REGEX =
+  /\b(password|passwd|pwd|secret|token|api_?key|access_?key|authorization|cookie|session_?id)\s*[:=]\s*([^\s,;'"&]{4,})/gi;
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key
@@ -100,23 +110,33 @@ function isUrlFieldKey(key: string): boolean {
 }
 
 function stripInvalidUnicode(value: string): string {
-  // Replace unpaired UTF-16 surrogates & NUL bytes defensively
-  return value.replace(/[\uD800-\uDFFF]|\0/g, '');
+  // Strip unpaired UTF-16 surrogates & ASCII control characters (prevents java\tscript: / mailto\n: smuggling)
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\uD800-\uDFFF]|[\x00-\x1F\x7F]/g, '');
 }
 
-function scrubInlineSecrets(value: string): string {
+export function scrubInlineSecrets(value: string): string {
   const cleaned = stripInvalidUnicode(value);
   const scrubbed = cleaned
+    .replace(PEM_BLOCK_REPLACE_REGEX, '[REDACTED_PRIVATE_KEY]')
+    .replace(INLINE_URL_REPLACE_REGEX, (matched) => {
+      if (CONNECTION_URI_SCHEME_REGEX.test(matched)) {
+        return '[REDACTED_CONNECTION_URI]';
+      }
+      return sanitizeTelemetryUrl(matched).sanitizedUrl;
+    })
     .replace(JWT_LIKE_REPLACE_REGEX, '[REDACTED_JWT]')
-    .replace(BEARER_LIKE_REPLACE_REGEX, '$1 [REDACTED]');
+    .replace(KNOWN_API_KEY_REPLACE_REGEX, '[REDACTED_API_KEY]')
+    .replace(BEARER_LIKE_REPLACE_REGEX, '$1 [REDACTED]')
+    .replace(INLINE_KV_SECRET_REPLACE_REGEX, '$1=[REDACTED]');
   return scrubbed.length > MAX_STRING_VALUE_LENGTH
     ? `${scrubbed.slice(0, MAX_STRING_VALUE_LENGTH)}…`
     : scrubbed;
 }
 
-function decodeUpToTwice(segment: string): string {
+function decodeBounded(segment: string): string {
   let current = segment;
-  for (let i = 0; i < 2; i += 1) {
+  for (let i = 0; i < 5; i += 1) {
     try {
       const next = decodeURIComponent(current);
       if (next === current) break;
@@ -150,9 +170,14 @@ export function sanitizeTelemetryUrl(raw: string): {
   }
 
   const lower = trimmed.toLowerCase();
-  if (UNSAFE_OR_PII_SCHEMES.some((scheme) => lower.startsWith(scheme))) {
+  if (
+    UNSAFE_OR_PII_SCHEMES.some((scheme) => lower.startsWith(scheme)) ||
+    CONNECTION_URI_SCHEME_REGEX.test(trimmed)
+  ) {
     return {
-      sanitizedUrl: '[REDACTED_UNSAFE_URI]',
+      sanitizedUrl: CONNECTION_URI_SCHEME_REGEX.test(trimmed)
+        ? '[REDACTED_CONNECTION_URI]'
+        : '[REDACTED_UNSAFE_URI]',
       domain: 'unsafe-uri',
       strippedQueryOrFragment: true,
     };
@@ -189,27 +214,35 @@ export function sanitizeTelemetryUrl(raw: string): {
         safeSegments.push('');
         continue;
       }
-      const decoded = decodeUpToTwice(seg);
-      // Detect encoded query/fragment smuggling inside path (`%3Ftoken=abc`, `%253F...`, `%23...`)
-      const queryIdx = decoded.search(/[?#]/);
+      const decoded = decodeBounded(seg);
+      // Detect encoded query/fragment or semicolon matrix param smuggling inside path (`%3Ftoken=`, `;jsessionid=`)
+      const queryIdx = decoded.search(/[?#;]/);
       if (queryIdx !== -1) {
         strippedInPath = true;
         const prefix = decoded.slice(0, queryIdx);
         if (prefix) {
           safeSegments.push(
-            JWT_LIKE_TEST_REGEX.test(prefix) || /^[0-9a-f]{24,}$/i.test(prefix)
+            JWT_LIKE_TEST_REGEX.test(prefix) ||
+              /^[0-9a-f]{24,}$/i.test(prefix) ||
+              /^[A-Za-z0-9_-]{32,}$/.test(prefix)
               ? '[REDACTED_TOKEN]'
               : encodeURIComponent(prefix),
           );
         }
-        // Truncate any remaining path segments after smuggled query/fragment
+        // Truncate remaining query/fragment or strip matrix params cleanly
+        if (decoded[queryIdx] === ';' && queryIdx > 0) {
+          continue;
+        }
         break;
       }
 
       if (
         JWT_LIKE_TEST_REGEX.test(decoded) ||
         /^[0-9a-f]{24,}$/i.test(decoded) ||
-        /^(token|otp|secret|code|password|api_key)=/i.test(decoded)
+        (/^[A-Za-z0-9_-]{32,}$/.test(decoded) &&
+          /[0-9]/.test(decoded) &&
+          /[A-Za-z]/.test(decoded)) ||
+        /^(token|otp|secret|code|password|api_key|jsessionid)=/i.test(decoded)
       ) {
         strippedInPath = true;
         safeSegments.push('[REDACTED_TOKEN]');
@@ -234,9 +267,9 @@ export function sanitizeTelemetryUrl(raw: string): {
     };
   } catch {
     // Fallback for non-URL targets (e.g. executable name `Discord.exe` or malformed strings):
-    // strip raw or percent-encoded `?`/`#` defensively and scrub inline secrets.
-    const decoded = decodeUpToTwice(trimmed);
-    const withoutQuery = decoded.split(/[?#]/, 1)[0] ?? '';
+    // strip raw or percent-encoded `?`/`#`/`;` defensively and scrub inline secrets.
+    const decoded = decodeBounded(trimmed);
+    const withoutQuery = decoded.split(/[?#;]/, 1)[0] ?? '';
     const cleaned = scrubInlineSecrets(withoutQuery).slice(0, MAX_TARGET_LENGTH);
     return {
       sanitizedUrl: cleaned,
@@ -269,6 +302,7 @@ function sanitizeValueInternal(val: unknown, depth: number): unknown {
     const lower = trimmed.toLowerCase();
     if (
       EMBEDDED_URL_REGEX.test(trimmed) ||
+      CONNECTION_URI_SCHEME_REGEX.test(trimmed) ||
       UNSAFE_OR_PII_SCHEMES.some((scheme) => lower.startsWith(scheme))
     ) {
       return sanitizeTelemetryUrl(trimmed).sanitizedUrl;
@@ -292,13 +326,24 @@ function sanitizeObjectInternal(
   depth: number,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  // T0K-BE-012: Detect structured header/key-value pair objects (`{ name: "Authorization", value: "Bearer ..." }`)
+  const rawNameKey =
+    typeof obj['name'] === 'string'
+      ? obj['name']
+      : typeof obj['key'] === 'string'
+        ? obj['key']
+        : typeof obj['header'] === 'string'
+          ? obj['header']
+          : null;
+  const redactValueField = rawNameKey !== null && isSensitiveKey(rawNameKey);
+
   const entries = Object.entries(obj).slice(0, MAX_OBJECT_KEYS);
   for (const [key, val] of entries) {
     // Drop prototype-pollution keys unconditionally (T0G-SEC-006)
     if (PROTOTYPE_POLLUTION_KEYS.has(key)) {
       continue;
     }
-    if (isSensitiveKey(key)) {
+    if (isSensitiveKey(key) || (redactValueField && key.toLowerCase() === 'value')) {
       out[key] = '[REDACTED]';
       continue;
     }

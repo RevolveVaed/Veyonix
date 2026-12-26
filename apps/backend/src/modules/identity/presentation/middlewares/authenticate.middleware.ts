@@ -92,8 +92,8 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
       return;
     }
 
-    // Enforce strict organization binding between DB session and JWT orgId claim
-    if (dbSession.organizationId && dbSession.organizationId !== payload.orgId) {
+    // Enforce strict organization binding between DB session and JWT orgId claim (including null <-> '')
+    if ((dbSession.organizationId ?? '') !== (payload.orgId ?? '')) {
       await deps.sessionCache.invalidateSession(payload.sessionId, payload.sub);
       await reply.status(401).send({
         success: false,

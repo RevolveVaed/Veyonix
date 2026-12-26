@@ -86,13 +86,12 @@ export function createRequireOrgScope(deps: PermissionMiddlewareDeps) {
 /**
  * Organization-scoped RBAC permission middleware factory.
  *
- * Checks whether the authenticated user holds `permissionKey` strictly inside
+ * Checks whether the authenticated user holds ANY of `permissionKeys` strictly inside
  * the target organization (or is a DB-verified SUPER_ADMIN).
- * Caches permissions in Redis keyed by `(userId, organizationId)`.
  * Fails closed (503) if Redis is unavailable.
  */
-export function createRequirePermission(deps: PermissionMiddlewareDeps) {
-  return function requirePermission(permissionKey: string, orgParamName?: 'orgId' | 'id') {
+export function createRequireAnyPermission(deps: PermissionMiddlewareDeps) {
+  return function requireAnyPermission(permissionKeys: string[], orgParamName?: 'orgId' | 'id') {
     return async function check(request: FastifyRequest, reply: FastifyReply): Promise<void> {
       if (!request.user) {
         await reply.status(401).send({
@@ -136,47 +135,54 @@ export function createRequirePermission(deps: PermissionMiddlewareDeps) {
         return;
       }
 
-      // 1. Verify Redis availability (fail-closed 503 if Redis down) and consult org-scoped cache
-      let permissions = await deps.sessionCache.getPermissions(userId, targetOrgId);
+      const matchAny = (grantedKey: string): boolean =>
+        permissionKeys.some((requiredKey) => {
+          if (grantedKey === requiredKey) return true;
+          if (grantedKey.endsWith('.*')) {
+            const prefix = grantedKey.slice(0, -2);
+            return requiredKey.startsWith(`${prefix}.`);
+          }
+          return false;
+        });
 
-      // 2. Cache miss — load strictly org-scoped permissions from DB
-      if (!permissions) {
-        permissions = await deps.roleRepository.getPermissionsForUser(userId, targetOrgId);
-        await deps.sessionCache.cachePermissions(userId, targetOrgId, permissions, 1, 300);
-      }
-
-      // 3. Helper for exact or wildcard permission match
-      const matchKey = (key: string): boolean => {
-        if (key === permissionKey) return true;
-        if (key.endsWith('.*')) {
-          const prefix = key.slice(0, -2);
-          return permissionKey.startsWith(`${prefix}.`);
+      const matchSpecific = (grantedKey: string, requiredKey: string): boolean => {
+        if (grantedKey === requiredKey) return true;
+        if (grantedKey.endsWith('.*')) {
+          const prefix = grantedKey.slice(0, -2);
+          return requiredKey.startsWith(`${prefix}.`);
         }
         return false;
       };
 
-      // 4. When HierarchicalAuthorizationService is wired, evaluate authoritative DB state
-      //    (prevents 300s stale-role cache window after legacy UserRole revocation — T0G-SEC-004,
-      //    enforces user/org/membership active status, explicit DENY overrides, and admits
-      //    active SITE/GROUP/DEVICE ALLOW grants to controller-level resource scope enforcement).
-      let hasPermission: boolean;
+      // When HierarchicalAuthorizationService is wired, verify Redis availability fail-closed
+      // without performing an extra unused DB query (T0K-BE-018), then evaluate authoritative DB state.
+      let hasPermission = false;
       if (deps.hierarchicalAuth && deps.prisma) {
+        await deps.sessionCache.getPermissions(userId, targetOrgId);
         const summary = await withOrgContextForOrg(deps.prisma, targetOrgId, () =>
           deps.hierarchicalAuth!.getUserScopeSummary(userId, targetOrgId),
         );
-        if (!summary.membershipActive) {
-          hasPermission = false;
-        } else if (summary.deniedOrgPermissions.some(matchKey)) {
-          hasPermission = false;
-        } else if (summary.orgPermissions.some(matchKey)) {
-          hasPermission = true;
-        } else {
-          hasPermission = summary.scopedGrants.some(
-            (g) => g.effect === 'ALLOW' && g.permissions.some(matchKey),
-          );
+        if (summary.membershipActive) {
+          hasPermission = permissionKeys.some((requiredKey) => {
+            if (summary.deniedOrgPermissions.some((k) => matchSpecific(k, requiredKey))) {
+              return false;
+            }
+            if (summary.orgPermissions.some((k) => matchSpecific(k, requiredKey))) {
+              return true;
+            }
+            return summary.scopedGrants.some(
+              (g) =>
+                g.effect === 'ALLOW' && g.permissions.some((k) => matchSpecific(k, requiredKey)),
+            );
+          });
         }
       } else {
-        hasPermission = permissions.some(matchKey);
+        let permissions = await deps.sessionCache.getPermissions(userId, targetOrgId);
+        if (!permissions) {
+          permissions = await deps.roleRepository.getPermissionsForUser(userId, targetOrgId);
+          await deps.sessionCache.cachePermissions(userId, targetOrgId, permissions, 1, 300);
+        }
+        hasPermission = permissions.some(matchAny);
       }
 
       if (!hasPermission) {
@@ -184,10 +190,24 @@ export function createRequirePermission(deps: PermissionMiddlewareDeps) {
           success: false,
           error: {
             code: 'PERMISSION_DENIED',
-            message: `You do not have the required permission: '${permissionKey}'.`,
+            message: `You do not have the required permission: '${permissionKeys.join(' | ')}'.`,
           },
         });
       }
     };
+  };
+}
+
+/**
+ * Organization-scoped RBAC permission middleware factory.
+ *
+ * Checks whether the authenticated user holds `permissionKey` strictly inside
+ * the target organization (or is a DB-verified SUPER_ADMIN).
+ * Fails closed (503) if Redis is unavailable.
+ */
+export function createRequirePermission(deps: PermissionMiddlewareDeps) {
+  const requireAny = createRequireAnyPermission(deps);
+  return function requirePermission(permissionKey: string, orgParamName?: 'orgId' | 'id') {
+    return requireAny([permissionKey], orgParamName);
   };
 }

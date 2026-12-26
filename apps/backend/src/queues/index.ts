@@ -10,13 +10,19 @@ import type { ConnectionOptions } from 'bullmq';
 
 import { env } from '@config/index';
 import { QueueNames, queueConfig } from '@config/queues';
-import { redisUrl } from '@config/redis';
+import { calculateRedisRetryDelay, redisUrl } from '@config/redis';
+
+export function getBullMqPrefix(): string {
+  const clean = env.REDIS_KEY_PREFIX.replace(/:+$/, '');
+  return clean ? `${clean}:bull` : 'bull';
+}
 
 export function buildBullMqConnection(urlString: string = redisUrl): ConnectionOptions {
   const parsed = new URL(urlString);
   if (!parsed.hostname) {
     throw new Error(`Invalid REDIS_URL "${urlString}": hostname is required.`);
   }
+  const username = parsed.username ? decodeURIComponent(parsed.username) : undefined;
   const password = parsed.password
     ? decodeURIComponent(parsed.password)
     : env.REDIS_PASSWORD || undefined;
@@ -24,28 +30,42 @@ export function buildBullMqConnection(urlString: string = redisUrl): ConnectionO
     parsed.pathname && parsed.pathname.length > 1
       ? Number.parseInt(parsed.pathname.slice(1), 10)
       : env.REDIS_DB;
+  const useTls = parsed.protocol === 'rediss:';
 
   return {
     host: parsed.hostname,
     port: parsed.port ? Number.parseInt(parsed.port, 10) : 6379,
+    ...(username ? { username } : {}),
     ...(password ? { password } : {}),
     ...(Number.isFinite(parsedDb) ? { db: parsedDb } : {}),
+    ...(useTls ? { tls: {} } : {}),
+    connectTimeout: env.REDIS_CONNECT_TIMEOUT_MS,
+    retryStrategy: calculateRedisRetryDelay,
     maxRetriesPerRequest: null, // Required by BullMQ
   };
 }
 
-// BullMQ requires raw connection params (no key prefix)
+// BullMQ requires raw connection params (key prefix passed via BullMQ `prefix` option)
 const connection: ConnectionOptions = buildBullMqConnection();
+const bullPrefix = getBullMqPrefix();
 
 // ── Queue factory ──────────────────────────────────────────────
 function createQueue<T = unknown>(name: string): Queue<T> {
   const queue = new Queue<T>(name, {
     connection,
+    prefix: bullPrefix,
     defaultJobOptions: queueConfig.defaultJobOptions,
   });
-  // Attach error listener so transient Redis disconnects do not trigger unhandled error noise
-  queue.on('error', () => {
-    // Redis availability is actively monitored by health probes and fail-closed middleware
+  // Attach error listener so transient Redis disconnects do not crash process
+  let lastLoggedAt = 0;
+  queue.on('error', (err) => {
+    const now = Date.now();
+    if (now - lastLoggedAt >= 15_000) {
+      lastLoggedAt = now;
+      process.stderr.write(
+        `[bullmq:${name}] Redis connection error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
   });
   return queue;
 }
@@ -63,8 +83,7 @@ export const webhooksQueue = createQueue(QueueNames.WEBHOOKS);
 /**
  * Authoritative list of all BullMQ Queue producer instances owned by this module.
  *
- * NOTE: Independently instantiated BullMQ `Worker` instances (e.g.,
- * `startCommandDispatcherWorker` in `src/websocket/workers/command-dispatcher.worker.ts`)
+ * NOTE: Independently instantiated BullMQ `Worker` instances in `worker-runtime.ts`
  * own separate blocking Redis connections and MUST be closed by their owning
  * worker runtime (`await worker.close()`), NOT assumed closed by `closeAllQueues()`.
  */
@@ -156,6 +175,13 @@ export interface EmailVerificationJobData {
   correlationId?: string | null;
 }
 
+export interface PasswordResetEmailJobData {
+  kind: 'password-reset';
+  passwordResetId: string;
+  userId: string;
+  correlationId?: string | null;
+}
+
 export interface GenericEmailJobData {
   kind?: 'generic';
   to: string;
@@ -164,7 +190,8 @@ export interface GenericEmailJobData {
   variables: Record<string, unknown>;
 }
 
-export type EmailJobData = EmailVerificationJobData | GenericEmailJobData;
+export type EmailJobData =
+  EmailVerificationJobData | PasswordResetEmailJobData | GenericEmailJobData;
 
 const FORBIDDEN_EMAIL_QUEUE_SECRET_KEYS = new Set([
   'verificationToken',
@@ -209,7 +236,12 @@ export interface PolicySyncJobData {
   organizationId: string;
   deviceId: string;
   policyIds: string[];
-  reason: 'POLICY_UPDATED' | 'DEVICE_ENROLLED' | 'MANUAL';
+  reason:
+    | 'POLICY_UPDATED'
+    | 'DEVICE_ENROLLED'
+    | 'MANUAL'
+    | 'DEVICE_HIERARCHY_UPDATED'
+    | 'DEVICE_USER_ASSIGNED';
 }
 
 export interface AnalyticsJobData {
@@ -266,6 +298,29 @@ export async function dispatchEmailVerification(
   );
 }
 
+export async function dispatchPasswordResetEmail(
+  data: Omit<PasswordResetEmailJobData, 'kind'>,
+  opts?: { delay?: number },
+): Promise<void> {
+  assertNoPlaintextSecretsInEmailPayload(data as unknown as Record<string, unknown>);
+  await emailQueue.add(
+    'send-password-reset',
+    {
+      kind: 'password-reset',
+      passwordResetId: data.passwordResetId,
+      userId: data.userId,
+      ...(data.correlationId ? { correlationId: data.correlationId } : {}),
+    },
+    {
+      jobId: `pwreset-${data.passwordResetId}`,
+      delay: opts?.delay,
+      priority: 1,
+      removeOnComplete: { count: 100 },
+      removeOnFail: { age: 7 * 86_400, count: 5000 },
+    },
+  );
+}
+
 export async function dispatchEmail(data: EmailJobData, opts?: { delay?: number }): Promise<void> {
   assertNoPlaintextSecretsInEmailPayload(data as unknown as Record<string, unknown>);
   await emailQueue.add('send-email', data, {
@@ -280,13 +335,18 @@ export async function dispatchNotification(data: NotificationJobData): Promise<v
 
 export async function dispatchAgentCommand(data: AgentCommandJobData): Promise<void> {
   await agentQueue.add('agent-command', data, {
+    jobId: `cmd-${data.commandId}`,
     priority: 1, // High priority
     attempts: 5,
   });
 }
 
 export async function dispatchPolicySync(data: PolicySyncJobData): Promise<void> {
-  await policySyncQueue.add('sync-policy', data);
+  // Coalesce burst policy-sync triggers per device within a 2-second bucket (BullMQ v5 colon-free jobId)
+  const bucket = Math.floor(Date.now() / 2000);
+  await policySyncQueue.add('sync-policy', data, {
+    jobId: `psync-${data.organizationId}-${data.deviceId}-${bucket}`,
+  });
 }
 
 export async function dispatchAnalyticsEvent(data: AnalyticsJobData): Promise<void> {

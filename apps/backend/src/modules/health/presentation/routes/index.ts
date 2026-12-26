@@ -11,10 +11,11 @@ import { env } from '@config/index';
  * GET /health/live    — Kubernetes liveness probe
  */
 export async function healthRoutes(app: FastifyInstance): Promise<void> {
-  // Liveness — is the process alive?
+  // Liveness — is the process alive? (Exempt from Redis rate limiter so Redis outage never causes K8s CrashLoopBackOff — T0K-BE-013)
   app.get(
     '/live',
     {
+      config: { rateLimit: false },
       schema: {
         tags: ['Health'],
         summary: 'Liveness probe',
@@ -35,10 +36,11 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // Readiness — are all dependencies ready?
+  // Readiness — are all dependencies ready? (Exempt from Redis rate limiter so probe always returns accurate dependency status)
   app.get(
     '/ready',
     {
+      config: { rateLimit: false },
       schema: {
         tags: ['Health'],
         summary: 'Readiness probe',
@@ -69,6 +71,15 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         isReady = false;
       }
 
+      // Check WebSocket Redis Pub/Sub subscriber when registered (T0K-REDIS-007)
+      if (typeof app.isWsSubscriberReady === 'function') {
+        const subOk = app.isWsSubscriberReady();
+        checks['wsSubscriber'] = subOk ? 'ok' : 'error';
+        if (!subOk) {
+          isReady = false;
+        }
+      }
+
       const statusCode = isReady ? 200 : 503;
       await reply.status(statusCode).send({
         status: isReady ? 'ready' : 'not-ready',
@@ -82,6 +93,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/startup',
     {
+      config: { rateLimit: false },
       schema: {
         tags: ['Health'],
         summary: 'Startup probe',

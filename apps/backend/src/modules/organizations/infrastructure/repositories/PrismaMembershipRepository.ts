@@ -1,5 +1,8 @@
 import type { PrismaClient } from '@/generated/prisma/client';
-import type { IMembershipRepository } from '../../domain/repositories/IMembershipRepository';
+import type {
+  IMembershipRepository,
+  OrganizationMemberDetails,
+} from '../../domain/repositories/IMembershipRepository';
 import { OrganizationMembershipEntity } from '../../domain/entities/OrganizationMembership.entity';
 
 type PrismaMembership = {
@@ -49,11 +52,50 @@ export class PrismaMembershipRepository implements IMembershipRepository {
         organizationId,
         ...(options?.isActive !== undefined ? { isActive: options.isActive } : {}),
       },
-      take: options?.limit ?? 20,
+      take: options?.limit ?? 50,
       ...(options?.cursor ? { cursor: { id: options.cursor }, skip: 1 } : {}),
       orderBy: { createdAt: 'asc' },
     });
     return records.map((r) => this.toDomain(r));
+  }
+
+  async findByOrganizationWithDetails(
+    organizationId: string,
+    options?: { isActive?: boolean; limit?: number; cursor?: string },
+  ): Promise<OrganizationMemberDetails[]> {
+    const records = await this.prisma.organizationMembership.findMany({
+      where: {
+        organizationId,
+        ...(options?.isActive !== undefined ? { isActive: options.isActive } : {}),
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            email: true,
+            firstName: true,
+            lastName: true,
+            isActive: true,
+          },
+        },
+        roles: {
+          where: { role: { deletedAt: null } },
+          include: { role: { select: { id: true, name: true } } },
+        },
+      },
+      take: options?.limit ?? 50,
+      ...(options?.cursor ? { cursor: { id: options.cursor }, skip: 1 } : {}),
+      orderBy: { createdAt: 'asc' },
+    });
+    return records.map((r) => ({
+      id: r.id,
+      userId: r.userId,
+      organizationId: r.organizationId,
+      isActive: r.isActive,
+      createdAt: r.createdAt,
+      user: r.user,
+      roles: r.roles.map((ur) => ({ roleId: ur.role.id, roleName: ur.role.name })),
+    }));
   }
 
   async findByUser(userId: string): Promise<OrganizationMembershipEntity[]> {
@@ -102,7 +144,7 @@ export class PrismaMembershipRepository implements IMembershipRepository {
 
   async getRoles(membershipId: string): Promise<Array<{ roleId: string; roleName: string }>> {
     const userRoles = await this.prisma.userRole.findMany({
-      where: { membershipId },
+      where: { membershipId, role: { deletedAt: null } },
       include: { role: { select: { id: true, name: true } } },
     });
     return userRoles.map((ur) => ({ roleId: ur.role.id, roleName: ur.role.name }));

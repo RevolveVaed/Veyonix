@@ -1,3 +1,25 @@
+import type { PrismaClient } from '@/generated/prisma/client';
+
+const E2E_ADMIN_PRISMA_KEY = '__veyonixE2eAdminPrisma';
+
+export function setE2eAdminPrisma(client: PrismaClient | null): void {
+  (globalThis as Record<string, unknown>)[E2E_ADMIN_PRISMA_KEY] = client;
+}
+
+/**
+ * Returns the migration-owner (DATABASE_URL) Prisma client managed by tests/e2e/setup.ts
+ * for seeding global read-only-at-runtime catalog tables (`permissions`, `role_permissions`,
+ * `agent_releases`) after T0K-DB-004 revoked DML on them from `veyonix_runtime`.
+ */
+export function getE2eAdminPrisma(): PrismaClient {
+  const client = (globalThis as Record<string, unknown>)[E2E_ADMIN_PRISMA_KEY] as
+    PrismaClient | undefined;
+  if (!client) {
+    throw new Error('E2E admin Prisma client is not initialized (tests/e2e/setup.ts did not run).');
+  }
+  return client;
+}
+
 /**
  * Safety guard ensuring integration and E2E test suites ONLY ever connect to
  * and mutate a dedicated disposable test database (whose name ends with `_test`).

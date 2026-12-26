@@ -14,7 +14,7 @@ export type QueueName = (typeof QueueNames)[keyof typeof QueueNames];
 export const queueConfig = {
   defaultJobOptions: {
     removeOnComplete: { count: 100 },
-    removeOnFail: { count: 500 },
+    removeOnFail: { age: 7 * 86_400, count: 5000 },
     attempts: 3,
     backoff: {
       type: 'exponential' as const,

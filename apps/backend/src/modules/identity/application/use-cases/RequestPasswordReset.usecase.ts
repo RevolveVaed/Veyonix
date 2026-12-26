@@ -1,4 +1,11 @@
 import { PrismaClient } from '@/generated/prisma/client';
+import { uuidv7 } from 'uuidv7';
+import { dispatchPasswordResetEmail } from '@/queues';
+import {
+  derivePasswordResetToken,
+  generateVerificationNonce,
+  hashVerificationToken,
+} from '../../infrastructure/services/VerificationTokenService';
 import type { IUserRepository } from '../../domain/repositories/IUserRepository';
 import type { IAuditLogger } from '../../domain/services/IAuditLogger';
 import type { ITokenService } from '../../domain/services/ITokenService';
@@ -22,8 +29,8 @@ export class RequestPasswordResetUseCase {
   constructor(private readonly deps: RequestPasswordResetDeps) {}
 
   /**
-   * Returns the event so the caller can dispatch an email via the event bus.
-   * Returns null if the email doesn't exist — we silently succeed to prevent enumeration.
+   * Creates a single-use HKDF-derived password reset record and enqueues a non-secret
+   * email job (`T0K-REDIS-003`). Returns null if the email doesn't exist to prevent enumeration.
    */
   async execute(
     email: string,
@@ -41,20 +48,40 @@ export class RequestPasswordResetUseCase {
       data: { usedAt: new Date() },
     });
 
-    // Generate a new token
-    const rawToken = this.deps.tokenService.generateRefreshToken();
-    const tokenHash = this.deps.tokenService.hashToken(rawToken);
+    // T0K-REDIS-003: Derive token deterministically from persisted nonce so ZERO plaintext reset tokens enter Redis
+    const passwordResetId = uuidv7();
+    const tokenNonce = generateVerificationNonce();
+    const rawToken = derivePasswordResetToken({
+      passwordResetId,
+      userId: user.id,
+      nonce: tokenNonce,
+    });
+    const tokenHash = hashVerificationToken(rawToken);
 
     const expiresAt = new Date();
     expiresAt.setSeconds(expiresAt.getSeconds() + this.deps.config.resetTokenTtlSeconds);
 
     await this.deps.prisma.passwordReset.create({
       data: {
+        id: passwordResetId,
         userId: user.id,
         tokenHash,
+        tokenNonce,
+        deliveryStatus: 'PENDING',
         expiresAt,
         requestedFromIp: ctx.ipAddress,
       },
+    });
+
+    // Enqueue non-secret job reference; if Redis is transiently down, cleanup outbox sweep retries PENDING rows
+    await dispatchPasswordResetEmail({
+      passwordResetId,
+      userId: user.id,
+      correlationId: ctx.correlationId,
+    }).catch((err: unknown) => {
+      process.stderr.write(
+        `[password-reset] Failed to enqueue reset email job for ${passwordResetId}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
     });
 
     await this.deps.auditLogger.log({

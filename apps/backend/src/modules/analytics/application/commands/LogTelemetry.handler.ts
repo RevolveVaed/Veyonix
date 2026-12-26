@@ -1,9 +1,23 @@
 import { PolicyAction } from '@veyonix/shared-types';
 import { generateId } from '@shared/utils/id';
 import { DomainEventType, publishEvent } from '@shared/events/event-bus';
-import { sanitizeTelemetryUrl } from '@modules/privacy/domain/TelemetrySanitizer';
+import {
+  sanitizeTelemetryUrl,
+  scrubInlineSecrets,
+} from '@modules/privacy/domain/TelemetrySanitizer';
 import type { AnalyticsRepository } from '../../domain/repositories/analytics.repository';
 import type { LogTelemetryCommand } from './LogTelemetry.command';
+
+export interface PendingTelemetryAlert {
+  aggregateId: string;
+  organizationId: string;
+  payload: {
+    type: 'BLOCKED_CONTENT' | 'SUSPICIOUS_APP';
+    severity: 'MEDIUM' | 'HIGH';
+    message: string;
+    deviceId: string;
+  };
+}
 
 export class LogTelemetryHandler {
   private readonly analyticsRepository: AnalyticsRepository;
@@ -12,12 +26,19 @@ export class LogTelemetryHandler {
     this.analyticsRepository = dependencies.analyticsRepository;
   }
 
+  /**
+   * Persists sanitized website visits and application usages inside the active DB transaction
+   * and returns alert events to be published AFTER PostgreSQL commits (T0K-BE-012 / T0K-DB-006).
+   */
   async handle(
     deviceId: string,
     organizationId: string,
     command: LogTelemetryCommand,
-  ): Promise<void> {
-    // 1. Process Website Visits (T0F-E2: strip query strings, fragments & secrets before storage/events)
+    options?: { deferEventPublish?: boolean },
+  ): Promise<PendingTelemetryAlert[]> {
+    const pendingAlerts: PendingTelemetryAlert[] = [];
+
+    // 1. Process Website Visits (T0F-E2 & T0K-BE-012: sanitize URL, domain, title & category before storage)
     if (command.visits.length > 0) {
       const visitsToSave = command.visits.map((v) => {
         const norm = sanitizeTelemetryUrl(v.url);
@@ -27,8 +48,8 @@ export class LogTelemetryHandler {
           deviceId,
           url: norm.sanitizedUrl,
           domain: norm.domain || sanitizeTelemetryUrl(v.domain).domain,
-          title: v.title ? v.title.slice(0, 256) : undefined,
-          category: v.category,
+          title: v.title ? scrubInlineSecrets(v.title).slice(0, 256) : undefined,
+          category: v.category ? scrubInlineSecrets(v.category).slice(0, 128) : undefined,
           durationMs: v.durationMs,
           action: v.action,
           visitedAt: v.visitedAt,
@@ -37,10 +58,9 @@ export class LogTelemetryHandler {
 
       await this.analyticsRepository.saveWebsiteVisits(visitsToSave);
 
-      // Emit block alerts for blocked sites
       for (const visit of visitsToSave) {
         if (visit.action === PolicyAction.BLOCK) {
-          await publishEvent(DomainEventType.ALERT_GENERATED, {
+          pendingAlerts.push({
             aggregateId: visit.id,
             organizationId,
             payload: {
@@ -54,14 +74,14 @@ export class LogTelemetryHandler {
       }
     }
 
-    // 2. Process App Usages
+    // 2. Process App Usages (sanitize appName and bundleId)
     if (command.appUsages.length > 0) {
       const usagesToSave = command.appUsages.map((u) => ({
         id: generateId(),
         organizationId,
         deviceId,
-        appName: u.appName,
-        bundleId: u.bundleId,
+        appName: scrubInlineSecrets(u.appName).slice(0, 255),
+        bundleId: u.bundleId ? scrubInlineSecrets(u.bundleId).slice(0, 255) : undefined,
         durationMs: u.durationMs,
         startedAt: u.startedAt,
         endedAt: u.endedAt,
@@ -70,10 +90,9 @@ export class LogTelemetryHandler {
 
       await this.analyticsRepository.saveApplicationUsage(usagesToSave);
 
-      // Emit block alerts for blocked apps
       for (const usage of usagesToSave) {
         if (usage.isBlocked) {
-          await publishEvent(DomainEventType.ALERT_GENERATED, {
+          pendingAlerts.push({
             aggregateId: usage.id,
             organizationId,
             payload: {
@@ -85,6 +104,22 @@ export class LogTelemetryHandler {
           });
         }
       }
+    }
+
+    if (!options?.deferEventPublish && pendingAlerts.length > 0) {
+      await LogTelemetryHandler.publishAlerts(pendingAlerts);
+    }
+
+    return pendingAlerts;
+  }
+
+  static async publishAlerts(alerts: PendingTelemetryAlert[]): Promise<void> {
+    for (const alert of alerts) {
+      await publishEvent(DomainEventType.ALERT_GENERATED, {
+        aggregateId: alert.aggregateId,
+        organizationId: alert.organizationId,
+        payload: alert.payload,
+      });
     }
   }
 }

@@ -5,6 +5,7 @@ import type Redis from 'ioredis';
 import * as crypto from 'node:crypto';
 import * as argon2 from 'argon2';
 import { createApp } from '../../../src/app';
+import { getE2eAdminPrisma } from '../../helpers/test-db-guard';
 import {
   authenticateAgentWithEd25519,
   generateTestEd25519Identity,
@@ -59,9 +60,10 @@ describe('Phase 2A — Fastify 5.12.8 Platform, Security & Concurrency E2E (T-01
   const nextIp = (): string => `10.77.${Math.floor(ipCounter / 200)}.${(ipCounter++ % 200) + 1}`;
 
   async function seedRoleAndOrgFixtures(): Promise<void> {
+    const adminPrisma = getE2eAdminPrisma();
     const permIds = new Map<string, string>();
     for (const key of ALL_PERMISSIONS) {
-      const perm = await prisma.permission.upsert({
+      const perm = await adminPrisma.permission.upsert({
         where: { key },
         update: {},
         create: { key, description: key },
@@ -87,7 +89,7 @@ describe('Phase 2A — Fastify 5.12.8 Platform, Security & Concurrency E2E (T-01
 
     for (const key of ALL_PERMISSIONS) {
       const permissionId = permIds.get(key)!;
-      await prisma.rolePermission.upsert({
+      await adminPrisma.rolePermission.upsert({
         where: { roleId_permissionId: { roleId: orgAdminRole.id, permissionId } },
         update: {},
         create: { roleId: orgAdminRole.id, permissionId },

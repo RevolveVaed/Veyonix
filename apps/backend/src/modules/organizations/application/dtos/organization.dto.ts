@@ -45,7 +45,7 @@ export const ListMembersSchema = z.object({
     (v) => (v === 'true' ? true : v === 'false' ? false : v),
     z.boolean().optional(),
   ),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(20),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(20),
   cursor: z.string().optional(),
 });
 export type ListMembersDto = z.infer<typeof ListMembersSchema>;
@@ -71,11 +71,20 @@ export interface OrganizationResultDto {
   createdAt: string;
 }
 
+export interface MembershipUserSummaryDto {
+  id: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  isActive: boolean;
+}
+
 export interface MembershipResultDto {
   id: string;
   userId: string;
   organizationId: string;
   isActive: boolean;
+  user?: MembershipUserSummaryDto;
   roles: Array<{ roleId: string; roleName: string }>;
   createdAt: string;
 }

@@ -14,6 +14,8 @@ import {
   HierarchicalAuthorizationService,
   type ScopeTarget,
 } from '@modules/identity/application/services/HierarchicalAuthorizationService';
+import type { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
+import type { RedisSessionCache } from '@modules/identity/infrastructure/services/RedisSessionCache';
 import { sanitizeTelemetryPayload, sanitizeTelemetryUrl } from '../domain/TelemetrySanitizer';
 
 export interface RetentionDefaultSpec {
@@ -66,6 +68,8 @@ export class PrivacyGovernanceService {
       storageProvider: StorageProvider;
       auditLogger: IAuditLogger;
       hierarchicalAuth: HierarchicalAuthorizationService;
+      redisPolicyCache?: RedisPolicyCache;
+      sessionCache?: RedisSessionCache;
     },
   ) {}
 
@@ -305,6 +309,7 @@ export class PrivacyGovernanceService {
             OR: [{ expiresAt: { lt: new Date() } }, { createdAt: { lt: cutoff } }],
           },
           select: { id: true, artifactPath: true },
+          take: 500,
         });
         eligibleCount = expiredExports.length;
         if (!input.dryRun && expiredExports.length > 0) {
@@ -312,12 +317,15 @@ export class PrivacyGovernanceService {
             if (exp.artifactPath) {
               await this.deps.storageProvider.delete(exp.artifactPath).catch(() => undefined);
             }
-            await this.deps.prisma.privacyDataRequest.update({
-              where: { id: exp.id },
-              data: { artifactPath: null },
-            });
-            deletedCount += 1;
           }
+          const purged = await this.deps.prisma.privacyDataRequest.updateMany({
+            where: {
+              id: { in: expiredExports.map((e) => e.id) },
+              organizationId: input.organizationId,
+            },
+            data: { artifactPath: null },
+          });
+          deletedCount = purged.count;
         }
       } else if (pol.category === 'AUDIT_LOGS') {
         eligibleCount = await this.deps.prisma.auditLog.count({
@@ -451,6 +459,8 @@ export class PrivacyGovernanceService {
       targetDeviceIds = Array.from(new Set(userAssignments.map((a) => a.deviceId)));
     }
 
+    const ingestPruneFloor = new Date(fromDate.getTime() - 86_400_000);
+
     if (categories.includes('TELEMETRY_ACTIVITY')) {
       const rows =
         targetDeviceIds !== null && targetDeviceIds.length === 0
@@ -471,6 +481,7 @@ export class PrivacyGovernanceService {
                 FROM "telemetry_activity_events"
                 WHERE "organizationId" = ${input.organizationId}::uuid
                   AND "deviceId" = ANY(${targetDeviceIds}::uuid[])
+                  AND "ingestedAt" >= ${ingestPruneFloor}
                   AND "occurredAt" >= ${fromDate} AND "occurredAt" <= ${toDate}
                 ORDER BY "occurredAt" DESC
                 LIMIT ${MAX_EXPORT_ROWS_PER_CATEGORY}
@@ -489,6 +500,7 @@ export class PrivacyGovernanceService {
                 SELECT "eventId", "deviceId", "occurredAt", "eventType", "action", "target", "payload"
                 FROM "telemetry_activity_events"
                 WHERE "organizationId" = ${input.organizationId}::uuid
+                  AND "ingestedAt" >= ${ingestPruneFloor}
                   AND "occurredAt" >= ${fromDate} AND "occurredAt" <= ${toDate}
                 ORDER BY "occurredAt" DESC
                 LIMIT ${MAX_EXPORT_ROWS_PER_CATEGORY}
@@ -519,13 +531,14 @@ export class PrivacyGovernanceService {
                   memoryUsedMb: number | null;
                   memoryTotalMb: number | null;
                   diskFreeGb: number | null;
-                  uptimeSecs: number | null;
+                  uptimeSecs: bigint | number | null;
                 }>
               >`
                 SELECT "eventId", "deviceId", "occurredAt", "cpuPercent", "memoryUsedMb", "memoryTotalMb", "diskFreeGb", "uptimeSecs"
                 FROM "telemetry_host_metrics"
                 WHERE "organizationId" = ${input.organizationId}::uuid
                   AND "deviceId" = ANY(${targetDeviceIds}::uuid[])
+                  AND "ingestedAt" >= ${ingestPruneFloor}
                   AND "occurredAt" >= ${fromDate} AND "occurredAt" <= ${toDate}
                 ORDER BY "occurredAt" DESC
                 LIMIT ${MAX_EXPORT_ROWS_PER_CATEGORY}
@@ -539,18 +552,22 @@ export class PrivacyGovernanceService {
                   memoryUsedMb: number | null;
                   memoryTotalMb: number | null;
                   diskFreeGb: number | null;
-                  uptimeSecs: number | null;
+                  uptimeSecs: bigint | number | null;
                 }>
               >`
                 SELECT "eventId", "deviceId", "occurredAt", "cpuPercent", "memoryUsedMb", "memoryTotalMb", "diskFreeGb", "uptimeSecs"
                 FROM "telemetry_host_metrics"
                 WHERE "organizationId" = ${input.organizationId}::uuid
+                  AND "ingestedAt" >= ${ingestPruneFloor}
                   AND "occurredAt" >= ${fromDate} AND "occurredAt" <= ${toDate}
                 ORDER BY "occurredAt" DESC
                 LIMIT ${MAX_EXPORT_ROWS_PER_CATEGORY}
               `;
+      // T0K-DB-002 (P0): Convert PostgreSQL BIGINT `uptimeSecs` before JSON.stringify so exports never crash with 500
       dataSection['telemetryHostMetrics'] = rows.map((r) => ({
         ...r,
+        uptimeSecs:
+          r.uptimeSecs !== null && r.uptimeSecs !== undefined ? Number(r.uptimeSecs) : null,
         occurredAt: r.occurredAt.toISOString(),
       }));
       counts['telemetryHostMetrics'] = rows.length;
@@ -609,52 +626,69 @@ export class PrivacyGovernanceService {
     const artifactKey = `privacy-exports/${input.organizationId}/${requestId}.json`;
     await this.deps.storageProvider.upload(artifactKey, serialized, 'application/json');
 
-    const record = await this.deps.prisma.privacyDataRequest.create({
-      data: {
-        id: requestId,
+    let record;
+    try {
+      record = await this.deps.prisma.privacyDataRequest.create({
+        data: {
+          id: requestId,
+          organizationId: input.organizationId,
+          requestType: 'EXPORT',
+          subjectType: input.subjectType,
+          subjectId: input.subjectId,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          status: 'COMPLETED',
+          categories,
+          dryRun: false,
+          requestedBy: input.actorId,
+          approvedBy: input.actorId,
+          artifactPath: artifactKey,
+          expiresAt,
+          resultSummary: {
+            counts,
+            byteSize: serialized.byteLength,
+            sha256: crypto.createHash('sha256').update(serialized).digest('hex'),
+          } as unknown as Prisma.InputJsonValue,
+          completedAt: new Date(),
+        },
+      });
+
+      await this.deps.auditLogger.log({
+        action: 'PRIVACY_EXPORT_COMPLETED',
+        actorId: input.actorId,
+        targetId: record.id,
         organizationId: input.organizationId,
-        requestType: 'EXPORT',
-        subjectType: input.subjectType,
-        subjectId: input.subjectId,
-        scopeType: scope.scopeType,
-        scopeId: scope.scopeId,
-        status: 'COMPLETED',
-        categories,
-        dryRun: false,
-        requestedBy: input.actorId,
-        approvedBy: input.actorId,
-        artifactPath: artifactKey,
-        expiresAt,
-        resultSummary: {
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: input.correlationId ?? null,
+        ipAddress: input.ipAddress ?? null,
+        details: {
+          subjectType: input.subjectType,
+          subjectId: input.subjectId,
           counts,
-          byteSize: serialized.byteLength,
-          sha256: crypto.createHash('sha256').update(serialized).digest('hex'),
-        } as unknown as Prisma.InputJsonValue,
-        completedAt: new Date(),
-      },
-    });
+          expiresAt: expiresAt.toISOString(),
+        },
+      });
+    } catch (err) {
+      // Clean up orphaned artifact file if DB persistence fails (T0K-BE-011)
+      await this.deps.storageProvider.delete(artifactKey).catch(() => undefined);
+      throw err;
+    }
 
-    await this.deps.auditLogger.log({
-      action: 'PRIVACY_EXPORT_COMPLETED',
-      actorId: input.actorId,
-      targetId: record.id,
-      organizationId: input.organizationId,
-      source: 'WEB',
-      severity: 'INFO',
-      correlationId: input.correlationId ?? null,
-      ipAddress: input.ipAddress ?? null,
-      details: {
-        subjectType: input.subjectType,
-        subjectId: input.subjectId,
-        counts,
-        expiresAt: expiresAt.toISOString(),
-      },
-    });
-
-    return record;
+    // T0K-BE-011: Never expose internal storage `artifactPath` in external API responses
+    const { artifactPath: _strippedPath, ...publicRecord } = record;
+    return { ...publicRecord, hasArtifact: Boolean(_strippedPath) };
   }
 
-  async downloadExport(input: { organizationId: string; exportId: string; actorId: string }) {
+  /**
+   * Authorizes and resolves an export artifact record inside an RLS transaction
+   * without performing disk I/O or rolling back expiry purges on error (T0K-BE-011 / T0K-DB-006).
+   */
+  async prepareDownloadExport(input: {
+    organizationId: string;
+    exportId: string;
+    actorId: string;
+  }) {
     const req = await this.deps.prisma.privacyDataRequest.findFirst({
       where: {
         id: input.exportId,
@@ -680,31 +714,53 @@ export class PrivacyGovernanceService {
     }
 
     if (req.expiresAt && req.expiresAt.getTime() < Date.now()) {
-      await this.deps.storageProvider.delete(req.artifactPath).catch(() => undefined);
       await this.deps.prisma.privacyDataRequest.update({
         where: { id: req.id },
         data: { artifactPath: null },
       });
-      throw new ForbiddenError('This privacy export artifact has expired and has been purged.');
+      return { expired: true as const, artifactPath: req.artifactPath, recordId: req.id };
     }
 
-    const content = await this.deps.storageProvider.download(req.artifactPath);
-    await this.deps.auditLogger
-      .log({
-        action: 'TELEMETRY_READ_AUDITED',
-        actorId: input.actorId,
-        targetId: req.id,
-        organizationId: input.organizationId,
-        source: 'WEB',
-        severity: 'INFO',
-        details: {
-          endpoint: 'downloadExport',
-          subjectType: req.subjectType,
-          subjectId: req.subjectId,
-        },
-      })
-      .catch(() => undefined);
-    return { record: req, content };
+    await this.deps.auditLogger.log({
+      action: 'TELEMETRY_READ_AUDITED',
+      actorId: input.actorId,
+      targetId: req.id,
+      organizationId: input.organizationId,
+      source: 'WEB',
+      severity: 'INFO',
+      details: {
+        endpoint: 'downloadExport',
+        subjectType: req.subjectType,
+        subjectId: req.subjectId,
+      },
+    });
+
+    return { expired: false as const, artifactPath: req.artifactPath, recordId: req.id };
+  }
+
+  async readExportArtifact(artifactPath: string): Promise<Buffer> {
+    try {
+      return await this.deps.storageProvider.download(artifactPath);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new NotFoundError('Privacy export artifact is no longer available in storage.');
+      }
+      throw err;
+    }
+  }
+
+  async purgeExportArtifact(artifactPath: string): Promise<void> {
+    await this.deps.storageProvider.delete(artifactPath).catch(() => undefined);
+  }
+
+  async downloadExport(input: { organizationId: string; exportId: string; actorId: string }) {
+    const prepared = await this.prepareDownloadExport(input);
+    if (prepared.expired) {
+      await this.purgeExportArtifact(prepared.artifactPath);
+      throw new ForbiddenError('This privacy export artifact has expired and has been purged.');
+    }
+    const content = await this.readExportArtifact(prepared.artifactPath);
+    return { record: { id: prepared.recordId }, content };
   }
 
   /**
@@ -729,14 +785,15 @@ export class PrivacyGovernanceService {
       subjectId: input.subjectId,
     });
 
-    // Legal hold check across all non-audit categories
+    // Legal hold check across all non-audit categories INCLUDING EXPORT_ARTIFACTS (T0K-BE-011)
     const policies = await this.listRetentionPolicies(input.organizationId);
     const activeHolds = policies.filter(
       (p) =>
         p.legalHold &&
         (p.category === 'TELEMETRY_ACTIVITY' ||
           p.category === 'TELEMETRY_HOST_METRICS' ||
-          p.category === 'DEVICE_COMMANDS'),
+          p.category === 'DEVICE_COMMANDS' ||
+          p.category === 'EXPORT_ARTIFACTS'),
     );
 
     if (activeHolds.length > 0) {
@@ -817,10 +874,30 @@ export class PrivacyGovernanceService {
         await this.deps.prisma.deviceAssignment.deleteMany({
           where: { organizationId: input.organizationId, deviceId: input.subjectId },
         });
-        // Clear Redis compiled policy cache for device
-        await this.deps.redis
-          .del(`veyonix:policy:device:${input.subjectId}`)
-          .catch(() => undefined);
+        // T0K-BE-011 / T0K-REDIS-002: Clear compiled policies, group memberships, cached IP/metrics, and REAL Redis policy key
+        await this.deps.prisma.compiledPolicy.deleteMany({
+          where: { organizationId: input.organizationId, deviceId: input.subjectId },
+        });
+        await this.deps.prisma.deviceGroupMembership.deleteMany({
+          where: { deviceId: input.subjectId },
+        });
+        await this.deps.prisma.device.updateMany({
+          where: { id: input.subjectId, organizationId: input.organizationId },
+          data: {
+            latestMetrics: null as unknown as Prisma.InputJsonValue,
+            lastIp: null,
+            lastPolicyHash: null,
+          },
+        });
+        if (this.deps.redisPolicyCache) {
+          await this.deps.redisPolicyCache
+            .invalidate(input.subjectId, input.organizationId)
+            .catch(() => undefined);
+        } else {
+          await this.deps.redis
+            .del(`policy:compiled:${input.subjectId}`, `veyonix:policy:compiled:${input.subjectId}`)
+            .catch(() => undefined);
+        }
       }
     } else {
       // USER subject erasure within organization boundary
@@ -840,42 +917,91 @@ export class PrivacyGovernanceService {
       summary['scopedRoleAssignments'] = scopedCnt;
 
       if (!input.dryRun) {
+        const now = new Date();
         const activeSessions = await this.deps.prisma.session.findMany({
-          where: { organizationId: input.organizationId, userId: input.subjectId, revokedAt: null },
+          where: {
+            userId: input.subjectId,
+            revokedAt: null,
+            OR: [{ organizationId: input.organizationId }, { organizationId: null }],
+          },
           select: { id: true },
         });
+        const sessionIds = activeSessions.map((s) => s.id);
+
         await this.deps.prisma.deviceAssignment.deleteMany({
           where: { organizationId: input.organizationId, userId: input.subjectId },
         });
         await this.deps.prisma.session.updateMany({
-          where: { organizationId: input.organizationId, userId: input.subjectId, revokedAt: null },
-          data: { revokedAt: new Date(), revokedReason: 'PRIVACY_ERASURE' },
+          where: {
+            userId: input.subjectId,
+            revokedAt: null,
+            OR: [{ organizationId: input.organizationId }, { organizationId: null }],
+          },
+          data: { revokedAt: now, revokedReason: 'PRIVACY_ERASURE' },
         });
+        // T0K-BE-011: Revoke refresh tokens bound to erased org sessions
+        if (sessionIds.length > 0) {
+          await this.deps.prisma.refreshToken.updateMany({
+            where: { sessionId: { in: sessionIds }, revokedAt: null },
+            data: { revokedAt: now },
+          });
+        }
         await this.deps.prisma.scopedRoleAssignment.updateMany({
           where: { organizationId: input.organizationId, userId: input.subjectId, revokedAt: null },
           data: {
-            revokedAt: new Date(),
+            revokedAt: now,
             revokedBy: input.actorId,
             revokedReason: 'PRIVACY_ERASURE',
           },
         });
-        // T0G-SEC-007: Immediately evict revoked sessions and permission cache in Redis
-        const redisKeys = [
-          `permissions:${input.subjectId}:${input.organizationId}`,
-          ...activeSessions.map((s) => `session:${s.id}`),
-        ];
-        if (redisKeys.length > 0) {
-          await this.deps.redis.del(...redisKeys).catch(() => undefined);
+        // T0K-BE-011: Deactivate organization membership & clear legacy org roles so erased member cannot re-login into org
+        const membership = await this.deps.prisma.organizationMembership.findUnique({
+          where: {
+            userId_organizationId: {
+              userId: input.subjectId,
+              organizationId: input.organizationId,
+            },
+          },
+          select: { id: true },
+        });
+        if (membership) {
+          await this.deps.prisma.userRole.deleteMany({
+            where: { membershipId: membership.id },
+          });
+          await this.deps.prisma.organizationMembership.update({
+            where: { id: membership.id },
+            data: { isActive: false },
+          });
         }
-        if (activeSessions.length > 0) {
-          await this.deps.redis
-            .srem(`user:sessions:${input.subjectId}`, ...activeSessions.map((s) => s.id))
+
+        // T0G-SEC-007 & T0K-REDIS-008: Evict revoked sessions and permission cache via RedisSessionCache
+        if (this.deps.sessionCache) {
+          await this.deps.sessionCache
+            .invalidatePermissions(input.subjectId, input.organizationId)
             .catch(() => undefined);
+          for (const sid of sessionIds) {
+            await this.deps.sessionCache
+              .invalidateSession(sid, input.subjectId)
+              .catch(() => undefined);
+          }
+        } else {
+          const redisKeys = [
+            `permissions:${input.subjectId}:${input.organizationId}`,
+            ...sessionIds.map((sid) => `session:${sid}`),
+          ];
+          if (redisKeys.length > 0) {
+            await this.deps.redis.del(...redisKeys).catch(() => undefined);
+          }
+          if (sessionIds.length > 0) {
+            await this.deps.redis
+              .srem(`user:sessions:${input.subjectId}`, ...sessionIds)
+              .catch(() => undefined);
+          }
         }
       }
     }
 
-    // Purge any subject export artifacts when executing erasure
+    // Purge any subject export artifacts when executing erasure (batch updateMany)
     if (!input.dryRun) {
       const subjectExports = await this.deps.prisma.privacyDataRequest.findMany({
         where: {
@@ -886,18 +1012,29 @@ export class PrivacyGovernanceService {
           artifactPath: { not: null },
         },
         select: { id: true, artifactPath: true },
+        take: 500,
       });
       for (const exp of subjectExports) {
         if (exp.artifactPath) {
           await this.deps.storageProvider.delete(exp.artifactPath).catch(() => undefined);
         }
-        await this.deps.prisma.privacyDataRequest.update({
-          where: { id: exp.id },
+      }
+      if (subjectExports.length > 0) {
+        await this.deps.prisma.privacyDataRequest.updateMany({
+          where: {
+            id: { in: subjectExports.map((e) => e.id) },
+            organizationId: input.organizationId,
+          },
           data: { artifactPath: null },
         });
       }
       summary['purgedExportArtifacts'] = subjectExports.length;
     }
+
+    const erasedCategories: PrivacyDataCategory[] =
+      input.subjectType === 'DEVICE'
+        ? ['TELEMETRY_ACTIVITY', 'TELEMETRY_HOST_METRICS', 'DEVICE_COMMANDS', 'EXPORT_ARTIFACTS']
+        : ['EXPORT_ARTIFACTS'];
 
     const record = await this.deps.prisma.privacyDataRequest.create({
       data: {
@@ -908,12 +1045,7 @@ export class PrivacyGovernanceService {
         scopeType: scope.scopeType,
         scopeId: scope.scopeId,
         status: input.dryRun ? 'DRY_RUN' : 'COMPLETED',
-        categories: [
-          'TELEMETRY_ACTIVITY',
-          'TELEMETRY_HOST_METRICS',
-          'DEVICE_COMMANDS',
-          'EXPORT_ARTIFACTS',
-        ],
+        categories: erasedCategories,
         dryRun: input.dryRun,
         requestedBy: input.actorId,
         approvedBy: input.dryRun ? null : input.actorId,

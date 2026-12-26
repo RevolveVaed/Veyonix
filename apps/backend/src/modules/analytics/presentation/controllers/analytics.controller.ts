@@ -23,6 +23,7 @@ import type { HierarchicalAuthorizationService } from '@modules/identity/applica
 import {
   sanitizeTelemetryPayload,
   sanitizeTelemetryUrl,
+  scrubInlineSecrets,
 } from '@modules/privacy/domain/TelemetrySanitizer';
 import { ok } from '@shared/response/envelope';
 import { ForbiddenError, UnauthorizedError } from '@shared/errors/DomainError';
@@ -43,6 +44,7 @@ const OrgEventsQuerySchema = z.object({
   to: z.coerce.date().optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   cursor: z.coerce.date().optional(),
+  cursorEventId: z.string().uuid().optional(),
 });
 
 export class AnalyticsController {
@@ -92,17 +94,23 @@ export class AnalyticsController {
     }
 
     const command = logTelemetrySchema.parse(request.body);
-    await withDeviceContext(
+    const pendingAlerts = await withDeviceContext(
       this.prisma,
       {
         tenantId: device.tenantId,
         organizationId: device.organizationId,
         deviceId: device.id,
       },
-      async () => {
-        await this.logTelemetryHandler.handle(device.id, device.organizationId, command);
-      },
+      async () =>
+        this.logTelemetryHandler.handle(device.id, device.organizationId, command, {
+          deferEventPublish: true,
+        }),
     );
+
+    // T0K-DB-006: Publish Redis/BullMQ domain alerts strictly AFTER PostgreSQL commit
+    if (pendingAlerts.length > 0) {
+      await LogTelemetryHandler.publishAlerts(pendingAlerts);
+    }
 
     await reply.status(204).send();
   }
@@ -147,21 +155,32 @@ export class AnalyticsController {
         this.analyticsRepository.getDeviceActivitySummary(device.id),
       ]);
 
-      await this.auditLogger
-        .log({
-          action: 'TELEMETRY_READ_AUDITED',
-          actorId: request.user!.id,
-          targetId: device.id,
-          organizationId: device.organizationId,
-          source: 'WEB',
-          severity: 'INFO',
-          correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-          ipAddress: request.ip,
-          details: { endpoint: 'getDeviceActivity', limit },
-        })
-        .catch(() => undefined);
+      await this.auditLogger.log({
+        action: 'TELEMETRY_READ_AUDITED',
+        actorId: request.user!.id,
+        targetId: device.id,
+        organizationId: device.organizationId,
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: { endpoint: 'getDeviceActivity', limit },
+      });
 
-      return { visits, usages, summary };
+      // T0K-BE-012: Defense-in-depth read-side sanitization on website visits and app usages
+      const sanitizedVisits = visits.map((v) => ({
+        ...v,
+        url: sanitizeTelemetryUrl(v.url).sanitizedUrl,
+        title: v.title ? scrubInlineSecrets(v.title) : v.title,
+        category: v.category ? scrubInlineSecrets(v.category) : v.category,
+      }));
+      const sanitizedUsages = usages.map((u) => ({
+        ...u,
+        appName: scrubInlineSecrets(u.appName),
+        bundleId: u.bundleId ? scrubInlineSecrets(u.bundleId) : u.bundleId,
+      }));
+
+      return { visits: sanitizedVisits, usages: sanitizedUsages, summary };
     };
 
     const activity = isSuperAdmin
@@ -234,6 +253,7 @@ export class AnalyticsController {
       const accessibleDevices = await this.prisma.device.findMany({
         where: scopeFilter.where,
         select: { id: true, hostname: true },
+        take: 2000,
       });
       const deviceNameById = new Map(accessibleDevices.map((d) => [d.id, d.hostname]));
       const allowedDeviceIds = accessibleDevices.map((d) => d.id);
@@ -248,10 +268,27 @@ export class AnalyticsController {
           events: [],
           summary: { total: 0, blocked: 0, warned: 0, allowed: 0 },
           nextCursor: null as string | null,
+          nextCursorEventId: null as string | null,
         };
       }
 
+      // T0K-BE-014 / T0K-DB-007 / T0K-DB-010: Push eventType/action/q filters, ingestedAt partition pruning,
+      // and (occurredAt, eventId) tuple keyset cursor directly into PostgreSQL.
       const upperBound = query.cursor ?? toDate;
+      const ingestPruneFloor = new Date(fromDate.getTime() - 86_400_000);
+      const eventTypePattern =
+        query.eventType && query.eventType !== 'all' ? `%${query.eventType.trim()}%` : null;
+      const actionFilter =
+        query.action && query.action !== 'all' ? query.action.trim().toUpperCase() : null;
+      const qRaw = query.q?.trim() || null;
+      const qPattern = qRaw ? `%${qRaw}%` : null;
+      const qMatchingDeviceIds = qRaw
+        ? targetDeviceIds.filter((id) =>
+            (deviceNameById.get(id) ?? '').toLowerCase().includes(qRaw.toLowerCase()),
+          )
+        : [];
+      const cursorEventId = query.cursorEventId ?? null;
+
       const rows = await this.prisma.$queryRaw<
         Array<{
           eventId: string;
@@ -267,13 +304,28 @@ export class AnalyticsController {
         FROM "telemetry_activity_events"
         WHERE "organizationId" = ${orgId}::uuid
           AND "deviceId" = ANY(${targetDeviceIds}::uuid[])
+          AND "ingestedAt" >= ${ingestPruneFloor}
           AND "occurredAt" >= ${fromDate}
-          AND "occurredAt" < ${upperBound}
-        ORDER BY "occurredAt" DESC
-        LIMIT ${query.limit * 2}
+          AND (
+            (${cursorEventId}::uuid IS NULL AND "occurredAt" < ${upperBound})
+            OR (
+              ${cursorEventId}::uuid IS NOT NULL
+              AND ("occurredAt", "eventId") < (${upperBound}, ${cursorEventId}::uuid)
+            )
+          )
+          AND (${eventTypePattern}::text IS NULL OR "eventType" ILIKE ${eventTypePattern})
+          AND (${actionFilter}::text IS NULL OR UPPER("action") = ${actionFilter})
+          AND (
+            ${qPattern}::text IS NULL
+            OR "target" ILIKE ${qPattern}
+            OR "eventType" ILIKE ${qPattern}
+            OR "deviceId" = ANY(${qMatchingDeviceIds}::uuid[])
+          )
+        ORDER BY "occurredAt" DESC, "eventId" DESC
+        LIMIT ${query.limit}
       `;
 
-      let filtered = rows.map((r) => ({
+      const pageRows = rows.map((r) => ({
         id: r.eventId,
         deviceId: r.deviceId,
         deviceHostname: deviceNameById.get(r.deviceId) ?? r.deviceId,
@@ -284,56 +336,36 @@ export class AnalyticsController {
         payload: sanitizeTelemetryPayload(r.payload),
       }));
 
-      if (query.eventType && query.eventType !== 'all') {
-        const want = query.eventType.toUpperCase();
-        filtered = filtered.filter((e) => e.eventType.toUpperCase().includes(want));
-      }
-      if (query.action && query.action !== 'all') {
-        const want = query.action.toUpperCase();
-        filtered = filtered.filter((e) => e.action === want);
-      }
-      if (query.q && query.q.trim()) {
-        const needle = query.q.trim().toLowerCase();
-        filtered = filtered.filter(
-          (e) =>
-            e.deviceHostname.toLowerCase().includes(needle) ||
-            e.target.toLowerCase().includes(needle) ||
-            e.eventType.toLowerCase().includes(needle),
-        );
-      }
-
-      const pageRows = filtered.slice(0, query.limit);
       const summary = {
-        total: filtered.length,
-        blocked: filtered.filter((e) => e.action === 'BLOCK' || e.action === 'BLOCKED').length,
-        warned: filtered.filter((e) => e.action === 'WARN' || e.action === 'WARNED').length,
-        allowed: filtered.filter((e) => e.action === 'ALLOW' || e.action === 'ALLOWED').length,
+        total: pageRows.length,
+        blocked: pageRows.filter((e) => e.action === 'BLOCK' || e.action === 'BLOCKED').length,
+        warned: pageRows.filter((e) => e.action === 'WARN' || e.action === 'WARNED').length,
+        allowed: pageRows.filter((e) => e.action === 'ALLOW' || e.action === 'ALLOWED').length,
       };
       const last = pageRows[pageRows.length - 1];
 
-      await this.auditLogger
-        .log({
-          action: 'TELEMETRY_READ_AUDITED',
-          actorId: request.user!.id,
-          targetId: orgId,
-          organizationId: orgId,
-          source: 'WEB',
-          severity: 'INFO',
-          correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-          ipAddress: request.ip,
-          details: {
-            endpoint: 'listOrganizationEvents',
-            from: fromDate.toISOString(),
-            to: toDate.toISOString(),
-            returnedCount: pageRows.length,
-          },
-        })
-        .catch(() => undefined);
+      await this.auditLogger.log({
+        action: 'TELEMETRY_READ_AUDITED',
+        actorId: request.user!.id,
+        targetId: orgId,
+        organizationId: orgId,
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: {
+          endpoint: 'listOrganizationEvents',
+          from: fromDate.toISOString(),
+          to: toDate.toISOString(),
+          returnedCount: pageRows.length,
+        },
+      });
 
       return {
         events: pageRows,
         summary,
         nextCursor: pageRows.length === query.limit && last ? last.timestamp : null,
+        nextCursorEventId: pageRows.length === query.limit && last ? last.id : null,
       };
     });
 

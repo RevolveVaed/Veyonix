@@ -34,6 +34,7 @@ import {
   NON_TERMINAL_COMMAND_STATUSES,
   isTerminalCommandStatus,
 } from '@modules/devices/domain/command-state';
+import { sanitizeTelemetryPayload } from '@modules/privacy/domain/TelemetrySanitizer';
 import { RedisConnectionRegistry } from './redis-registry.adapter';
 
 export interface AgentWsFrame<T = unknown> {
@@ -61,6 +62,7 @@ export interface ConnectedAgent {
   tokenExpMs: number;
   connectedAt: Date;
   lastActivityAt: number;
+  consecutiveRedisErrors: number;
 }
 
 interface VerifiedWsUpgradeContext {
@@ -183,6 +185,8 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
   subscriber.on('error', (err) => {
     app.log.error({ err }, 'WebSocket Redis Pub/Sub subscriber error');
   });
+  // Expose subscriber readiness probe for `/health/ready` (T0K-REDIS-007)
+  app.decorate('isWsSubscriberReady', () => subscriber.status === 'ready');
 
   const nodeChannel = RedisConnectionRegistry.getNodeChannel(nodeAddress);
   const broadcastChannel = RedisConnectionRegistry.getBroadcastChannel();
@@ -231,56 +235,115 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
   });
 
   // Periodic sweep: enforce JWT expiration, revocation, liveness timeout, and Redis TTL refresh
+  // T0K-REDIS-007 & T0K-BE-009: Bounded-concurrency batching (50/chunk), safe post-Redis-restart
+  // re-registration (no fleet mass-disconnect storm), and fail-closed cutoff after repeated Redis errors.
+  const SWEEP_BATCH_SIZE = 50;
+  const MAX_CONSECUTIVE_REDIS_ERRORS = 3;
+  let sweepInProgress = false;
   const sweepIntervalMs = Math.max(
     10_000,
     Math.min(env.AGENT_HEARTBEAT_INTERVAL_MS, Math.floor(env.AGENT_OFFLINE_THRESHOLD_MS / 2)),
   );
   const livenessTimer = setInterval(() => {
-    const now = Date.now();
-    for (const agent of localRegistry.listAgents()) {
-      void (async () => {
-        if (now >= agent.tokenExpMs) {
-          sendAgentFrame(agent.socket, 'error', {
-            code: 'TOKEN_EXPIRED',
-            message: 'Device JWT expired; re-authenticate.',
-          });
-          agent.socket.close(4401, 'Device token expired');
-          return;
-        }
+    if (sweepInProgress) return;
+    sweepInProgress = true;
+    void (async () => {
+      try {
+        const now = Date.now();
+        const agents = localRegistry.listAgents();
+        for (let i = 0; i < agents.length; i += SWEEP_BATCH_SIZE) {
+          const chunk = agents.slice(i, i + SWEEP_BATCH_SIZE);
+          await Promise.all(
+            chunk.map(async (agent) => {
+              if (now >= agent.tokenExpMs) {
+                sendAgentFrame(agent.socket, 'error', {
+                  code: 'TOKEN_EXPIRED',
+                  message: 'Device JWT expired; re-authenticate.',
+                });
+                agent.socket.close(4401, 'Device token expired');
+                return;
+              }
 
-        if (now - agent.lastActivityAt > env.AGENT_OFFLINE_THRESHOLD_MS) {
-          app.log.warn({ deviceId: agent.deviceId }, 'Closing stale WebSocket agent (no pong)');
-          agent.socket.terminate();
-          return;
-        }
+              if (now - agent.lastActivityAt > env.AGENT_OFFLINE_THRESHOLD_MS) {
+                app.log.warn(
+                  { deviceId: agent.deviceId },
+                  'Closing stale WebSocket agent (no pong)',
+                );
+                agent.socket.terminate();
+                return;
+              }
 
-        try {
-          const revoked = await sessionCache.isDeviceRevoked(agent.deviceId);
-          if (revoked) {
-            sendAgentFrame(agent.socket, 'session.revoke', { reason: 'DEVICE_REVOKED' });
-            agent.socket.close(4403, 'Device revoked');
-            return;
-          }
-          const stillOwner = await connectionRegistry.refreshAgent(
-            agent.deviceId,
-            agent.organizationId,
-            nodeAddress,
-            agent.connectionId,
+              try {
+                const revoked = await sessionCache.isDeviceRevoked(agent.deviceId);
+                if (revoked) {
+                  sendAgentFrame(agent.socket, 'session.revoke', { reason: 'DEVICE_REVOKED' });
+                  agent.socket.close(4403, 'Device revoked');
+                  return;
+                }
+                const refreshStatus = await connectionRegistry.refreshAgentStatus(
+                  agent.deviceId,
+                  agent.organizationId,
+                  nodeAddress,
+                  agent.connectionId,
+                );
+                agent.consecutiveRedisErrors = 0;
+
+                if (refreshStatus === 'superseded') {
+                  app.log.info(
+                    { deviceId: agent.deviceId, connectionId: agent.connectionId },
+                    'Closing superseded WebSocket agent (ownership transferred to newer connection)',
+                  );
+                  agent.socket.close(4000, 'Replaced by newer connection');
+                  return;
+                }
+
+                if (refreshStatus === 'missing') {
+                  // Redis restarted or key expired during brief outage: confirm ACTIVE in PG & re-register
+                  const scope = await resolveDeviceScope(prisma, agent.deviceId);
+                  if (
+                    !scope ||
+                    scope.deletedAt ||
+                    scope.status !== DeviceStatus.ACTIVE ||
+                    scope.organizationId !== agent.organizationId
+                  ) {
+                    sendAgentFrame(agent.socket, 'session.revoke', { reason: 'DEVICE_REVOKED' });
+                    agent.socket.close(4403, 'Device inactive or revoked');
+                    return;
+                  }
+                  await connectionRegistry.registerAgent(
+                    agent.deviceId,
+                    agent.organizationId,
+                    nodeAddress,
+                    agent.connectionId,
+                  );
+                }
+
+                sendAgentFrame(agent.socket, 'ping', { serverTime: now });
+              } catch (err) {
+                agent.consecutiveRedisErrors += 1;
+                app.log.warn(
+                  {
+                    err,
+                    deviceId: agent.deviceId,
+                    consecutiveRedisErrors: agent.consecutiveRedisErrors,
+                  },
+                  'WebSocket liveness sweep check error',
+                );
+                if (agent.consecutiveRedisErrors >= MAX_CONSECUTIVE_REDIS_ERRORS) {
+                  sendAgentFrame(agent.socket, 'error', {
+                    code: 'SERVICE_UNAVAILABLE',
+                    message: 'Revocation infrastructure unavailable; reconnecting.',
+                  });
+                  agent.socket.close(1011, 'Revocation store unavailable');
+                }
+              }
+            }),
           );
-          if (!stillOwner) {
-            app.log.info(
-              { deviceId: agent.deviceId, connectionId: agent.connectionId },
-              'Closing superseded WebSocket agent (ownership transferred to newer connection)',
-            );
-            agent.socket.close(4000, 'Replaced by newer connection');
-            return;
-          }
-          sendAgentFrame(agent.socket, 'ping', { serverTime: now });
-        } catch (err) {
-          app.log.warn({ err, deviceId: agent.deviceId }, 'WebSocket liveness sweep check error');
         }
-      })();
-    }
+      } finally {
+        sweepInProgress = false;
+      }
+    })();
   }, sweepIntervalMs);
   livenessTimer.unref();
 
@@ -414,6 +477,7 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
         tokenExpMs,
         connectedAt: new Date(),
         lastActivityAt: Date.now(),
+        consecutiveRedisErrors: 0,
       };
 
       const cleanup = () => {
@@ -554,6 +618,26 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
               return;
             }
 
+            if (frame.type === 'command.ack' || frame.type === 'command.result') {
+              // T0K-BE-009: Fail closed if device was revoked (check Redis + verify ACTIVE in DB tx)
+              let isRevoked = false;
+              try {
+                isRevoked = await sessionCache.isDeviceRevoked(deviceId);
+              } catch {
+                sendAgentFrame(socket, 'error', {
+                  code: 'SERVICE_UNAVAILABLE',
+                  message: 'Revocation verification unavailable.',
+                });
+                socket.close(1011, 'Revocation verification unavailable');
+                return;
+              }
+              if (isRevoked) {
+                sendAgentFrame(socket, 'session.revoke', { reason: 'DEVICE_REVOKED' });
+                socket.close(4403, 'Device revoked');
+                return;
+              }
+            }
+
             if (frame.type === 'command.ack') {
               const ackPayload = InboundCommandAckPayloadSchema.safeParse(frame.payload);
               if (!ackPayload.success) {
@@ -563,14 +647,22 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
                 );
                 return;
               }
+              const ackNow = new Date();
               await withDeviceContext(prisma, { tenantId, organizationId, deviceId }, async () => {
+                const activeDev = await prisma.device.findFirst({
+                  where: { id: deviceId, status: DeviceStatus.ACTIVE, deletedAt: null },
+                  select: { id: true },
+                });
+                if (!activeDev) return;
+                // T0K-BE-008: Enforce expiresAt > now on WS command.ack
                 await prisma.deviceCommand.updateMany({
                   where: {
                     id: ackPayload.data.commandId,
                     deviceId,
                     status: { in: [...ACKABLE_COMMAND_STATUSES] },
+                    expiresAt: { gt: ackNow },
                   },
-                  data: { status: CommandStatus.ACKNOWLEDGED, ackedAt: new Date() },
+                  data: { status: CommandStatus.ACKNOWLEDGED, ackedAt: ackNow },
                 });
               });
               return;
@@ -588,11 +680,21 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
                 resPayload.data.status === 'SUCCEEDED'
                   ? CommandStatus.SUCCEEDED
                   : CommandStatus.FAILED;
+              const sanitizedResult = resPayload.data.resultPayload
+                ? sanitizeTelemetryPayload(resPayload.data.resultPayload)
+                : null;
 
               const completedMeta = await withDeviceContext(
                 prisma,
                 { tenantId, organizationId, deviceId },
                 async () => {
+                  const activeDev = await prisma.device.findFirst({
+                    where: { id: deviceId, status: DeviceStatus.ACTIVE, deletedAt: null },
+                    select: { id: true },
+                  });
+                  if (!activeDev) {
+                    return { deviceRevoked: true as const };
+                  }
                   const existing = await prisma.deviceCommand.findFirst({
                     where: { id: resPayload.data.commandId, deviceId },
                   });
@@ -603,18 +705,24 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
                     return { alreadyTerminal: true as const, existing };
                   }
 
+                  // T0K-BE-008: Reject expired commands on WS command.result
+                  if (existing.expiresAt <= completedAt) {
+                    return { expired: true as const, existing };
+                  }
+
                   const updated = await prisma.deviceCommand.updateMany({
                     where: {
                       id: existing.id,
                       deviceId,
                       status: { in: [...NON_TERMINAL_COMMAND_STATUSES] },
+                      expiresAt: { gt: completedAt },
                     },
                     data: {
                       status: statusVal,
                       completedAt,
-                      ...(resPayload.data.resultPayload
+                      ...(sanitizedResult
                         ? {
-                            resultPayload: resPayload.data.resultPayload as Prisma.InputJsonValue,
+                            resultPayload: sanitizedResult as Prisma.InputJsonValue,
                           }
                         : {}),
                       ...(resPayload.data.errorCode
@@ -652,6 +760,14 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
                 sendAgentFrame(socket, 'error', {
                   code: 'NOT_FOUND',
                   message: 'Command not found for this device.',
+                });
+              } else if ('deviceRevoked' in completedMeta) {
+                sendAgentFrame(socket, 'session.revoke', { reason: 'DEVICE_REVOKED' });
+                socket.close(4403, 'Device revoked');
+              } else if ('expired' in completedMeta) {
+                sendAgentFrame(socket, 'error', {
+                  code: 'COMMAND_EXPIRED',
+                  message: `Command ${resPayload.data.commandId} has expired.`,
                 });
               } else if (completedMeta.alreadyTerminal) {
                 sendAgentFrame(socket, 'error', {
@@ -694,5 +810,6 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
 declare module 'fastify' {
   interface FastifyInstance {
     wsRegistry: LocalWsRegistry;
+    isWsSubscriberReady?: () => boolean;
   }
 }

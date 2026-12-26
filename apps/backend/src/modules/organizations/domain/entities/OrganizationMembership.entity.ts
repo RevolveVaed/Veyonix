@@ -50,6 +50,11 @@ export class OrganizationMembershipEntity {
     return this.props.updatedAt;
   }
 
+  activate(): void {
+    this.props.isActive = true;
+    this.props.updatedAt = new Date();
+  }
+
   deactivate(): void {
     this.props.isActive = false;
     this.props.updatedAt = new Date();

@@ -9,6 +9,22 @@ export class ListOrganizationMembersUseCase {
   constructor(private readonly deps: ListMembersDeps) {}
 
   async execute(dto: ListMembersDto): Promise<MembershipResultDto[]> {
+    if (this.deps.membershipRepository.findByOrganizationWithDetails) {
+      const detailed = await this.deps.membershipRepository.findByOrganizationWithDetails(
+        dto.organizationId,
+        { isActive: dto.isActive, limit: dto.limit, cursor: dto.cursor },
+      );
+      return detailed.map((m) => ({
+        id: m.id,
+        userId: m.userId,
+        organizationId: m.organizationId,
+        isActive: m.isActive,
+        user: m.user,
+        roles: m.roles,
+        createdAt: m.createdAt.toISOString(),
+      }));
+    }
+
     const memberships = await this.deps.membershipRepository.findByOrganization(
       dto.organizationId,
       { isActive: dto.isActive, limit: dto.limit, cursor: dto.cursor },

@@ -2,6 +2,7 @@ import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { PrismaClient, PrivacyDataCategory } from '@/generated/prisma/client';
 import { withOrgContextForOrg } from '@/bootstrap/prisma';
+import { ForbiddenError } from '@shared/errors/DomainError';
 import type { PrivacyGovernanceService } from '../../application/PrivacyGovernanceService';
 
 const OrgParamsSchema = z.object({ orgId: z.string().uuid() });
@@ -157,16 +158,27 @@ export class PrivacyController {
       return;
     }
     const { orgId, exportId } = ExportParamsSchema.parse(request.params);
-    const { record, content } = await withOrgContextForOrg(this.deps.prisma, orgId, () =>
-      this.deps.privacyGovernanceService.downloadExport({
+    // T0K-BE-011 / T0K-DB-006: Commit DB expiry purge BEFORE throwing 403, and read storage file outside PG tx
+    const prepared = await withOrgContextForOrg(this.deps.prisma, orgId, () =>
+      this.deps.privacyGovernanceService.prepareDownloadExport({
         organizationId: orgId,
         exportId,
         actorId: request.user!.id,
       }),
     );
+    if (prepared.expired) {
+      await this.deps.privacyGovernanceService.purgeExportArtifact(prepared.artifactPath);
+      throw new ForbiddenError('This privacy export artifact has expired and has been purged.');
+    }
+    const content = await this.deps.privacyGovernanceService.readExportArtifact(
+      prepared.artifactPath,
+    );
     await reply
       .header('content-type', 'application/json; charset=utf-8')
-      .header('content-disposition', `attachment; filename="veyonix-export-${record.id}.json"`)
+      .header(
+        'content-disposition',
+        `attachment; filename="veyonix-export-${prepared.recordId}.json"`,
+      )
       .header('cache-control', 'no-store')
       .status(200)
       .send(content);

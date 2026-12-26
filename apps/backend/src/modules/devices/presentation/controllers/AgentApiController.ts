@@ -154,6 +154,33 @@ const UpdateCheckQuerySchema = z.object({
   currentVersion: z.string().min(1).max(64).default('0.0.0'),
 });
 
+/**
+ * Compares two SemVer strings (`MAJOR.MINOR.PATCH[-prerelease]`).
+ * Returns >0 if `a > b`, 0 if equal, <0 if `a < b`.
+ */
+function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const clean = raw.trim().replace(/^v/i, '').split('+', 1)[0] ?? '0.0.0';
+    const [core, pre] = clean.split('-', 2);
+    const parts = (core ?? '0.0.0').split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return {
+      major: parts[0] ?? 0,
+      minor: parts[1] ?? 0,
+      patch: parts[2] ?? 0,
+      pre: pre ?? '',
+    };
+  };
+  const va = parse(a);
+  const vb = parse(b);
+  if (va.major !== vb.major) return va.major - vb.major;
+  if (va.minor !== vb.minor) return va.minor - vb.minor;
+  if (va.patch !== vb.patch) return va.patch - vb.patch;
+  if (va.pre === vb.pre) return 0;
+  if (!va.pre) return 1; // stable > prerelease
+  if (!vb.pre) return -1;
+  return va.pre.localeCompare(vb.pre);
+}
+
 export interface AgentApiControllerDeps {
   prisma: PrismaClient;
   redis: Redis;
@@ -622,7 +649,7 @@ export class AgentApiController {
                 ${claimedMetrics.map((m) => m.memoryUsedMb ?? null)}::double precision[],
                 ${claimedMetrics.map((m) => m.memoryTotalMb ?? null)}::double precision[],
                 ${claimedMetrics.map((m) => m.diskFreeGb ?? null)}::double precision[],
-                ${claimedMetrics.map((m) => m.uptimeSecs ?? null)}::integer[],
+                ${claimedMetrics.map((m) => m.uptimeSecs ?? null)}::bigint[],
                 ${claimedMetrics.map((m) => {
                   const clean = sanitizeTelemetryPayload(m.payload);
                   return clean ? JSON.stringify(clean) : null;
@@ -687,15 +714,21 @@ export class AgentApiController {
           duplicateCount += dto.activityEvents.length - claimedEvents.length;
         }
 
-        await tx.telemetryBatch.create({
-          data: {
-            deviceId,
-            batchId: dto.batchId,
-            organizationId,
-            acceptedCount,
-            duplicateCount,
-          },
-        });
+        // T0K-BE-016: Idempotent batch record insert (eliminates 409 P2002 on concurrent retries)
+        await tx.$executeRaw`
+          INSERT INTO "telemetry_batches" (
+            "organizationId", "deviceId", "batchId", "acceptedCount", "duplicateCount", "receivedAt"
+          )
+          VALUES (
+            ${organizationId}::uuid,
+            ${deviceId}::uuid,
+            ${dto.batchId}::uuid,
+            ${acceptedCount},
+            ${duplicateCount},
+            NOW()
+          )
+          ON CONFLICT ("deviceId", "batchId") DO NOTHING
+        `;
 
         return { batchId: dto.batchId, acceptedCount, duplicateCount };
       },
@@ -778,7 +811,7 @@ export class AgentApiController {
     }
 
     const { commandId } = CommandIdParamsSchema.parse(request.params);
-    const body = CommandAckBodySchema.parse(request.body ?? undefined);
+    CommandAckBodySchema.parse(request.body ?? undefined);
     const device = request.device;
 
     const ackResult = await withDeviceContext(
@@ -800,15 +833,25 @@ export class AgentApiController {
           });
         }
 
+        const now = new Date();
+        if (existing.expiresAt <= now) {
+          throw new AppError({
+            code: 'COMMAND_EXPIRED',
+            message: `Command ${commandId} has expired and can no longer be acknowledged.`,
+            statusCode: 409,
+          });
+        }
+
         const updated = await this.deps.prisma.deviceCommand.updateMany({
           where: {
             id: existing.id,
             deviceId: device.id,
             status: { in: [...ACKABLE_COMMAND_STATUSES] },
+            expiresAt: { gt: now },
           },
           data: {
             status: CommandStatus.ACKNOWLEDGED,
-            ackedAt: body?.receivedAt ?? new Date(),
+            ackedAt: now,
           },
         });
 
@@ -845,7 +888,7 @@ export class AgentApiController {
     const { commandId } = CommandIdParamsSchema.parse(request.params);
     const dto = CommandResultBodySchema.parse(request.body);
     const device = request.device;
-    const completedAt = dto.completedAt ?? new Date();
+    const completedAt = new Date();
 
     const { existing, updated } = await withDeviceContext(
       this.deps.prisma,
@@ -874,21 +917,32 @@ export class AgentApiController {
           });
         }
 
+        // T0K-BE-008: Enforce expiresAt on command result submission
+        if (found.expiresAt <= completedAt) {
+          throw new AppError({
+            code: 'COMMAND_EXPIRED',
+            message: `Command ${commandId} has expired and can no longer be finalized.`,
+            statusCode: 409,
+          });
+        }
+
         const nextStatus =
           dto.status === 'SUCCEEDED' ? CommandStatus.SUCCEEDED : CommandStatus.FAILED;
+        const sanitizedResult = dto.resultPayload
+          ? sanitizeTelemetryPayload(dto.resultPayload)
+          : null;
 
         const conditionalUpdate = await this.deps.prisma.deviceCommand.updateMany({
           where: {
             id: found.id,
             deviceId: device.id,
             status: { in: [...NON_TERMINAL_COMMAND_STATUSES] },
+            expiresAt: { gt: completedAt },
           },
           data: {
             status: nextStatus,
             completedAt,
-            ...(dto.resultPayload
-              ? { resultPayload: dto.resultPayload as Prisma.InputJsonValue }
-              : {}),
+            ...(sanitizedResult ? { resultPayload: sanitizedResult as Prisma.InputJsonValue } : {}),
             ...(dto.errorCode ? { errorCode: dto.errorCode } : {}),
             ...(dto.errorMessage ? { errorMessage: dto.errorMessage } : {}),
           },
@@ -945,7 +999,7 @@ export class AgentApiController {
       orderBy: { releasedAt: 'desc' },
     });
 
-    if (!latest || latest.version === query.currentVersion) {
+    if (!latest || compareSemver(latest.version, query.currentVersion) <= 0) {
       await reply.status(200).send({
         success: true,
         data: { updateAvailable: false },
