@@ -155,38 +155,29 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      redis:
-        image: redis:${{ matrix.redis_version }}-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "REDISCLI_AUTH=ci_redis_strong_secret_987654 redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        entrypoint:
-          - redis-server
-          - --requirepass
-          - ci_redis_strong_secret_987654
-          - --appendonly
-          - 'yes'
-          - --maxmemory
-          - 256mb
-          - --maxmemory-policy
-          - noeviction
-          - --rename-command
-          - FLUSHALL
-          - ''
-          - --rename-command
-          - FLUSHDB
-          - ''
-          - --rename-command
-          - DEBUG
-          - ''
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Start hardened Redis ${{ matrix.redis_version }} container (infra/docker/redis/redis.conf)
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-integration-redis \
+            -p 127.0.0.1:6379:6379 \
+            -v "${{ github.workspace }}/infra/docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+            redis:${{ matrix.redis_version }}-alpine \
+            redis-server /usr/local/etc/redis/redis.conf --requirepass ci_redis_strong_secret_987654
+          for i in $(seq 1 30); do
+            docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli ping 2>/dev/null | grep -q "^PONG$" && break
+            sleep 1
+          done
+          docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli ping | grep -q "^PONG$"
+          POLICY=$(docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli CONFIG GET maxmemory-policy | tail -n 1)
+          test "$POLICY" = "noeviction"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli FLUSHALL 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli FLUSHDB 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli DEBUG SEGFAULT 2>&1 | grep -q "^OK$"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -258,6 +249,10 @@ jobs:
           JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
           JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
           METRICS_TOKEN: 'ci-metrics-token-0123456789'
+
+      - name: Stop hardened Redis container
+        if: always()
+        run: docker rm -f ci-integration-redis >/dev/null 2>&1 || true
 
   # ── Build & Artifact Integrity ───────────────────────────────
   build:
