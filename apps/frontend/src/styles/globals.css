@@ -1,7 +1,7 @@
 @import 'tailwindcss';
 
 /* ============================================
-   PROJECT ALPHA - DARK ENTERPRISE THEME
+   VEYONIX - DARK ENTERPRISE THEME
    Complete black and dark grey color system
    ============================================ */
 
@@ -114,83 +114,81 @@
 
 /* ============================================
    TYPOGRAPHY HIERARCHY (DARK MODE)
+   Wrapped in @layer base so Tailwind v4 utility classes always win (T0K-FE-001)
    ============================================ */
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  color: var(--color-text-secondary);
-  background-color: var(--color-dark-900);
-}
+@layer base {
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+      'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color: var(--color-text-secondary);
+    background-color: var(--color-dark-900);
+  }
 
-/* Primary Text - Body content */
-p, span, div {
-  color: var(--color-text-secondary);
-}
+  /* Headings - Bright white for emphasis */
+  h1 {
+    font-size: 2rem;
+    font-weight: 600;
+    line-height: 1.2;
+    color: var(--color-text-primary);
+  }
 
-/* Headings - Bright white for emphasis */
-h1 {
-  font-size: 2rem;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--color-text-primary);
-}
+  h2 {
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--color-text-primary);
+  }
 
-h2 {
-  font-size: 1.5rem;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--color-text-primary);
-}
+  h3 {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--color-text-primary);
+  }
 
-h3 {
-  font-size: 1.25rem;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--color-text-primary);
-}
+  h4 {
+    font-size: 1.125rem;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--color-text-secondary);
+  }
 
-h4 {
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--color-text-secondary);
-}
+  h5, h6 {
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--color-text-secondary);
+  }
 
-h5, h6 {
-  font-size: 1rem;
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--color-text-secondary);
-}
+  /* Small text - Captions, metadata */
+  small {
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--color-text-tertiary);
+  }
 
-/* Small text - Captions, metadata */
-small {
-  font-size: 0.875rem;
-  line-height: 1.5;
-  color: var(--color-text-tertiary);
-}
+  /* Links */
+  a {
+    color: var(--color-primary-400);
+    text-decoration: none;
+    transition: color 0.2s;
+  }
 
-/* Links */
-a {
-  color: var(--color-primary-400);
-  text-decoration: none;
-  transition: color 0.2s;
-}
+  a:hover {
+    color: var(--color-primary-300);
+  }
 
-a:hover {
-  color: var(--color-primary-300);
-}
-
-/* Code */
-code, pre {
-  font-family: 'Monaco', 'Courier New', monospace;
-  font-size: 0.875rem;
-  color: var(--color-text-secondary);
+  /* Code */
+  code, pre {
+    font-family: 'Monaco', 'Courier New', monospace;
+    font-size: 0.875rem;
+    color: var(--color-text-secondary);
+  }
 }
 
 /* ============================================

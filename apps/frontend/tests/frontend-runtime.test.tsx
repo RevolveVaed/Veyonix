@@ -2,6 +2,8 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const memStore = new Map<string, string>();
 const mockLocalStorage: Storage = {
@@ -32,6 +34,7 @@ Object.defineProperty(globalThis, 'localStorage', {
 import {
   ApiError,
   apiRequest,
+  apiRequestBlob,
   clearAuthStorage,
   getAccessToken,
   setAccessToken,
@@ -39,10 +42,18 @@ import {
   setStoredUser,
   subscribeAuthExpired,
 } from '../src/core/api/client';
-import { AuthProvider, ProtectedRoute, useAuth } from '../src/core/auth/AuthContext';
+import {
+  AuthProvider,
+  ProtectedRoute,
+  evaluateUserPermission,
+  useAuth,
+  userHasAdminConsoleAccess,
+} from '../src/core/auth/AuthContext';
 import { AppRoutes, RouteErrorBoundary, RouteLoadingFallback } from '../src/App';
+import { Sidebar } from '../src/components/Sidebar';
 import { Login } from '../src/pages/Login';
 import { Register } from '../src/pages/Register';
+import { VerifyEmail } from '../src/pages/VerifyEmail';
 import { Dashboard } from '../src/pages/Dashboard';
 import { Devices } from '../src/pages/Devices';
 import { Agents } from '../src/pages/Agents';
@@ -74,7 +85,7 @@ async function runTests() {
     console.log(`  ✓ ${name}`);
   }
 
-  console.log('Running Frontend Runtime Qualification Suite (Tier 0F — 12 tests)...');
+  console.log('Running Frontend Runtime Qualification Suite (Tier 0K — 18 tests)...');
 
   await test('renders Login and Register public auth routes cleanly', () => {
     const loginHtml = renderToStaticMarkup(
@@ -431,6 +442,257 @@ async function runTests() {
     assert.match(html, /DEV_MANAGE=true/);
     assert.match(html, /POL_READ=false/); // explicit DENY override wins!
     assert.match(html, /ORG_MANAGE=false/);
+  });
+
+  // ── Tier 0K Adversarial Frontend Hardening Tests ──
+  await test('VerifyEmail route and Register invitationToken flow render cleanly (T0K-FE-003)', () => {
+    const verifyHtml = renderToStaticMarkup(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/verify-email'] },
+        React.createElement(
+          Routes,
+          null,
+          React.createElement(Route, {
+            path: '/verify-email',
+            element: React.createElement(VerifyEmail),
+          }),
+        ),
+      ),
+    );
+    assert.match(verifyHtml, /Verify Email/);
+    assert.match(verifyHtml, /Verification Token/);
+
+    const inviteRegHtml = renderToStaticMarkup(
+      React.createElement(
+        AuthProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          { initialEntries: ['/register?invitationToken=inv_token_1234567890abcdef'] },
+          React.createElement(
+            Routes,
+            null,
+            React.createElement(Route, {
+              path: '/register',
+              element: React.createElement(Register),
+            }),
+          ),
+        ),
+      ),
+    );
+    assert.match(inviteRegHtml, /invitation token/i);
+    assert.doesNotMatch(inviteRegHtml, /Organization Name \*/);
+  });
+
+  await test('evaluateUserPermission enforces inactive membership, revoked grants, same-scope DENY, and requireOrgWide (T0K-FE-008)', () => {
+    const inactiveUser = {
+      id: 'u-inactive',
+      email: 'inactive@veyonix.edu',
+      firstName: 'In',
+      lastName: 'Active',
+      role: 'ORG_ADMIN',
+      permissions: ['devices.manage'],
+      scopeSummary: {
+        isSuperAdmin: false,
+        organizationId: 'org-1',
+        membershipActive: false,
+        orgPermissions: ['devices.manage'],
+        deniedOrgPermissions: [],
+        scopedGrants: [],
+        effectiveScopeLevel: 'NONE' as const,
+      },
+    };
+    assert.equal(evaluateUserPermission(inactiveUser, 'devices.manage'), false);
+
+    const scopedUser = {
+      id: 'u-scoped',
+      email: 'scoped@veyonix.edu',
+      firstName: 'Site',
+      lastName: 'Admin',
+      role: 'MEMBER',
+      permissions: [],
+      scopeSummary: {
+        isSuperAdmin: false,
+        organizationId: 'org-1',
+        membershipActive: true,
+        orgPermissions: ['devices.read'],
+        deniedOrgPermissions: [],
+        scopedGrants: [
+          {
+            id: 'g-revoked',
+            roleId: 'r-1',
+            roleName: 'SITE_ADMIN',
+            scopeType: 'SITE' as const,
+            scopeId: 'site-1',
+            effect: 'ALLOW' as const,
+            permissions: ['policies.manage'],
+            revokedAt: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: 'g-allow',
+            roleId: 'r-2',
+            roleName: 'SITE_ADMIN',
+            scopeType: 'SITE' as const,
+            scopeId: 'site-2',
+            effect: 'ALLOW' as const,
+            permissions: ['devices.manage', 'commands.execute'],
+            revokedAt: null,
+          },
+          {
+            id: 'g-deny',
+            roleId: 'r-3',
+            roleName: 'DENY_CMD',
+            scopeType: 'SITE' as const,
+            scopeId: 'site-2',
+            effect: 'DENY' as const,
+            permissions: ['commands.execute'],
+            revokedAt: null,
+          },
+        ],
+        effectiveScopeLevel: 'SITE' as const,
+      },
+    };
+    assert.equal(evaluateUserPermission(scopedUser, 'policies.manage'), false); // revoked grant ignored
+    assert.equal(evaluateUserPermission(scopedUser, 'commands.execute'), false); // same-scope DENY wins
+    assert.equal(evaluateUserPermission(scopedUser, 'devices.manage'), true); // active site grant
+    assert.equal(
+      evaluateUserPermission(scopedUser, 'devices.manage', { requireOrgWide: true }),
+      false,
+    ); // org-wide check rejects site-only grant
+    assert.equal(
+      evaluateUserPermission(scopedUser, 'devices.read', { requireOrgWide: true }),
+      true,
+    );
+  });
+
+  await test('userHasAdminConsoleAccess and Sidebar enforce role-aware navigation (T0K-FE-015)', () => {
+    const studentUser = {
+      id: 'u-stu',
+      email: 'student@veyonix.edu',
+      firstName: 'Stu',
+      lastName: 'Dent',
+      role: 'STUDENT',
+      permissions: [],
+    };
+    assert.equal(userHasAdminConsoleAccess(studentUser), false);
+    assert.equal(userHasAdminConsoleAccess(authenticatedUser), true);
+
+    setAccessToken('jwt-limited');
+    setStoredOrgId('org-1');
+    setStoredUser({
+      ...studentUser,
+      permissions: ['devices.read'],
+    });
+    const sidebarHtml = renderToStaticMarkup(
+      React.createElement(
+        AuthProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          { initialEntries: ['/devices'] },
+          React.createElement(Sidebar),
+        ),
+      ),
+    );
+    assert.match(sidebarHtml, /Devices/);
+    assert.doesNotMatch(sidebarHtml, />Policies</);
+    assert.doesNotMatch(sidebarHtml, />Reports</);
+  });
+
+  await test('apiRequest preserves session on 503 refresh failure and apiRequestBlob handles 401 refresh (T0K-FE-010, T0K-FE-013)', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      setAccessToken('active-token-1');
+      let expiredEvents = 0;
+      const unsub = subscribeAuthExpired(() => {
+        expiredEvents += 1;
+      });
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/refresh')) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'Expired' } }),
+          {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      }) as typeof fetch;
+
+      await assert.rejects(() => apiRequest('/api/v1/devices'));
+      // 503 during refresh must NOT wipe stored access token!
+      assert.equal(getAccessToken(), 'active-token-1');
+      assert.equal(expiredEvents, 0);
+      unsub();
+
+      // apiRequestBlob silent 401 refresh test
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/refresh')) {
+          return new Response(JSON.stringify({ data: { accessToken: 'blob-fresh-token' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        const auth = (init?.headers as Record<string, string>)?.['Authorization'];
+        if (auth !== 'Bearer blob-fresh-token') {
+          return new Response(JSON.stringify({ error: { message: 'Expired' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('{"exported":true}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const blob = await apiRequestBlob('/api/v1/organizations/org-1/privacy/exports/e1/download');
+      const text = await blob.text();
+      assert.equal(text, '{"exported":true}');
+      assert.equal(getAccessToken(), 'blob-fresh-token');
+      clearAuthStorage();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('built production CSS contains compiled Tailwind v4 utilities and custom dark tokens (T0K-FE-001)', () => {
+    const distAssetsDir = path.resolve(process.cwd(), 'dist/assets');
+    assert.ok(fs.existsSync(distAssetsDir), 'frontend dist/assets must exist (run build first)');
+    const cssFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.css'));
+    assert.ok(cssFiles.length >= 1, 'at least one compiled CSS bundle must be emitted');
+    const css = cssFiles
+      .map((f) => fs.readFileSync(path.join(distAssetsDir, f), 'utf8'))
+      .join('\n');
+    for (const requiredUtility of [
+      'bg-slate-950',
+      'bg-indigo-500',
+      'animate-spin',
+      'bg-red-500\\/10',
+      'md\\:grid-cols-5',
+      'break-all',
+      '--color-dark-900',
+    ]) {
+      assert.ok(
+        css.includes(requiredUtility),
+        `compiled CSS missing required utility/token: ${requiredUtility}`,
+      );
+    }
+    assert.ok(
+      !css.includes('p,span,div{color:var(--color-text-secondary)}'),
+      'compiled CSS must not contain unlayered p,span,div color override',
+    );
+  });
+
+  await test('index.html uses authentic Veyonix title and contains zero legacy Figma/Alpha strings (T0K-FE-025)', () => {
+    const html = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+    assert.match(html, /<title>Veyonix Control Center<\/title>/);
+    assert.doesNotMatch(html, /Web Dashboard UI Design/);
+    assert.doesNotMatch(html, /Project Alpha/i);
   });
 
   console.log(`FRONTEND_RUNTIME_TESTS_PASSED=${passed}`);

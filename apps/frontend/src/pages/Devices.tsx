@@ -155,6 +155,14 @@ export function Devices() {
   };
 
   const revokeDevice = async (deviceId: string) => {
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        'Revoke this device? Its active agent session and credentials will be invalidated.',
+      )
+    ) {
+      return;
+    }
     setRevokingId(deviceId);
     setError('');
     try {
@@ -171,10 +179,17 @@ export function Devices() {
     }
   };
 
-  const copyToken = () => {
-    void navigator.clipboard.writeText(enrollmentToken);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const copyToken = async () => {
+    try {
+      if (!navigator.clipboard) {
+        throw new Error('Clipboard API unavailable in this context');
+      }
+      await navigator.clipboard.writeText(enrollmentToken);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('Could not copy automatically — please copy the enrollment token manually.');
+    }
   };
 
   return (
@@ -324,7 +339,8 @@ export function Devices() {
               {enrollmentToken}
             </code>
             <button
-              onClick={copyToken}
+              type="button"
+              onClick={() => void copyToken()}
               className="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-white rounded-lg transition-colors font-medium whitespace-nowrap"
             >
               {copied ? 'Copied!' : 'Copy'}

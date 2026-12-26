@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Shield, AlertCircle, Loader2 } from 'lucide-react';
 import { APP_NAME, ApiError } from '../core/api/client';
-import { useAuth } from '../core/auth/AuthContext';
+import { useAuth, userHasAdminConsoleAccess } from '../core/auth/AuthContext';
 
 export function Login() {
   const navigate = useNavigate();
@@ -18,8 +18,9 @@ export function Login() {
     setIsLoading(true);
 
     try {
-      await login(email, password);
-      navigate('/dashboard');
+      const profile = await login(email, password);
+      // T0K-FE-015: Route non-admin/student users to /student instead of admin /dashboard
+      navigate(userHasAdminConsoleAccess(profile) ? '/dashboard' : '/student');
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -96,13 +97,20 @@ export function Login() {
               )}
             </button>
 
-            <div className="text-center pt-2">
+            <div className="flex flex-col items-center gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => navigate('/register')}
                 className="text-sm text-indigo-400 hover:text-indigo-300 transition-colors"
               >
                 Need an account? Create an organization
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/verify-email')}
+                className="text-xs text-slate-400 hover:text-slate-300 transition-colors"
+              >
+                Have an email verification token? Verify email
               </button>
             </div>
           </form>

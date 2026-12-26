@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import {
   apiRequest,
@@ -66,6 +66,17 @@ export interface RegisterPayload {
   lastName: string;
   organizationName?: string;
   productEdition?: 'EDUCATION' | 'ENTERPRISE';
+  invitationToken?: string;
+}
+
+export interface RegisterResult {
+  requiresEmailVerification?: boolean;
+  user?: AuthUser;
+}
+
+export interface PermissionCheckOptions {
+  /** Require an organization-wide (non-site/group-only) grant (T0K-FE-008). */
+  requireOrgWide?: boolean;
 }
 
 interface AuthContextValue {
@@ -73,9 +84,10 @@ interface AuthContextValue {
   organizationId: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
-  hasPermission: (permissionKey: string) => boolean;
-  login: (email: string, password: string) => Promise<void>;
-  register: (payload: RegisterPayload) => Promise<void>;
+  hasPermission: (permissionKey: string, options?: PermissionCheckOptions) => boolean;
+  hasAdminConsoleAccess: boolean;
+  login: (email: string, password: string) => Promise<AuthUser | null>;
+  register: (payload: RegisterPayload) => Promise<RegisterResult>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<AuthUser | null>;
 }
@@ -90,18 +102,101 @@ function permMatches(granted: string, required: string): boolean {
   return false;
 }
 
+export function evaluateUserPermission(
+  user: AuthUser | null,
+  permissionKey: string,
+  options?: PermissionCheckOptions,
+): boolean {
+  if (!user) return false;
+  if (user.scopeSummary?.isSuperAdmin || user.role === 'SUPER_ADMIN') return true;
+  // T0K-FE-008: Inactive organization memberships must fail closed in UI gating
+  if (user.scopeSummary && user.scopeSummary.membershipActive === false) {
+    return false;
+  }
+  if (user.scopeSummary?.deniedOrgPermissions?.some((k) => permMatches(k, permissionKey))) {
+    return false;
+  }
+
+  const orgPerms = user.scopeSummary?.orgPermissions ?? user.permissions ?? [];
+  if (orgPerms.some((k) => permMatches(k, permissionKey))) {
+    return true;
+  }
+
+  if (options?.requireOrgWide) {
+    return false;
+  }
+
+  const activeGrants = (user.scopeSummary?.scopedGrants ?? []).filter((g) => !g.revokedAt);
+  const matchingAllow = activeGrants.some(
+    (g) =>
+      g.effect === 'ALLOW' &&
+      g.permissions.some((k) => permMatches(k, permissionKey)) &&
+      !activeGrants.some(
+        (d) =>
+          d.effect === 'DENY' &&
+          d.scopeType === g.scopeType &&
+          d.scopeId === g.scopeId &&
+          d.permissions.some((k) => permMatches(k, permissionKey)),
+      ),
+  );
+  return matchingAllow;
+}
+
+const ADMIN_CONSOLE_PERMISSIONS = [
+  'devices.read',
+  'devices.manage',
+  'policies.read',
+  'policies.manage',
+  'analytics.read',
+  'organizations.read',
+  'organizations.manage',
+  'audit.read',
+  'users.read',
+];
+
+export function userHasAdminConsoleAccess(user: AuthUser | null): boolean {
+  if (!user) return false;
+  return ADMIN_CONSOLE_PERMISSIONS.some((p) => evaluateUserPermission(user, p));
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getAccessToken()));
   const [user, setUser] = useState<AuthUser | null>(() => getStoredUser<AuthUser>());
   const [organizationId, setOrganizationId] = useState<string | null>(() => getStoredOrgId());
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const bootstrapFetchedRef = useRef<boolean>(false);
 
   useEffect(() => {
-    return subscribeAuthExpired(() => {
+    const unsubscribe = subscribeAuthExpired(() => {
+      bootstrapFetchedRef.current = false;
       setHasToken(false);
       setUser(null);
       setOrganizationId(null);
     });
+
+    // T0K-FE-007: Synchronize auth/org state across browser tabs
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === 'veyonix_access_token' ||
+        event.key === 'veyonix_user' ||
+        event.key === 'veyonix_org_id'
+      ) {
+        const nextToken = Boolean(getAccessToken());
+        setHasToken(nextToken);
+        setUser(nextToken ? getStoredUser<AuthUser>() : null);
+        setOrganizationId(nextToken ? getStoredOrgId() : null);
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', handleStorage);
+    }
+    return () => {
+      unsubscribe();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('storage', handleStorage);
+      }
+    };
   }, []);
 
   const refreshProfile = useCallback(async (): Promise<AuthUser | null> => {
@@ -111,10 +206,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const profile = await apiRequest<AuthUser>('/api/v1/users/me');
       setUser(profile);
       setStoredUser(profile);
-      if (profile.organizationId) {
-        setOrganizationId(profile.organizationId);
-        setStoredOrgId(profile.organizationId);
-      }
+      // T0K-FE-007: Always overwrite or clear stale orgId on profile refresh
+      const nextOrgId = profile.organizationId ?? null;
+      setOrganizationId(nextOrgId);
+      setStoredOrgId(nextOrgId);
+      bootstrapFetchedRef.current = true;
       return profile;
     } catch {
       return null;
@@ -122,34 +218,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (bootstrapFetchedRef.current) return;
     if (getAccessToken() && (!user || !user.permissions)) {
+      bootstrapFetchedRef.current = true;
       setIsLoading(true);
       void refreshProfile().finally(() => setIsLoading(false));
     }
   }, [user, refreshProfile]);
 
   const hasPermission = useCallback(
-    (permissionKey: string): boolean => {
-      if (!user) return false;
-      if (user.scopeSummary?.isSuperAdmin || user.role === 'SUPER_ADMIN') return true;
-      if (user.scopeSummary?.deniedOrgPermissions?.some((k) => permMatches(k, permissionKey))) {
-        return false;
-      }
-      if (user.permissions?.some((k) => permMatches(k, permissionKey))) return true;
-      if (
-        user.scopeSummary?.scopedGrants?.some(
-          (g) => g.effect === 'ALLOW' && g.permissions.some((k) => permMatches(k, permissionKey)),
-        )
-      ) {
-        return true;
-      }
-      return false;
-    },
+    (permissionKey: string, options?: PermissionCheckOptions): boolean =>
+      evaluateUserPermission(user, permissionKey, options),
     [user],
   );
 
+  const hasAdminConsoleAccess = userHasAdminConsoleAccess(user);
+
   const login = useCallback(
-    async (email: string, password: string): Promise<void> => {
+    async (email: string, password: string): Promise<AuthUser | null> => {
       const res = await apiRequest<LoginResult>('/api/v1/auth/login', {
         method: 'POST',
         body: { email, password },
@@ -160,17 +246,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setHasToken(true);
       setUser(res.user);
       setStoredUser(res.user);
-      if (res.user.organizationId) {
-        setOrganizationId(res.user.organizationId);
-        setStoredOrgId(res.user.organizationId);
-      }
-      await refreshProfile();
+      const nextOrgId = res.user.organizationId ?? null;
+      setOrganizationId(nextOrgId);
+      setStoredOrgId(nextOrgId);
+      bootstrapFetchedRef.current = true;
+      const hydrated = await refreshProfile();
+      return hydrated ?? res.user;
     },
     [refreshProfile],
   );
 
-  const register = useCallback(async (payload: RegisterPayload): Promise<void> => {
-    await apiRequest('/api/v1/auth/register', {
+  const register = useCallback(async (payload: RegisterPayload): Promise<RegisterResult> => {
+    return apiRequest<RegisterResult>('/api/v1/auth/register', {
       method: 'POST',
       body: payload,
       skipAuth: true,
@@ -186,6 +273,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Clear local session regardless of server availability
     } finally {
+      bootstrapFetchedRef.current = false;
       clearAuthStorage();
       setHasToken(false);
       setUser(null);
@@ -203,6 +291,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAuthenticated,
         isLoading,
         hasPermission,
+        hasAdminConsoleAccess,
         login,
         register,
         logout,

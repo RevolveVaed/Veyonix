@@ -5,7 +5,7 @@ import { Card } from '../components/Card';
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '../components/Table';
-import { apiRequest, ApiError, API_BASE_URL, getAccessToken } from '../core/api/client';
+import { apiRequest, apiRequestBlob, ApiError } from '../core/api/client';
 import { useAuth } from '../core/auth/AuthContext';
 
 interface TelemetryEventRow {
@@ -96,22 +96,29 @@ export function Reports() {
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (appendCursor) params.set('cursor', appendCursor);
 
-      const [evRes, devRows, auditRows] = await Promise.all([
+      const [evRes, devRes, auditRows] = await Promise.all([
         apiRequest<OrgEventsResponse>(
           `/api/v1/analytics/organizations/${orgId}/events?${params.toString()}`,
         ),
-        apiRequest<DeviceOption[]>(`/api/v1/organizations/${orgId}/devices`).catch(() => []),
+        apiRequest<{ devices?: DeviceOption[] } | DeviceOption[]>(
+          `/api/v1/organizations/${orgId}/devices?paginated=true&limit=100`,
+        ).catch(() => []),
         apiRequest<AuditLogRow[]>(`/api/v1/organizations/${orgId}/audit-logs?limit=100`).catch(
           () => [],
         ),
       ]);
 
+      const resolvedDevices = Array.isArray(devRes)
+        ? devRes
+        : Array.isArray(devRes?.devices)
+          ? devRes.devices
+          : [];
       setEvents((prev) =>
         appendCursor ? [...prev, ...(evRes.events ?? [])] : (evRes.events ?? []),
       );
       setSummary(evRes.summary ?? { total: 0, blocked: 0, warned: 0, allowed: 0 });
       setNextCursor(evRes.nextCursor ?? null);
-      setDevices(Array.isArray(devRows) ? devRows : []);
+      setDevices(resolvedDevices);
       setAuditLogs(Array.isArray(auditRows) ? auditRows : []);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -156,19 +163,10 @@ export function Reports() {
         },
       );
 
-      // Authenticated artifact download (URL-sanitized JSON, 24h expiry, audit-logged)
-      const token = getAccessToken();
-      const res = await fetch(
-        `${API_BASE_URL}/api/v1/organizations/${orgId}/privacy/exports/${created.id}/download`,
-        {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          credentials: 'include',
-        },
+      // T0K-FE-013: Authenticated blob download with single-flight 401 silent refresh
+      const blob = await apiRequestBlob(
+        `/api/v1/organizations/${orgId}/privacy/exports/${created.id}/download`,
       );
-      if (!res.ok) {
-        throw new Error(`Export download failed (${res.status})`);
-      }
-      const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;

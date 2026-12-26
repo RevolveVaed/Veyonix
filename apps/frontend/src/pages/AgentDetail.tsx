@@ -95,6 +95,15 @@ interface GroupRow {
   name: string;
 }
 
+const HIGH_IMPACT_COMMANDS = new Set([
+  'LOCK_DEVICE',
+  'RESTART_AGENT',
+  'UNENROLL_DEVICE',
+  'UPDATE_AGENT',
+  'WIPE_DEVICE',
+  'REBOOT_DEVICE',
+]);
+
 export function AgentDetail() {
   const navigate = useNavigate();
   const { id } = useParams();
@@ -110,9 +119,18 @@ export function AgentDetail() {
   const [actionNotice, setActionNotice] = useState('');
   const [issuingCommand, setIssuingCommand] = useState<string | null>(null);
   const [savingHierarchy, setSavingHierarchy] = useState(false);
+  const [revoking, setRevoking] = useState(false);
 
   const canManage = hasPermission('devices.manage');
   const canExecuteCommands = hasPermission('commands.execute') || canManage;
+
+  // T0K-FE-004: High-impact C2 commands require devices.manage (matching backend DeviceCommandController)
+  const canRunCommand = (command: string): boolean => {
+    if (HIGH_IMPACT_COMMANDS.has(command)) {
+      return canManage;
+    }
+    return canExecuteCommands;
+  };
 
   const resolveOrgId = async (): Promise<string | null> => {
     if (organizationId) return organizationId;
@@ -181,19 +199,24 @@ export function AgentDetail() {
   };
 
   const handleSaveHierarchy = async () => {
-    if (!id) return;
+    if (!id || !detail) return;
     setSavingHierarchy(true);
     setError('');
     setActionNotice('');
     try {
       const orgId = await resolveOrgId();
       if (!orgId) throw new Error('No organization context');
+      // T0K-FE-006: Only send `siteId` when actually changed so group-scoped admins aren't 403'd
+      const currentSiteId = detail.device.siteId ?? '';
+      const payload: { siteId?: string | null; groupIds: string[] } = {
+        groupIds: selectedGroupIds,
+      };
+      if (selectedSiteId !== currentSiteId) {
+        payload.siteId = selectedSiteId || null;
+      }
       await apiRequest(`/api/v1/organizations/${orgId}/devices/${id}/hierarchy`, {
         method: 'PATCH',
-        body: {
-          siteId: selectedSiteId || null,
-          groupIds: selectedGroupIds,
-        },
+        body: payload,
       });
       setActionNotice('Updated device Site and Group hierarchy.');
       await fetchDetail();
@@ -205,7 +228,16 @@ export function AgentDetail() {
   };
 
   const handleRevoke = async () => {
-    if (!id) return;
+    if (!id || revoking) return;
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        'Revoke this device identity? Its Ed25519 credentials and active WebSocket session will be terminated immediately.',
+      )
+    ) {
+      return;
+    }
+    setRevoking(true);
     setError('');
     setActionNotice('');
     try {
@@ -216,6 +248,8 @@ export function AgentDetail() {
       await fetchDetail();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to revoke device.');
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -248,9 +282,14 @@ export function AgentDetail() {
               Refresh
             </Button>
             {canManage && detail && detail.device.status !== 'REVOKED' && (
-              <Button variant="danger" size="sm" onClick={() => void handleRevoke()}>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={revoking}
+                onClick={() => void handleRevoke()}
+              >
                 <Ban size={14} />
-                Revoke Device
+                {revoking ? 'Revoking...' : 'Revoke Device'}
               </Button>
             )}
           </div>
@@ -479,7 +518,7 @@ export function AgentDetail() {
                             <p className="text-xs text-text-tertiary">{cap.limitationNote}</p>
                           </div>
                           {dispatchable &&
-                          canExecuteCommands &&
+                          canRunCommand(cap.command) &&
                           detail.device.status !== 'REVOKED' ? (
                             <Button
                               variant="secondary"
@@ -494,7 +533,9 @@ export function AgentDetail() {
                           ) : (
                             <span className="text-[11px] text-text-disabled">
                               {dispatchable
-                                ? 'Requires command permission & active device'
+                                ? HIGH_IMPACT_COMMANDS.has(cap.command)
+                                  ? 'Requires devices.manage & active device'
+                                  : 'Requires command permission & active device'
                                 : 'Disabled by capability policy'}
                             </span>
                           )}
@@ -539,6 +580,13 @@ export function AgentDetail() {
                               <p className="text-red-300 mt-1">
                                 {cmd.errorCode}: {cmd.errorMessage}
                               </p>
+                            )}
+                            {cmd.resultPayload != null && (
+                              <pre className="mt-1 p-2 bg-dark-900 rounded text-[11px] font-mono text-text-secondary overflow-x-auto max-w-xl">
+                                {typeof cmd.resultPayload === 'string'
+                                  ? cmd.resultPayload
+                                  : JSON.stringify(cmd.resultPayload, null, 2)}
+                              </pre>
                             )}
                           </div>
                           <span className="text-text-tertiary">

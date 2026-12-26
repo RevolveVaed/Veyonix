@@ -134,16 +134,23 @@ export function Policies() {
         return;
       }
 
-      const [policyList, devList, siteList, groupList] = await Promise.all([
+      const [policyList, devRes, siteList, groupList] = await Promise.all([
         apiRequest<PolicyRow[]>('/api/v1/policies'),
-        apiRequest<DeviceRow[]>(`/api/v1/organizations/${orgId}/devices`).catch(() => []),
+        apiRequest<{ devices?: DeviceRow[] } | DeviceRow[]>(
+          `/api/v1/organizations/${orgId}/devices?paginated=true&limit=100`,
+        ).catch(() => []),
         apiRequest<SiteRow[]>(`/api/v1/organizations/${orgId}/sites`).catch(() => []),
         apiRequest<GroupRow[]>(`/api/v1/organizations/${orgId}/groups`).catch(() => []),
       ]);
 
       const rows = Array.isArray(policyList) ? policyList : [];
+      const resolvedDevices = Array.isArray(devRes)
+        ? devRes
+        : Array.isArray(devRes?.devices)
+          ? devRes.devices
+          : [];
       setPolicies(rows);
-      setDevices(Array.isArray(devList) ? devList : []);
+      setDevices(resolvedDevices);
       setSites(Array.isArray(siteList) ? siteList : []);
       setGroups(Array.isArray(groupList) ? groupList : []);
 
@@ -296,6 +303,14 @@ export function Policies() {
   };
 
   const handleDelete = async (policy: PolicyRow) => {
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        `Archive and delete policy "${policy.name}"? Assigned devices will be recompiled.`,
+      )
+    ) {
+      return;
+    }
     setError('');
     setNotice('');
     try {

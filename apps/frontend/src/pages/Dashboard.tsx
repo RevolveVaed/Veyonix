@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Shield,
   AlertCircle,
@@ -78,7 +78,7 @@ export function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const fetchDashboard = async () => {
+  const fetchDashboard = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
@@ -110,13 +110,14 @@ export function Dashboard() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [organizationId, refreshProfile, logout, navigate]);
 
   useEffect(() => {
+    // T0K-FE-016: Keep polling synchronized with current organizationId
     void fetchDashboard();
     const interval = setInterval(() => void fetchDashboard(), 30_000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchDashboard]);
 
   const stats = data?.stats ?? null;
   const agents = data?.devices ?? [];
@@ -228,7 +229,7 @@ export function Dashboard() {
                 value={String(stats.telemetryEvents24h ?? 0)}
                 change={{
                   value: `${stats.policyViolations} warn/crit · ${stats.blockedActions} revoked/failed`,
-                  trend: stats.policyViolations > 0 ? 'up' : 'neutral',
+                  trend: stats.policyViolations > 0 ? 'down' : 'neutral',
                 }}
                 icon={<XCircle size={24} />}
                 variant={stats.policyViolations > 0 ? 'warning' : 'default'}
@@ -295,8 +296,16 @@ export function Dashboard() {
                       agents.slice(0, 8).map((agent) => (
                         <div
                           key={agent.id}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => navigate(`/agents/${agent.id}`)}
-                          className="flex items-center justify-between p-3 bg-dark-800 rounded-md transition-all duration-200 hover:bg-dark-700 cursor-pointer"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              navigate(`/agents/${agent.id}`);
+                            }
+                          }}
+                          className="flex items-center justify-between p-3 bg-dark-800 rounded-md transition-all duration-200 hover:bg-dark-700 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500"
                         >
                           <div className="flex-1 min-w-0 pr-2">
                             <p className="text-text-primary font-mono text-sm truncate">

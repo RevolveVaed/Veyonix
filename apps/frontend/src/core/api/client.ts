@@ -135,11 +135,20 @@ async function attemptSilentRefresh(): Promise<string | null> {
         body: JSON.stringify({}),
       });
       if (!res.ok) {
-        clearAuthStorage(true);
+        // T0K-FE-010: Only wipe local credentials on definitive auth rejection (401/403).
+        // Transient 5xx / 429 failures must NOT force-logout the operator.
+        if (res.status === 401 || res.status === 403) {
+          clearAuthStorage(true);
+        }
         return null;
       }
-      const json = (await res.json()) as { data?: { accessToken?: string } };
-      const newToken = json.data?.accessToken ?? null;
+      let json: { data?: { accessToken?: string } } | null = null;
+      try {
+        json = (await res.json()) as { data?: { accessToken?: string } };
+      } catch {
+        return null;
+      }
+      const newToken = json?.data?.accessToken ?? null;
       if (newToken) {
         setAccessToken(newToken);
       } else {
@@ -201,14 +210,22 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   const contentType = response.headers.get('content-type') ?? '';
-  const payload = contentType.includes('application/json') ? await response.json() : null;
+  let payload: Record<string, unknown> | null = null;
+  if (contentType.includes('application/json')) {
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      payload = null;
+    }
+  }
 
   if (!response.ok) {
-    const errObj = payload?.error;
+    const errObj = payload?.error as
+      string | { code?: string; message?: string; details?: unknown } | undefined;
     const message =
       (typeof errObj === 'object' ? errObj?.message : errObj) ||
-      payload?.detail ||
-      payload?.message ||
+      (typeof payload?.detail === 'string' ? payload.detail : undefined) ||
+      (typeof payload?.message === 'string' ? payload.message : undefined) ||
       `Request failed with HTTP ${response.status}`;
     const code = (typeof errObj === 'object' ? errObj?.code : undefined) || 'HTTP_ERROR';
     throw new ApiError({
@@ -220,4 +237,63 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   return (payload?.data !== undefined ? payload.data : payload) as T;
+}
+
+/**
+ * Authenticated binary/blob download helper sharing single-flight 401 silent refresh
+ * and typed `ApiError` error normalization (T0K-FE-013).
+ */
+export async function apiRequestBlob(path: string, options: RequestOptions = {}): Promise<Blob> {
+  const {
+    body: _unusedBody,
+    skipAuth = false,
+    skipRefresh = false,
+    headers: customHeaders,
+    ...rest
+  } = options;
+  void _unusedBody;
+
+  const execute = (token: string | null) => {
+    const h: Record<string, string> = {};
+    if (!skipAuth && token) {
+      h['Authorization'] = `Bearer ${token}`;
+    }
+    if (customHeaders) {
+      Object.assign(h, customHeaders as Record<string, string>);
+    }
+    return fetch(`${API_BASE_URL}${path}`, {
+      ...rest,
+      credentials: 'include',
+      headers: h,
+    });
+  };
+
+  let response = await execute(getAccessToken());
+  if (response.status === 401 && !skipAuth && !skipRefresh) {
+    const refreshedToken = await attemptSilentRefresh();
+    if (refreshedToken) {
+      response = await execute(refreshedToken);
+    }
+  }
+
+  if (!response.ok) {
+    let message = `Download failed with HTTP ${response.status}`;
+    let code = 'HTTP_ERROR';
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.includes('application/json')) {
+      try {
+        const payload = (await response.json()) as {
+          error?: { code?: string; message?: string };
+          message?: string;
+        };
+        message = payload?.error?.message || payload?.message || message;
+        code = payload?.error?.code || code;
+      } catch {
+        // Ignore malformed JSON on binary endpoint failure
+      }
+    }
+    throw new ApiError({ code, message, status: response.status });
+  }
+
+  return response.blob();
 }

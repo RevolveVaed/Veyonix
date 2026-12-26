@@ -111,15 +111,17 @@ export function Settings() {
   const [scopeEffect, setScopeEffect] = useState<'ALLOW' | 'DENY'>('ALLOW');
 
   const [loading, setLoading] = useState(true);
+  const [mutating, setMutating] = useState(false);
   const [error, setError] = useState('');
+  const [partialWarning, setPartialWarning] = useState('');
   const [notice, setNotice] = useState('');
 
-  const canManageOrg = hasPermission('organizations.manage');
+  const canManageOrg = hasPermission('organizations.manage', { requireOrgWide: true });
   const canManageSites = hasPermission('sites.manage');
   const canManageGroups = hasPermission('groups.manage');
   const canWriteUsers = hasPermission('users.write');
-  const canManageRoles = hasPermission('roles.manage');
-  const canManageRetention = hasPermission('privacy.retention.manage');
+  const canManageRoles = hasPermission('roles.manage', { requireOrgWide: true });
+  const canManageRetention = hasPermission('privacy.retention.manage', { requireOrgWide: true });
 
   const resolveOrgId = async (): Promise<string | null> => {
     if (organizationId) return organizationId;
@@ -130,6 +132,7 @@ export function Settings() {
   const fetchSettings = async () => {
     setLoading(true);
     setError('');
+    setPartialWarning('');
     try {
       const orgId = await resolveOrgId();
       if (!orgId) {
@@ -138,23 +141,50 @@ export function Settings() {
         return;
       }
 
-      const [orgData, siteRows, groupRows, memberRows, roleRows, scopedRows, retRows, sessRes] =
-        await Promise.all([
-          apiRequest<OrgDetails>(`/api/v1/organizations/${orgId}`),
-          apiRequest<SiteRow[]>(`/api/v1/organizations/${orgId}/sites`).catch(() => []),
-          apiRequest<GroupRow[]>(`/api/v1/organizations/${orgId}/groups`).catch(() => []),
-          apiRequest<MemberRow[]>(`/api/v1/organizations/${orgId}/members`).catch(() => []),
-          apiRequest<RoleRow[]>(`/api/v1/organizations/${orgId}/roles`).catch(() => []),
-          apiRequest<ScopedAssignmentRow[]>(`/api/v1/organizations/${orgId}/scoped-roles`).catch(
-            () => [],
-          ),
-          apiRequest<RetentionPolicyRow[]>(
-            `/api/v1/organizations/${orgId}/privacy/retention-policies`,
-          ).catch(() => []),
-          apiRequest<{ sessions: SessionRow[] }>('/api/v1/users/me/sessions').catch(() => ({
-            sessions: [],
-          })),
-        ]);
+      const orgData = await apiRequest<OrgDetails>(`/api/v1/organizations/${orgId}`);
+      const settled = await Promise.allSettled([
+        apiRequest<SiteRow[]>(`/api/v1/organizations/${orgId}/sites`),
+        apiRequest<GroupRow[]>(`/api/v1/organizations/${orgId}/groups`),
+        apiRequest<MemberRow[]>(`/api/v1/organizations/${orgId}/members`),
+        apiRequest<RoleRow[]>(`/api/v1/organizations/${orgId}/roles`),
+        apiRequest<ScopedAssignmentRow[]>(`/api/v1/organizations/${orgId}/scoped-roles`),
+        apiRequest<RetentionPolicyRow[]>(
+          `/api/v1/organizations/${orgId}/privacy/retention-policies`,
+        ),
+        apiRequest<{ sessions: SessionRow[] }>('/api/v1/users/me/sessions'),
+      ]);
+
+      const sectionNames = [
+        'sites',
+        'groups',
+        'members',
+        'roles',
+        'scoped roles',
+        'retention policies',
+        'active sessions',
+      ];
+      const failedSections: string[] = [];
+      settled.forEach((result, idx) => {
+        if (result.status === 'rejected') {
+          const reason = result.reason;
+          if (!(reason instanceof ApiError && reason.status === 403)) {
+            failedSections.push(sectionNames[idx]);
+          }
+        }
+      });
+      if (failedSections.length > 0) {
+        setPartialWarning(
+          `Some settings panels could not be loaded: ${failedSections.join(', ')}.`,
+        );
+      }
+
+      const siteRows = settled[0].status === 'fulfilled' ? settled[0].value : [];
+      const groupRows = settled[1].status === 'fulfilled' ? settled[1].value : [];
+      const memberRows = settled[2].status === 'fulfilled' ? settled[2].value : [];
+      const roleRows = settled[3].status === 'fulfilled' ? settled[3].value : [];
+      const scopedRows = settled[4].status === 'fulfilled' ? settled[4].value : [];
+      const retRows = settled[5].status === 'fulfilled' ? settled[5].value : [];
+      const sessRes = settled[6].status === 'fulfilled' ? settled[6].value : { sessions: [] };
 
       setOrg(orgData);
       setOrgNameInput(orgData.name);
@@ -232,12 +262,14 @@ export function Settings() {
   };
 
   const handleInvite = async () => {
-    if (!org || !inviteEmail.trim()) return;
+    if (!org || !inviteEmail.trim() || mutating) return;
+    setMutating(true);
     setError('');
     setNotice('');
     setCreatedInviteToken('');
     try {
-      const res = await apiRequest<{ token?: string }>(
+      // T0K-FE-002: Backend CreateInvitationUseCase returns `{ invitationToken }`.
+      const res = await apiRequest<{ invitationToken?: string; token?: string }>(
         `/api/v1/organizations/${org.id}/invitations`,
         {
           method: 'POST',
@@ -245,10 +277,34 @@ export function Settings() {
         },
       );
       setInviteEmail('');
-      setCreatedInviteToken(res.token ?? '');
+      setCreatedInviteToken(res.invitationToken ?? res.token ?? '');
       setNotice('Invitation created (single-use SHA-256 hash stored server-side).');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not create invitation.');
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    if (mutating) return;
+    if (typeof window !== 'undefined' && !window.confirm('Revoke this active session?')) {
+      return;
+    }
+    setMutating(true);
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest('/api/v1/auth/sessions/revoke', {
+        method: 'POST',
+        body: { sessionId },
+      });
+      setNotice('Session revoked and invalidated in Redis.');
+      await fetchSettings();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not revoke session.');
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -369,6 +425,15 @@ export function Settings() {
           </div>
         )}
 
+        {partialWarning && (
+          <div
+            role="status"
+            className="mb-6 p-4 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-200 text-sm"
+          >
+            {partialWarning}
+          </div>
+        )}
+
         {notice && (
           <div className="mb-6 p-4 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-indigo-300 text-sm">
             {notice}
@@ -433,12 +498,23 @@ export function Settings() {
                   sessions.map((s) => (
                     <div
                       key={s.id}
-                      className="p-2 bg-dark-800 rounded flex items-center justify-between font-mono"
+                      className="p-2 bg-dark-800 rounded flex items-center justify-between gap-2 font-mono"
                     >
-                      <span>
+                      <span className="truncate">
                         {s.ipAddress || 'unknown IP'} · {new Date(s.lastActiveAt).toLocaleString()}
                       </span>
-                      {s.isCurrent && <Badge status="active">CURRENT</Badge>}
+                      {s.isCurrent ? (
+                        <Badge status="active">CURRENT</Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={() => void handleRevokeSession(s.id)}
+                          className="text-red-400 hover:text-red-300 text-[11px] font-sans px-2 py-0.5 rounded border border-red-500/30 disabled:opacity-50"
+                        >
+                          Revoke
+                        </button>
+                      )}
                     </div>
                   ))
                 )}
@@ -553,32 +629,75 @@ export function Settings() {
                       </Button>
                     </div>
                     {createdInviteToken && (
-                      <p className="font-mono text-[11px] p-2 bg-dark-800 rounded text-indigo-300 break-all">
-                        Invitation token (shown once): {createdInviteToken}
-                      </p>
+                      <div className="p-2 bg-dark-800 rounded space-y-1">
+                        <p className="font-mono text-[11px] text-indigo-300 break-all">
+                          Invitation token (shown once): {createdInviteToken}
+                        </p>
+                        <p className="font-mono text-[10px] text-text-tertiary break-all">
+                          Join URL: /register?invitationToken=
+                          {encodeURIComponent(createdInviteToken)}
+                        </p>
+                      </div>
                     )}
                   </div>
                 )}
+
+                {/* Organization Members Directory (T0K-FE-005) */}
+                <div className="pt-2 border-t border-dark-600 space-y-1 max-h-36 overflow-y-auto">
+                  <p className="text-text-tertiary">
+                    Organization Members ({members.filter((m) => m.isActive !== false).length})
+                  </p>
+                  {members.length === 0 ? (
+                    <p className="text-text-disabled">No members visible in your scope.</p>
+                  ) : (
+                    members.map((m) => {
+                      const email = m.user?.email ?? m.email ?? m.userId;
+                      const fullName =
+                        [m.user?.firstName ?? m.firstName, m.user?.lastName ?? m.lastName]
+                          .filter(Boolean)
+                          .join(' ') || email;
+                      return (
+                        <div
+                          key={m.id}
+                          className="px-2 py-1.5 bg-dark-800 rounded flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="text-text-primary block truncate">{fullName}</span>
+                            <span className="text-text-tertiary text-[11px] block truncate">
+                              {email}
+                            </span>
+                          </div>
+                          <Badge status={m.isActive === false ? 'inactive' : 'active'}>
+                            {m.isActive === false ? 'INACTIVE' : 'ACTIVE'}
+                          </Badge>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
 
                 {canManageRoles && members.length > 0 && roles.length > 0 && (
                   <div className="pt-3 border-t border-dark-600 space-y-2">
                     <p className="text-text-tertiary">Assign Hierarchical Scope Grant</p>
                     <div className="grid grid-cols-2 gap-2">
                       <select
+                        aria-label="Select member for scoped role"
                         value={scopeUserId}
                         onChange={(e) => setScopeUserId(e.target.value)}
                         className="px-2 py-1.5 bg-dark-800 border border-dark-600 rounded text-text-primary"
                       >
                         <option value="">Select Member...</option>
-                        {members.map((m) => {
-                          const uid = m.user?.id ?? m.userId;
-                          const label = m.user?.email ?? m.email ?? uid;
-                          return (
-                            <option key={m.id} value={uid}>
-                              {label}
-                            </option>
-                          );
-                        })}
+                        {members
+                          .filter((m) => m.isActive !== false)
+                          .map((m) => {
+                            const uid = m.user?.id ?? m.userId;
+                            const label = m.user?.email ?? m.email ?? uid;
+                            return (
+                              <option key={m.id} value={uid}>
+                                {label}
+                              </option>
+                            );
+                          })}
                       </select>
                       <select
                         value={scopeRoleId}

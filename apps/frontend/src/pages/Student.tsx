@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, LogOut, Laptop, CheckCircle2, Info, Loader2 } from 'lucide-react';
+import { Shield, LogOut, Laptop, CheckCircle2, Info, Loader2, AlertCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardHeader } from '../components/Card';
 import { Badge } from '../components/Badge';
@@ -10,10 +10,18 @@ export function Student() {
   const navigate = useNavigate();
   const { user, logout, refreshProfile } = useAuth();
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     setLoading(true);
-    void refreshProfile().finally(() => setLoading(false));
+    setError('');
+    void refreshProfile()
+      .then((profile) => {
+        if (!profile) {
+          setError('Unable to refresh your latest profile and assigned devices from the server.');
+        }
+      })
+      .finally(() => setLoading(false));
   }, [refreshProfile]);
 
   const handleLogout = async () => {
@@ -37,6 +45,7 @@ export function Student() {
             </div>
           </div>
           <button
+            type="button"
             onClick={() => void handleLogout()}
             className="flex items-center gap-2 px-4 py-2 text-text-tertiary hover:text-text-secondary hover:bg-dark-850 rounded-md transition-colors text-sm"
           >
@@ -47,6 +56,15 @@ export function Student() {
       </div>
 
       <div className="max-w-4xl mx-auto px-8 py-8 space-y-6">
+        {error && (
+          <div
+            role="alert"
+            className="p-4 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center gap-3"
+          >
+            <AlertCircle size={18} className="text-red-400 shrink-0" />
+            <p className="text-red-300 text-sm">{error}</p>
+          </div>
+        )}
         <Card>
           <CardHeader
             title={`Signed in as ${user ? `${user.firstName} ${user.lastName}`.trim() || user.email : 'User'}`}

@@ -187,12 +187,19 @@ export function Agents() {
                       className="cursor-pointer"
                     >
                       <TableCell>
-                        <div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/agents/${agent.id}`);
+                          }}
+                          className="text-left hover:underline focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded"
+                        >
                           <span className="font-mono text-text-primary">{agent.hostname}</span>
                           {agent.siteName && (
                             <p className="text-text-tertiary text-xs">{agent.siteName}</p>
                           )}
-                        </div>
+                        </button>
                       </TableCell>
                       <TableCell>
                         <div>
