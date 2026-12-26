@@ -445,15 +445,20 @@ model EmailVerification {
 }
 
 model PasswordReset {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId          String    @db.Uuid
-  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  tokenHash       String    @unique
-  requestedAt     DateTime  @default(now())
-  requestedFromIp String?
-  expiresAt       DateTime
-  usedAt          DateTime?
-  createdAt       DateTime  @default(now())
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String    @db.Uuid
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash        String    @unique
+  tokenNonce       String?
+  deliveryStatus   String    @default("PENDING")
+  deliveryAttempts Int       @default(0)
+  deliveredAt      DateTime?
+  lastError        String?
+  requestedAt      DateTime  @default(now())
+  requestedFromIp  String?
+  expiresAt        DateTime
+  usedAt           DateTime?
+  createdAt        DateTime  @default(now())
 
   @@index([userId])
   @@map("password_resets")

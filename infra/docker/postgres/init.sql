@@ -26,9 +26,15 @@ BEGIN
   END IF;
   GRANT veyonix_app TO veyonix_runtime;
   REVOKE veyonix_app FROM veyonix_maintenance;
+  -- T0K-DB-001: Revoke TEMP on database so non-owner roles cannot shadow public tables in pg_temp
+  EXECUTE format(
+    'REVOKE TEMP ON DATABASE %I FROM PUBLIC, veyonix_app, veyonix_runtime, veyonix_maintenance',
+    current_database()
+  );
 END $$;
 
--- Set timezone
+-- Persist UTC cluster timezone across all sessions & restarts (T0K-DB-009)
+ALTER SYSTEM SET timezone = 'UTC';
 SET timezone = 'UTC';
 
 -- Optimize for OLTP workloads
