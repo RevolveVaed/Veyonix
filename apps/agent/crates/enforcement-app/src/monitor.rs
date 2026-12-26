@@ -32,7 +32,11 @@ pub fn start_monitor(
                 continue;
             }
 
-            kill_blocked_processes(&blocked_set);
+            // T0K-RUST-019: Offload blocking process enumeration onto Tokio's blocking pool
+            let _ = tokio::task::spawn_blocking(move || {
+                kill_blocked_processes(&blocked_set);
+            })
+            .await;
         }
     })
 }
@@ -43,16 +47,30 @@ fn kill_blocked_processes(blocked: &HashSet<String>) {
     use sysinfo::{ProcessesToUpdate, System};
     use tracing::{info, warn};
 
+    let self_pid = std::process::id();
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
 
     for (pid, process) in sys.processes() {
-        let exe_name = process
+        // T0K-RUST-003: Never terminate ourselves or PID 0/4
+        let raw_pid = pid.as_u32();
+        if raw_pid == 0 || raw_pid == 4 || raw_pid == self_pid {
+            continue;
+        }
+
+        let Some(exe_name) = process
             .exe()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if crate::enforcer::is_protected_or_invalid_executable(&exe_name) {
+            continue;
+        }
 
         if blocked.contains(&exe_name) {
             info!(

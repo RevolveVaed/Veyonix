@@ -184,6 +184,52 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Scan up to `max_keys` keys within a namespace without loading the full table (T0K-RUST-010).
+    pub fn scan_keys_bounded(
+        &self,
+        namespace: &str,
+        max_keys: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut prefix = namespace.as_bytes().to_vec();
+        prefix.push(0x00);
+
+        let mut keys = Vec::with_capacity(max_keys.min(1024));
+        for kv in self.db.scan_prefix(&prefix) {
+            if keys.len() >= max_keys {
+                break;
+            }
+            let (k, _) = kv?;
+            if let Ok(key_str) = std::str::from_utf8(&k[prefix.len()..]) {
+                keys.push(key_str.to_string());
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Count keys within a namespace without allocating key strings (T0K-RUST-010).
+    pub fn count_keys(&self, namespace: &str) -> Result<usize, StorageError> {
+        let mut prefix = namespace.as_bytes().to_vec();
+        prefix.push(0x00);
+        let mut count = 0usize;
+        for kv in self.db.scan_prefix(&prefix) {
+            let _ = kv?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Write raw unencrypted bytes directly (test-only helper for simulating disk corruption).
+    #[doc(hidden)]
+    pub fn set_raw_corrupt_for_test(
+        &self,
+        namespace: &str,
+        key: &str,
+        raw: &[u8],
+    ) -> Result<(), StorageError> {
+        self.db.insert(Self::composite_key(namespace, key), raw)?;
+        Ok(())
+    }
+
     /// Scan all keys within a namespace.
     pub fn scan_keys(&self, namespace: &str) -> Result<Vec<String>, StorageError> {
         let mut prefix = namespace.as_bytes().to_vec();

@@ -30,6 +30,9 @@ pub enum LogError {
 
     #[error("subscriber already initialised: {0}")]
     AlreadyInit(String),
+
+    #[error("failed to initialise rolling log file appender: {0}")]
+    Io(String),
 }
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -73,10 +76,27 @@ pub struct LogGuard {
 /// directory is not valid UTF-8, or if the global subscriber has already been
 /// set.
 pub fn init(config: &LogConfig) -> Result<LogGuard, LogError> {
-    // ── File appender (daily rotation) ──────────────────────────────────────
-    let log_dir_str = config.log_dir.to_str().ok_or(LogError::InvalidDirectory)?;
+    // ── File appender (daily rotation, bounded retention, non-panicking — T0K-RUST-009) ──
+    let _log_dir_str = config.log_dir.to_str().ok_or(LogError::InvalidDirectory)?;
+    std::fs::create_dir_all(&config.log_dir).map_err(|e| {
+        LogError::Io(format!(
+            "cannot create log directory '{}': {e}",
+            config.log_dir.display()
+        ))
+    })?;
 
-    let file_appender = tracing_appender::rolling::daily(log_dir_str, "veyonix-agent.log");
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("veyonix-agent")
+        .filename_suffix("log")
+        .max_log_files(14)
+        .build(&config.log_dir)
+        .map_err(|e| {
+            LogError::Io(format!(
+                "failed to open rolling log file in '{}': {e}",
+                config.log_dir.display()
+            ))
+        })?;
     let (non_blocking_file, file_guard) = tracing_appender::non_blocking(file_appender);
 
     // ── Stdout appender ──────────────────────────────────────────────────────

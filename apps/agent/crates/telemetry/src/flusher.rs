@@ -17,18 +17,22 @@ const DEFAULT_FLUSH_BATCH_SIZE: usize = 100;
 pub struct TelemetryFlusher {
     queue: Arc<TelemetryQueue>,
     api: Arc<ApiClient>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TelemetryFlusher {
     pub fn new(queue: Arc<TelemetryQueue>, api: Arc<ApiClient>) -> Self {
-        Self { queue, api }
+        Self {
+            queue,
+            api,
+            flush_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
-    /// Durable ACK-gated flush:
-    /// 1. Peek batch from encrypted sled WAL (without deleting).
-    /// 2. POST batch to `/api/v1/agent/telemetry/batch`.
-    /// 3. Delete locally ONLY on HTTP 200 ACK.
+    /// Durable ACK-gated flush serialized by an async mutex so periodic ticks and
+    /// C2 `SYNC_TELEMETRY` commands cannot send overlapping duplicate batches (T0K-RUST-010).
     pub async fn flush(&self) -> Result<usize, TelemetryError> {
+        let _flush_guard = self.flush_lock.lock().await;
         let peeked = self.queue.peek_batch(DEFAULT_FLUSH_BATCH_SIZE)?;
         if peeked.is_empty() {
             return Ok(0);

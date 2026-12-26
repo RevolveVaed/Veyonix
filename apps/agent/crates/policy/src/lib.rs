@@ -14,5 +14,5 @@ pub use compiler::compile;
 pub use error::PolicyError;
 pub use models::{EffectivePolicy, StoredVersion};
 pub use store::PolicyStore;
-pub use sync::{PolicySyncOutcome, PolicySyncer};
+pub use sync::{PolicyFetchResult, PolicySyncOutcome, PolicySyncer};
 pub use validator::validate;

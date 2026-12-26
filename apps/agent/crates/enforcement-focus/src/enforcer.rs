@@ -42,13 +42,15 @@ pub struct FocusModeEnforcer {
     state: Arc<RwLock<FocusState>>,
     website: Arc<WebsiteFilterEnforcer>,
     app: Arc<AppBlockEnforcer>,
-    _monitor: tokio::task::JoinHandle<()>,
+    monitor: tokio::task::JoinHandle<()>,
 }
 
 impl FocusModeEnforcer {
     pub fn new() -> Self {
         let state: Arc<RwLock<FocusState>> = Arc::new(RwLock::new(FocusState::default()));
-        let website = Arc::new(WebsiteFilterEnforcer::new());
+        // T0K-RUST-011: Isolate focus-mode hosts entries under VEYONIX-FOCUS-MANAGED so
+        // focus rollback NEVER erases permanent global WebsiteFilterEnforcer blocks.
+        let website = Arc::new(WebsiteFilterEnforcer::new_focus_mode());
         let app = Arc::new(AppBlockEnforcer::new());
 
         let monitor =
@@ -58,7 +60,7 @@ impl FocusModeEnforcer {
             state,
             website,
             app,
-            _monitor: monitor,
+            monitor,
         }
     }
 
@@ -123,6 +125,12 @@ impl FocusModeEnforcer {
                 }
             }
         })
+    }
+}
+
+impl Drop for FocusModeEnforcer {
+    fn drop(&mut self) {
+        self.monitor.abort();
     }
 }
 
@@ -355,17 +363,23 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    static TEST_HOSTS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn setup_test_hosts() -> std::path::PathBuf {
         let count = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let tmp = std::env::temp_dir().join(format!("veyonix_test_hosts_focus_{}", count));
-        let _ = std::fs::write(&tmp, "127.0.0.1 localhost\n::1 localhost");
+        let tmp = std::env::temp_dir().join(format!(
+            "veyonix_test_hosts_focus_{}_{}",
+            std::process::id(),
+            count
+        ));
+        let _ = std::fs::write(&tmp, "127.0.0.1 localhost\n::1 localhost\n");
         std::env::set_var("VEYONIX_TEST_HOSTS_PATH", &tmp);
         tmp
     }
 
     #[tokio::test]
     async fn rollback_clears_state() {
+        let _env_guard = TEST_HOSTS_ENV_LOCK.lock().await;
         let tmp_path = setup_test_hosts();
         let enforcer = FocusModeEnforcer::new();
         // First apply a rule
@@ -395,6 +409,7 @@ mod tests {
                 allow_weekends: false,
                 blocked_domains: vec!["youtube.com".into(), "reddit.com".into()],
                 blocked_executables: vec![],
+                expires_at: None,
             },
             FocusModeRule {
                 start_time: "08:00".into(),
@@ -402,6 +417,7 @@ mod tests {
                 allow_weekends: false,
                 blocked_domains: vec!["tiktok.com".into()],
                 blocked_executables: vec![],
+                expires_at: None,
             },
         ];
         let ctx = build_website_ctx(&rules);
@@ -422,11 +438,67 @@ mod tests {
             allow_weekends: false,
             blocked_domains: vec![],
             blocked_executables: vec!["steam.exe".into(), "discord.exe".into()],
+            expires_at: None,
         }];
         let ctx = build_app_ctx(&rules);
         let exes = ctx.rules[0].payload["blocked_executables"]
             .as_array()
             .unwrap();
         assert_eq!(exes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn focus_rollback_preserves_global_website_filter_hosts_entries() {
+        let _env_guard = TEST_HOSTS_ENV_LOCK.lock().await;
+        let tmp_path = setup_test_hosts();
+        let global_web = WebsiteFilterEnforcer::new();
+        let global_ctx = EnforcementContext {
+            device_id: "dev-1".into(),
+            policy_version: 1,
+            rules: vec![PolicyRule {
+                id: "web-1".into(),
+                module: "website_filter".into(),
+                enabled: true,
+                payload: serde_json::json!({
+                    "domains": ["global-blocked.example"],
+                    "also_block_www": false
+                }),
+            }],
+        };
+        global_web.apply(&global_ctx).await.unwrap();
+
+        let focus = FocusModeEnforcer::new();
+        let focus_ctx = EnforcementContext {
+            device_id: "dev-1".into(),
+            policy_version: 2,
+            rules: vec![PolicyRule {
+                id: "focus-1".into(),
+                module: "focus_mode".into(),
+                enabled: true,
+                payload: serde_json::json!({
+                    "start_time": "00:00",
+                    "end_time": "23:59",
+                    "allow_weekends": true,
+                    "blocked_domains": ["focus-only.example"],
+                    "blocked_executables": []
+                }),
+            }],
+        };
+        focus.apply(&focus_ctx).await.unwrap();
+        let during = std::fs::read_to_string(&tmp_path).unwrap();
+        assert!(during.contains("0.0.0.0 global-blocked.example"));
+        assert!(during.contains("0.0.0.0 focus-only.example"));
+
+        focus.rollback().await.unwrap();
+        let after = std::fs::read_to_string(&tmp_path).unwrap();
+        assert!(
+            after.contains("0.0.0.0 global-blocked.example"),
+            "Focus rollback MUST preserve permanent global website filter blocks"
+        );
+        assert!(
+            !after.contains("0.0.0.0 focus-only.example"),
+            "Focus rollback MUST remove focus-only blocks"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

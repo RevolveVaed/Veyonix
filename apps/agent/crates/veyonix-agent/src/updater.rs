@@ -447,7 +447,14 @@ where
 
     std::fs::create_dir_all(staging_dir)
         .map_err(|e| UpdateError::StagingIo(format!("create staging dir: {e}")))?;
+    // T0K-RUST-012: Enforce owner/SYSTEM-only permissions on staging directory
+    let _ = veyonix_crypto::ensure_restricted_directory(staging_dir);
 
+    let nonce_hex = format!("{:016x}", rand::random::<u64>());
+    let staged_tmp_path = staging_dir.join(format!(
+        ".veyonix-agent-{}.{nonce_hex}.tmp",
+        next_semver.safe_filename_tag()
+    ));
     let staged_path = staging_dir.join(format!(
         "veyonix-agent-{}.staged",
         next_semver.safe_filename_tag()
@@ -456,14 +463,26 @@ where
         "veyonix-agent-{}.backup",
         cur_semver.safe_filename_tag()
     ));
+    let journal_tmp_path = staging_dir.join(format!(".rollback-state.{nonce_hex}.tmp"));
     let journal_path = staging_dir.join("rollback-state.json");
 
     reject_if_symlink(&staged_path, "staged_path")?;
     reject_if_symlink(&backup_path, "backup_path")?;
     reject_if_symlink(&journal_path, "journal_path")?;
 
-    std::fs::write(&staged_path, artifact_bytes)
-        .map_err(|e| UpdateError::StagingIo(format!("write staged artifact: {e}")))?;
+    // Write staged artifact atomically via unique temp file, sync, rename, then re-verify SHA-256 from disk
+    std::fs::write(&staged_tmp_path, artifact_bytes)
+        .map_err(|e| UpdateError::StagingIo(format!("write staged temp artifact: {e}")))?;
+    if let Err(e) = std::fs::rename(&staged_tmp_path, &staged_path) {
+        let _ = std::fs::remove_file(&staged_tmp_path);
+        return Err(UpdateError::StagingIo(format!(
+            "rename staged artifact: {e}"
+        )));
+    }
+    let staged_disk_bytes = std::fs::read(&staged_path).map_err(|e| {
+        UpdateError::StagingIo(format!("re-read staged artifact for hash check: {e}"))
+    })?;
+    verify_artifact_checksum(&staged_disk_bytes, &manifest.artifact_sha256)?;
 
     if !active_binary_path.exists() {
         return Err(UpdateError::StagingIo(
@@ -484,8 +503,10 @@ where
     };
     let journal_bytes = serde_json::to_vec_pretty(&journal)
         .map_err(|e| UpdateError::StagingIo(format!("serialize journal: {e}")))?;
-    std::fs::write(&journal_path, journal_bytes)
-        .map_err(|e| UpdateError::StagingIo(format!("write journal: {e}")))?;
+    std::fs::write(&journal_tmp_path, &journal_bytes)
+        .map_err(|e| UpdateError::StagingIo(format!("write temp journal: {e}")))?;
+    std::fs::rename(&journal_tmp_path, &journal_path)
+        .map_err(|e| UpdateError::StagingIo(format!("rename journal: {e}")))?;
 
     // Swap staged binary into active path
     if let Err(e) = std::fs::copy(&staged_path, active_binary_path) {
@@ -684,16 +705,27 @@ impl UpdateManifestPayload {
                 "artifactSha256 must be 64 hex characters".to_string(),
             ));
         }
-        DateTime::parse_from_rfc3339(&self.released_at).map_err(|e| {
-            UpdateError::InvalidManifest(format!(
-                "invalid RFC 3339 releasedAt '{}': {e}",
-                self.released_at
-            ))
-        })?;
+        let released_dt = DateTime::parse_from_rfc3339(&self.released_at)
+            .map_err(|e| {
+                UpdateError::InvalidManifest(format!(
+                    "invalid RFC 3339 releasedAt '{}': {e}",
+                    self.released_at
+                ))
+            })?
+            .with_timezone(&Utc);
         if let Some(exp) = self.expires_at.as_deref() {
-            DateTime::parse_from_rfc3339(exp).map_err(|e| {
-                UpdateError::InvalidManifest(format!("invalid RFC 3339 expiresAt '{exp}': {e}"))
-            })?;
+            let expires_dt = DateTime::parse_from_rfc3339(exp)
+                .map_err(|e| {
+                    UpdateError::InvalidManifest(format!("invalid RFC 3339 expiresAt '{exp}': {e}"))
+                })?
+                .with_timezone(&Utc);
+            // T0K-RUST-015: Reject manifests where expiresAt <= releasedAt
+            if expires_dt <= released_dt {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "expiresAt '{exp}' must be strictly after releasedAt '{}'",
+                    self.released_at
+                )));
+            }
         }
         Ok(())
     }

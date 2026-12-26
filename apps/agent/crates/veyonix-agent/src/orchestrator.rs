@@ -16,8 +16,8 @@ use veyonix_config::AgentConfig;
 use veyonix_crypto::DeviceIdentity;
 use veyonix_enforcement::{EnforcementEngine, PolicyRule};
 use veyonix_heartbeat::sender::{HeartbeatError, HeartbeatSender};
-use veyonix_network::{ApiClient, NetworkError};
-use veyonix_policy::{PolicyStore, PolicySyncOutcome, PolicySyncer};
+use veyonix_network::{validate_path_segment_id, ApiClient, NetworkError};
+use veyonix_policy::{PolicyFetchResult, PolicyStore, PolicySyncOutcome, PolicySyncer};
 use veyonix_storage::{namespaces, StorageEngine};
 use veyonix_telemetry::{SystemCollector, TelemetryFlusher, TelemetryQueue};
 use veyonix_websocket::{
@@ -27,6 +27,12 @@ use veyonix_websocket::{
 const MAX_TRACKED_COMMAND_IDS: usize = 512;
 const DEFAULT_TOKEN_REFRESH_SECS: u64 = 2700;
 const MIN_TOKEN_REFRESH_SECS: u64 = 30;
+const RESTART_AGENT_ERROR_MARKER: &str = "RESTART_AGENT_REQUESTED";
+const PROCESSED_COMMANDS_STORAGE_KEY: &str = "processed_commands";
+const CACHED_POLICY_STORAGE_KEY: &str = "latest_policy";
+const ALLOWED_UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary"];
+const INITIAL_BOOT_RETRY_SECS: u64 = 2;
+const MAX_BOOT_RETRY_SECS: u64 = 60;
 
 #[derive(Serialize, Deserialize)]
 struct DeviceCredentials {
@@ -42,6 +48,29 @@ struct ProcessedCommands {
 }
 
 impl ProcessedCommands {
+    fn load(storage: &StorageEngine) -> Self {
+        let order = storage
+            .get_json::<VecDeque<String>>(namespaces::META, PROCESSED_COMMANDS_STORAGE_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut tracker = Self::default();
+        for id in order {
+            tracker.mark_if_new(&id);
+        }
+        tracker
+    }
+
+    fn persist(&self, storage: &StorageEngine) {
+        if let Err(e) = storage.set_json(
+            namespaces::META,
+            PROCESSED_COMMANDS_STORAGE_KEY,
+            &self.order,
+        ) {
+            warn!(error = %e, "Failed to persist processed command IDs to storage");
+        }
+    }
+
     fn mark_if_new(&mut self, command_id: &str) -> bool {
         if self.set.contains(command_id) {
             return false;
@@ -55,6 +84,30 @@ impl ProcessedCommands {
         self.order.push_back(command_id.to_string());
         true
     }
+}
+
+fn is_command_expired(expires_at: Option<&str>) -> bool {
+    let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(exp) => Utc::now() >= exp.with_timezone(&Utc),
+        Err(e) => {
+            warn!(expires_at = %raw, error = %e, "Malformed command expires_at timestamp — treating as expired");
+            true
+        }
+    }
+}
+
+fn is_permanent_auth_or_enroll_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(NetworkError::Http { status, .. }) = cause.downcast_ref::<NetworkError>() {
+            if matches!(status, 400 | 401 | 403 | 404 | 409 | 422) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Orchestrates the full lifecycle of the Veyonix endpoint agent using Ed25519
@@ -90,8 +143,32 @@ impl AgentOrchestrator {
     }
 
     pub async fn run(self, mut shutdown_rx: broadcast::Receiver<()>) -> Result<()> {
-        // 1. Ed25519 Enrollment & Challenge-Response Authentication
-        let (creds, initial_refresh_secs) = self.ensure_enrollment_and_auth().await?;
+        // 0. Offline Policy Boot Resilience (T0K-RUST-013):
+        // If this device was previously enrolled and cached a policy on disk, restore
+        // and apply it IMMEDIATELY before attempting network authentication so offline
+        // endpoints remain enforced across reboots.
+        let cached_policy_hash = if let Ok(Some(existing_creds)) = self
+            .storage
+            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
+        {
+            load_cached_policy_at_boot(
+                &existing_creds.device_id,
+                &self.storage,
+                &self.policy_store,
+                &self.engine,
+            )
+            .await
+        } else {
+            None
+        };
+
+        // 1. Ed25519 Enrollment & Challenge-Response Authentication (with transient boot backoff)
+        let Some((creds, initial_refresh_secs)) =
+            self.ensure_enrollment_and_auth(&mut shutdown_rx).await?
+        else {
+            info!("Shutdown received before initial enrollment/auth completed — exiting cleanly");
+            return Ok(());
+        };
         let creds = Arc::new(creds);
         info!(
             device_id = %creds.device_id,
@@ -102,24 +179,33 @@ impl AgentOrchestrator {
         );
 
         let token_lock = self.api_client.token_handle();
-        let policy_syncer = Arc::new(Mutex::new(PolicySyncer::new(
+        let mut syncer_inner = PolicySyncer::new_with_tls(
             &creds.device_id,
             &self.config.server.base_url,
             token_lock.clone(),
-        )));
-        let telemetry_queue = Arc::new(TelemetryQueue::new(self.storage.clone()));
+            self.config.server.tls_verify,
+        );
+        if let Some(hash) = cached_policy_hash {
+            syncer_inner.set_current_hash(hash);
+        }
+        let policy_syncer = Arc::new(Mutex::new(syncer_inner));
+        let telemetry_queue = Arc::new(TelemetryQueue::new_bounded(
+            self.storage.clone(),
+            self.config.telemetry.max_queue_size as usize,
+        ));
         let telemetry_flusher = Arc::new(TelemetryFlusher::new(
             telemetry_queue.clone(),
             self.api_client.clone(),
         ));
         let heartbeat_sender =
             HeartbeatSender::new(self.api_client.clone(), creds.device_id.clone());
-        let processed_commands = Arc::new(Mutex::new(ProcessedCommands::default()));
+        let processed_commands = Arc::new(Mutex::new(ProcessedCommands::load(&self.storage)));
 
         // 2. Initial Policy Sync and Application
         info!("Performing initial policy synchronization...");
         sync_and_apply_policy(
             &creds.device_id,
+            &self.storage,
             &self.policy_store,
             &self.engine,
             &policy_syncer,
@@ -173,6 +259,7 @@ impl AgentOrchestrator {
         // 4. WebSocket Inbound Event & C2 Command Pump
         {
             let creds_pump = creds.clone();
+            let storage_pump = self.storage.clone();
             let policy_store_pump = self.policy_store.clone();
             let engine_pump = self.engine.clone();
             let syncer_pump = policy_syncer.clone();
@@ -191,6 +278,7 @@ impl AgentOrchestrator {
                         MsgType::PolicyInvalidated => {
                             sync_and_apply_policy(
                                 &creds_pump.device_id,
+                                &storage_pump,
                                 &policy_store_pump,
                                 &engine_pump,
                                 &syncer_pump,
@@ -203,6 +291,7 @@ impl AgentOrchestrator {
                                     execute_dispatched_command(
                                         dispatched,
                                         &creds_pump.device_id,
+                                        &storage_pump,
                                         &api_pump,
                                         Some(&ws_out_pump),
                                         &policy_store_pump,
@@ -279,7 +368,8 @@ impl AgentOrchestrator {
                     info!(reason = %reason, "Graceful agent restart requested via C2 — draining loops");
                     let _ = ws_shutdown_tx.send(());
                     let _ = telemetry_flusher.flush().await;
-                    break;
+                    let _ = self.storage.flush();
+                    anyhow::bail!("{RESTART_AGENT_ERROR_MARKER}: {reason}");
                 }
                 _ = &mut token_refresh_sleep => {
                     match authenticate_device(&self.api_client, &self.storage, &creds).await {
@@ -312,6 +402,7 @@ impl AgentOrchestrator {
                                     );
                                     sync_and_apply_policy(
                                         &creds.device_id,
+                                        &self.storage,
                                         &self.policy_store,
                                         &self.engine,
                                         &policy_syncer,
@@ -322,6 +413,7 @@ impl AgentOrchestrator {
                             if hb.has_pending_commands {
                                 poll_and_execute_pending_commands(
                                     &creds.device_id,
+                                    &self.storage,
                                     &self.api_client,
                                     Some(&ws_out_tx),
                                     &self.policy_store,
@@ -357,6 +449,7 @@ impl AgentOrchestrator {
                 _ = policy_sync_ticker.tick() => {
                     sync_and_apply_policy(
                         &creds.device_id,
+                        &self.storage,
                         &self.policy_store,
                         &self.engine,
                         &policy_syncer,
@@ -364,13 +457,26 @@ impl AgentOrchestrator {
                     .await;
                 }
                 _ = collect_ticker.tick() => {
-                    let cpu_event = SystemCollector::collect_cpu();
-                    let mem_event = SystemCollector::collect_memory();
-                    if let Err(e) = telemetry_queue.push(&cpu_event) {
-                        error!(error = %e, "Failed to queue CPU telemetry");
-                    }
-                    if let Err(e) = telemetry_queue.push(&mem_event) {
-                        error!(error = %e, "Failed to queue memory telemetry");
+                    // T0K-RUST-019: Offload blocking sysinfo telemetry collection off async executor
+                    match tokio::task::spawn_blocking(|| {
+                        (
+                            SystemCollector::collect_cpu(),
+                            SystemCollector::collect_memory(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok((cpu_event, mem_event)) => {
+                            if let Err(e) = telemetry_queue.push(&cpu_event) {
+                                error!(error = %e, "Failed to queue CPU telemetry");
+                            }
+                            if let Err(e) = telemetry_queue.push(&mem_event) {
+                                error!(error = %e, "Failed to queue memory telemetry");
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Blocking system telemetry collector task failed");
+                        }
                     }
                 }
                 _ = flush_ticker.tick() => {
@@ -384,68 +490,105 @@ impl AgentOrchestrator {
         Ok(())
     }
 
-    async fn ensure_enrollment_and_auth(&self) -> Result<(DeviceCredentials, u64)> {
-        if let Some(creds) = self
-            .storage
-            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")?
-        {
-            let (_token, refresh_secs) =
-                authenticate_device(&self.api_client, &self.storage, &creds).await?;
-            Ok((creds, refresh_secs))
-        } else {
-            info!("Device Ed25519 identity not found. Generating keypair and enrolling...");
-            let enroll_token = self
-                .config
-                .enrollment
-                .token
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Enrollment token missing from configuration"))?;
+    async fn ensure_enrollment_and_auth(
+        &self,
+        shutdown_rx: &mut broadcast::Receiver<()>,
+    ) -> Result<Option<(DeviceCredentials, u64)>> {
+        let mut backoff_secs = INITIAL_BOOT_RETRY_SECS;
 
-            let identity =
-                DeviceIdentity::generate().context("failed to generate Ed25519 identity")?;
+        loop {
+            let attempt: Result<(DeviceCredentials, u64)> = async {
+                if let Some(creds) = self
+                    .storage
+                    .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")?
+                {
+                    let (_token, refresh_secs) =
+                        authenticate_device(&self.api_client, &self.storage, &creds).await?;
+                    Ok((creds, refresh_secs))
+                } else {
+                    info!("Device Ed25519 identity not found. Generating keypair and enrolling...");
+                    let enroll_token = self
+                        .config
+                        .enrollment
+                        .token
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Enrollment token missing from configuration")
+                        })?;
 
-            let hostname = sysinfo::System::host_name()
-                .or_else(|| std::env::var("COMPUTERNAME").ok())
-                .or_else(|| std::env::var("HOSTNAME").ok())
-                .unwrap_or_else(|| "unknown-host".to_string());
-            let os = std::env::consts::OS.to_string();
-            let arch = std::env::consts::ARCH.to_string();
-            let agent_version = env!("CARGO_PKG_VERSION");
+                    let identity = DeviceIdentity::generate()
+                        .context("failed to generate Ed25519 identity")?;
 
-            let response = self
-                .api_client
-                .enroll(
-                    enroll_token,
-                    &hostname,
-                    &os,
-                    &arch,
-                    agent_version,
-                    &identity.public_key_hex,
-                )
-                .await
-                .context("Ed25519 enrollment request failed")?;
+                    let hostname = sysinfo::System::host_name()
+                        .or_else(|| std::env::var("COMPUTERNAME").ok())
+                        .or_else(|| std::env::var("HOSTNAME").ok())
+                        .unwrap_or_else(|| "unknown-host".to_string());
+                    let os = std::env::consts::OS.to_string();
+                    let arch = std::env::consts::ARCH.to_string();
+                    let agent_version = env!("CARGO_PKG_VERSION");
 
-            let creds = DeviceCredentials {
-                device_id: response.device_id,
-                organization_id: response.organization_id,
-                identity,
-            };
+                    let response = self
+                        .api_client
+                        .enroll(
+                            enroll_token,
+                            &hostname,
+                            &os,
+                            &arch,
+                            agent_version,
+                            &identity.public_key_hex,
+                        )
+                        .await
+                        .context("Ed25519 enrollment request failed")?;
 
-            self.storage
-                .set_json(namespaces::IDENTITY, "credentials_ed25519", &creds)?;
-            self.storage
-                .flush()
-                .context("failed to flush enrolled Ed25519 credentials to disk")?;
-            info!(
-                device_id = %creds.device_id,
-                key_fingerprint = %creds.identity.key_fingerprint,
-                "Device enrolled with Ed25519 identity"
-            );
+                    let creds = DeviceCredentials {
+                        device_id: response.device_id,
+                        organization_id: response.organization_id,
+                        identity,
+                    };
 
-            let (_token, refresh_secs) =
-                authenticate_device(&self.api_client, &self.storage, &creds).await?;
-            Ok((creds, refresh_secs))
+                    self.storage
+                        .set_json(namespaces::IDENTITY, "credentials_ed25519", &creds)?;
+                    self.storage
+                        .flush()
+                        .context("failed to flush enrolled Ed25519 credentials to disk")?;
+                    info!(
+                        device_id = %creds.device_id,
+                        key_fingerprint = %creds.identity.key_fingerprint,
+                        "Device enrolled with Ed25519 identity"
+                    );
+
+                    let (_token, refresh_secs) =
+                        authenticate_device(&self.api_client, &self.storage, &creds).await?;
+                    Ok((creds, refresh_secs))
+                }
+            }
+            .await;
+
+            match attempt {
+                Ok(pair) => return Ok(Some(pair)),
+                Err(err) => {
+                    let missing_token = err
+                        .to_string()
+                        .contains("Enrollment token missing from configuration");
+                    if missing_token || is_permanent_auth_or_enroll_error(&err) {
+                        return Err(err);
+                    }
+                    warn!(
+                        error = %err,
+                        retry_in_secs = backoff_secs,
+                        "Transient enrollment/authentication error during boot — retrying while preserving cached policy enforcement"
+                    );
+                    tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            return Ok(None);
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
+                            backoff_secs = (backoff_secs * 2).min(MAX_BOOT_RETRY_SECS);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -496,37 +639,117 @@ fn compute_refresh_delay_secs(expires_at_iso: &str) -> u64 {
     DEFAULT_TOKEN_REFRESH_SECS
 }
 
+/// Restores and applies the last known encrypted policy from disk before network
+/// connectivity is available so offline endpoints remain enforced across reboots (T0K-RUST-013).
+async fn load_cached_policy_at_boot(
+    device_id: &str,
+    storage: &StorageEngine,
+    policy_store: &RwLock<PolicyStore>,
+    engine: &EnforcementEngine,
+) -> Option<String> {
+    let cached = match storage
+        .get_json::<serde_json::Value>(namespaces::POLICIES, CACHED_POLICY_STORAGE_KEY)
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(error = %e, "Failed to read cached boot policy from encrypted storage");
+            return None;
+        }
+    };
+
+    let loaded = {
+        let mut store_guard = policy_store.write().await;
+        match store_guard.load_from_json(cached) {
+            Ok((policy, hash)) => {
+                let rules = map_policy_to_rules(&policy);
+                let version = policy.version;
+                Some((rules, version, hash))
+            }
+            Err(e) => {
+                warn!(error = %e, "Cached boot policy failed validation — ignoring");
+                None
+            }
+        }
+    };
+
+    if let Some((rules, version, hash)) = loaded {
+        info!(hash = %hash, version, "Applying cached boot policy before network sync");
+        engine.apply_policy(&rules, device_id, version).await;
+        return Some(hash);
+    }
+    None
+}
+
 async fn sync_and_apply_policy(
     device_id: &str,
+    storage: &StorageEngine,
     policy_store: &RwLock<PolicyStore>,
     engine: &EnforcementEngine,
     syncer: &Mutex<PolicySyncer>,
 ) {
-    let mut syncer_guard = syncer.lock().await;
-    let mut store_guard = policy_store.write().await;
-    match syncer_guard.check_and_sync(&mut store_guard).await {
-        Ok(PolicySyncOutcome::Updated { new_hash }) => {
-            info!(hash = %new_hash, "New compiled policy synchronized");
-            if let Some(policy) = store_guard.current() {
-                let rules = map_policy_to_rules(policy);
-                engine.apply_policy(&rules, device_id, policy.version).await;
+    // T0K-RUST-005: Perform network HTTP fetch WITHOUT holding `policy_store.write()` so
+    // heartbeats and concurrent status readers never stall on slow networks.
+    let applied_plan: Option<(Vec<PolicyRule>, u64, String, serde_json::Value)> = {
+        let mut syncer_guard = syncer.lock().await;
+        match syncer_guard.fetch_latest().await {
+            Ok(PolicyFetchResult::UpToDate) => {
+                info!("Policy is up-to-date");
+                None
+            }
+            Ok(PolicyFetchResult::Error(e)) => {
+                warn!(error = ?e, "Policy sync reported error — retaining cached enforcement");
+                None
+            }
+            Err(e) => {
+                warn!(error = %e, "Policy sync failed — retaining cached enforcement");
+                None
+            }
+            Ok(PolicyFetchResult::Fetched(normalized)) => {
+                let mut store_guard = policy_store.write().await;
+                match syncer_guard.apply_fetched(normalized.clone(), &mut store_guard) {
+                    Ok(PolicySyncOutcome::Updated { new_hash }) => {
+                        info!(hash = %new_hash, "New compiled policy synchronized");
+                        store_guard.current().map(|policy| {
+                            (
+                                map_policy_to_rules(policy),
+                                policy.version,
+                                new_hash,
+                                normalized,
+                            )
+                        })
+                    }
+                    Ok(PolicySyncOutcome::UpToDate) => {
+                        info!("Policy is up-to-date");
+                        None
+                    }
+                    Ok(PolicySyncOutcome::Error(e)) => {
+                        warn!(error = ?e, "Policy apply reported error — retaining cached enforcement");
+                        None
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Policy store update failed — retaining cached enforcement");
+                        None
+                    }
+                }
             }
         }
-        Ok(PolicySyncOutcome::UpToDate) => {
-            info!("Policy is up-to-date");
+    };
+
+    if let Some((rules, version, _new_hash, normalized)) = applied_plan {
+        if let Err(e) =
+            storage.set_json(namespaces::POLICIES, CACHED_POLICY_STORAGE_KEY, &normalized)
+        {
+            warn!(error = %e, "Failed to persist synced policy to encrypted boot cache");
         }
-        Ok(PolicySyncOutcome::Error(e)) => {
-            warn!(error = ?e, "Policy sync reported error — retaining cached enforcement");
-        }
-        Err(e) => {
-            warn!(error = %e, "Policy sync failed — retaining cached enforcement");
-        }
+        engine.apply_policy(&rules, device_id, version).await;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn poll_and_execute_pending_commands(
     device_id: &str,
+    storage: &StorageEngine,
     api_client: &ApiClient,
     ws_out_tx: Option<&mpsc::Sender<WireMessage>>,
     policy_store: &RwLock<PolicyStore>,
@@ -548,6 +771,7 @@ async fn poll_and_execute_pending_commands(
                 execute_dispatched_command(
                     dispatched,
                     device_id,
+                    storage,
                     api_client,
                     ws_out_tx,
                     policy_store,
@@ -570,6 +794,7 @@ async fn poll_and_execute_pending_commands(
 async fn execute_dispatched_command(
     dispatched: DispatchedCommand,
     device_id: &str,
+    storage: &StorageEngine,
     api_client: &ApiClient,
     ws_out_tx: Option<&mpsc::Sender<WireMessage>>,
     policy_store: &RwLock<PolicyStore>,
@@ -579,12 +804,20 @@ async fn execute_dispatched_command(
     processed: &Mutex<ProcessedCommands>,
     restart_tx: Option<&mpsc::Sender<String>>,
 ) {
+    // T0K-RUST-007: Reject invalid/traversal command IDs before URL interpolation
+    if let Err(e) = validate_path_segment_id(&dispatched.command_id) {
+        warn!(command_id = %dispatched.command_id, error = %e, "Ignoring command with invalid identifier");
+        return;
+    }
+
     {
         let mut guard = processed.lock().await;
         if !guard.mark_if_new(&dispatched.command_id) {
             info!(command_id = %dispatched.command_id, "Skipping duplicate command dispatch");
             return;
         }
+        // T0K-RUST-008: Persist processed command ID immediately so restart/crash cannot replay
+        guard.persist(storage);
     }
 
     // 1. Send ACK (WS primary + REST fallback)
@@ -601,112 +834,166 @@ async fn execute_dispatched_command(
         let _ = api_client.ack_command(&dispatched.command_id).await;
     }
 
-    // 2. Parse & execute command with explicit timeout & honest capability reporting
+    // 2. Enforce command expiration deadline before execution (T0K-RUST-008)
     let mut trigger_restart_after_report = false;
-    let (status, result_payload, error_code, error_message) = match Command::from_backend_dispatch(
-        &dispatched.command_type,
-        &dispatched.payload,
+    let (status, result_payload, error_code, error_message) = if is_command_expired(
+        dispatched.expires_at.as_deref(),
     ) {
-        Ok(Command::RefreshPolicy) => {
-            sync_and_apply_policy(device_id, policy_store, engine, syncer).await;
-            let hash = policy_store
-                .read()
-                .await
-                .current_hash()
-                .map(|s| s.to_string());
-            (
-                "SUCCEEDED",
-                Some(serde_json::json!({ "policyHash": hash })),
-                None,
-                None,
-            )
-        }
-        Ok(Command::SyncTelemetry) => match flusher.flush().await {
-            Ok(flushed_count) => (
-                "SUCCEEDED",
-                Some(serde_json::json!({ "flushed": true, "flushedCount": flushed_count })),
-                None,
-                None,
-            ),
-            Err(e) => (
-                "FAILED",
-                None,
-                Some("TELEMETRY_FLUSH_FAILED".to_string()),
-                Some(e.to_string()),
-            ),
-        },
-        Ok(Command::GetAgentStatus) => {
-            let hash = policy_store
-                .read()
-                .await
-                .current_hash()
-                .map(|s| s.to_string());
-            (
-                "SUCCEEDED",
-                Some(serde_json::json!({
-                    "agentVersion": env!("CARGO_PKG_VERSION"),
-                    "policyHash": hash,
-                    "uptimeSecs": sysinfo::System::uptime(),
-                    "capabilities": reported_capabilities(),
-                })),
-                None,
-                None,
-            )
-        }
-        Ok(Command::CollectDiagnostics) => {
-            let hash = policy_store
-                .read()
-                .await
-                .current_hash()
-                .map(|s| s.to_string());
-            let diag = collect_redacted_diagnostics(hash, ws_out_tx.is_some());
-            ("SUCCEEDED", Some(diag), None, None)
-        }
-        Ok(Command::EnableFocusMode { duration_secs }) => {
-            let bounded_secs = duration_secs.unwrap_or(1800);
-            if !(60..=28_800).contains(&bounded_secs) {
+        warn!(
+            command_id = %dispatched.command_id,
+            expires_at = ?dispatched.expires_at,
+            "Rejecting expired command prior to execution"
+        );
+        (
+            "FAILED",
+            None,
+            Some("COMMAND_EXPIRED".to_string()),
+            Some("Command expired prior to agent execution".to_string()),
+        )
+    } else {
+        match Command::from_backend_dispatch(&dispatched.command_type, &dispatched.payload) {
+            Ok(Command::RefreshPolicy) => {
+                sync_and_apply_policy(device_id, storage, policy_store, engine, syncer).await;
+                let hash = policy_store
+                    .read()
+                    .await
+                    .current_hash()
+                    .map(|s| s.to_string());
                 (
+                    "SUCCEEDED",
+                    Some(serde_json::json!({ "policyHash": hash })),
+                    None,
+                    None,
+                )
+            }
+            Ok(Command::SyncTelemetry) => match flusher.flush().await {
+                Ok(flushed_count) => (
+                    "SUCCEEDED",
+                    Some(serde_json::json!({ "flushed": true, "flushedCount": flushed_count })),
+                    None,
+                    None,
+                ),
+                Err(e) => (
                     "FAILED",
                     None,
-                    Some("INVALID_COMMAND_PARAMETERS".to_string()),
-                    Some("durationSecs must be between 60 and 28800 seconds".to_string()),
+                    Some("TELEMETRY_FLUSH_FAILED".to_string()),
+                    Some(e.to_string()),
+                ),
+            },
+            Ok(Command::GetAgentStatus) => {
+                let hash = policy_store
+                    .read()
+                    .await
+                    .current_hash()
+                    .map(|s| s.to_string());
+                (
+                    "SUCCEEDED",
+                    Some(serde_json::json!({
+                        "agentVersion": env!("CARGO_PKG_VERSION"),
+                        "policyHash": hash,
+                        "uptimeSecs": sysinfo::System::uptime(),
+                        "capabilities": reported_capabilities(),
+                    })),
+                    None,
+                    None,
                 )
-            } else {
-                // T0G-C2-001: Construct a genuine FocusModeRule matching `enforcement-focus` schema,
-                // merge with existing baseline policy rules, and inspect real enforcement outcomes.
-                let focus_rule = build_c2_focus_mode_rule(
-                    &dispatched.command_id,
-                    bounded_secs,
-                    &dispatched.payload,
-                );
-                let mut combined_rules = {
+            }
+            Ok(Command::CollectDiagnostics) => {
+                let hash = policy_store
+                    .read()
+                    .await
+                    .current_hash()
+                    .map(|s| s.to_string());
+                let ws_connected = ws_out_tx.is_some();
+                let diag = tokio::task::spawn_blocking(move || {
+                    collect_redacted_diagnostics(hash, ws_connected)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "error": "diagnostics_worker_failed",
+                        "secretsIncluded": false
+                    })
+                });
+                ("SUCCEEDED", Some(diag), None, None)
+            }
+            Ok(Command::EnableFocusMode { duration_secs }) => {
+                let bounded_secs = duration_secs.unwrap_or(1800);
+                if !(60..=28_800).contains(&bounded_secs) {
+                    (
+                        "FAILED",
+                        None,
+                        Some("INVALID_COMMAND_PARAMETERS".to_string()),
+                        Some("durationSecs must be between 60 and 28800 seconds".to_string()),
+                    )
+                } else {
+                    // T0G-C2-001: Construct a genuine FocusModeRule matching `enforcement-focus` schema,
+                    // merge with existing baseline policy rules, and inspect real enforcement outcomes.
+                    let focus_rule = build_c2_focus_mode_rule(
+                        &dispatched.command_id,
+                        bounded_secs,
+                        &dispatched.payload,
+                    );
+                    let mut combined_rules = {
+                        let guard = policy_store.read().await;
+                        guard.current().map(map_policy_to_rules).unwrap_or_default()
+                    };
+                    combined_rules.push(focus_rule);
+                    let outcomes = engine.apply_policy(&combined_rules, device_id, 1).await;
+                    match outcomes.get("focus_mode") {
+                        Some(Ok(res)) if res.rules_applied >= 1 => (
+                            "SUCCEEDED",
+                            Some(serde_json::json!({
+                                "focusModeEnabled": true,
+                                "durationSecs": bounded_secs,
+                                "rulesApplied": res.rules_applied,
+                                "summary": res.summary,
+                            })),
+                            None,
+                            None,
+                        ),
+                        Some(Ok(res)) => (
+                            "FAILED",
+                            Some(serde_json::json!({ "rulesApplied": res.rules_applied })),
+                            Some("FOCUS_MODE_ENFORCEMENT_FAILED".to_string()),
+                            Some("FocusModeEnforcer applied 0 rules".to_string()),
+                        ),
+                        Some(Err(err)) => (
+                            "FAILED",
+                            None,
+                            Some("FOCUS_MODE_ENFORCEMENT_FAILED".to_string()),
+                            Some(err.to_string()),
+                        ),
+                        None => (
+                            "FAILED",
+                            None,
+                            Some("FOCUS_MODE_ENFORCER_UNAVAILABLE".to_string()),
+                            Some("focus_mode enforcement module is not registered".to_string()),
+                        ),
+                    }
+                }
+            }
+            Ok(Command::DisableFocusMode) => {
+                // Re-apply baseline synced policy (or empty rules if none) to lift C2 focus override immediately
+                let base_rules = {
                     let guard = policy_store.read().await;
                     guard.current().map(map_policy_to_rules).unwrap_or_default()
                 };
-                combined_rules.push(focus_rule);
-                let outcomes = engine.apply_policy(&combined_rules, device_id, 1).await;
+                let outcomes = engine.apply_policy(&base_rules, device_id, 1).await;
                 match outcomes.get("focus_mode") {
-                    Some(Ok(res)) if res.rules_applied >= 1 => (
+                    Some(Ok(res)) => (
                         "SUCCEEDED",
                         Some(serde_json::json!({
-                            "focusModeEnabled": true,
-                            "durationSecs": bounded_secs,
-                            "rulesApplied": res.rules_applied,
+                            "focusModeEnabled": false,
                             "summary": res.summary,
                         })),
                         None,
                         None,
                     ),
-                    Some(Ok(res)) => (
-                        "FAILED",
-                        Some(serde_json::json!({ "rulesApplied": res.rules_applied })),
-                        Some("FOCUS_MODE_ENFORCEMENT_FAILED".to_string()),
-                        Some("FocusModeEnforcer applied 0 rules".to_string()),
-                    ),
                     Some(Err(err)) => (
                         "FAILED",
                         None,
-                        Some("FOCUS_MODE_ENFORCEMENT_FAILED".to_string()),
+                        Some("FOCUS_MODE_ROLLBACK_FAILED".to_string()),
                         Some(err.to_string()),
                     ),
                     None => (
@@ -717,117 +1004,99 @@ async fn execute_dispatched_command(
                     ),
                 }
             }
-        }
-        Ok(Command::DisableFocusMode) => {
-            // Re-apply baseline synced policy (or empty rules if none) to lift C2 focus override immediately
-            let base_rules = {
-                let guard = policy_store.read().await;
-                guard.current().map(map_policy_to_rules).unwrap_or_default()
-            };
-            let outcomes = engine.apply_policy(&base_rules, device_id, 1).await;
-            match outcomes.get("focus_mode") {
-                Some(Ok(res)) => (
-                    "SUCCEEDED",
-                    Some(serde_json::json!({
-                        "focusModeEnabled": false,
-                        "summary": res.summary,
-                    })),
-                    None,
-                    None,
-                ),
-                Some(Err(err)) => (
-                    "FAILED",
-                    None,
-                    Some("FOCUS_MODE_ROLLBACK_FAILED".to_string()),
-                    Some(err.to_string()),
-                ),
-                None => (
-                    "FAILED",
-                    None,
-                    Some("FOCUS_MODE_ENFORCER_UNAVAILABLE".to_string()),
-                    Some("focus_mode enforcement module is not registered".to_string()),
-                ),
-            }
-        }
-        Ok(Command::RestartAgent) => {
-            if restart_tx.is_some() {
-                trigger_restart_after_report = true;
-                (
-                    "SUCCEEDED",
-                    Some(serde_json::json!({
-                        "restartInitiated": true,
-                        "note": "Graceful drain scheduled; Windows SCM/supervisor will relaunch service",
-                    })),
-                    None,
-                    None,
-                )
-            } else {
-                (
-                    "FAILED",
-                    None,
-                    Some("UNSUPPORTED_CAPABILITY".to_string()),
-                    Some("Supervisor restart channel unavailable in current mode".to_string()),
-                )
-            }
-        }
-        Ok(Command::UpdateAgent) => {
-            // Tier 0F: Ed25519 manifest + SHA-256 + rollback engine exists in `crate::updater`,
-            // while live Windows MSI/Authenticode execution remains platform-gated until signed MSI release.
-            let channel = dispatched
-                .payload
-                .get("channel")
-                .and_then(|v| v.as_str())
-                .unwrap_or("stable");
-            match api_client
-                .check_updates(
-                    channel,
-                    std::env::consts::OS,
-                    std::env::consts::ARCH,
-                    env!("CARGO_PKG_VERSION"),
-                )
-                .await
-            {
-                Ok(upd) => (
-                    "FAILED",
-                    Some(serde_json::json!({
-                        "updateAvailable": upd.update_available,
-                        "releaseVersion": upd.release.map(|r| r.version),
-                        "manifestVerifierImplemented": true,
-                        "authenticodeMsiExecutionReady": false,
-                    })),
-                    Some("UNSUPPORTED_CAPABILITY".to_string()),
-                    Some(
-                        "Update check and cryptographic manifest verifier are available, but unattended Windows MSI Authenticode installation requires a production-signed release"
-                            .to_string(),
-                    ),
-                ),
-                Err(e) => (
-                    "FAILED",
-                    None,
-                    Some("UPDATE_CHECK_FAILED".to_string()),
-                    Some(e.to_string()),
-                ),
-            }
-        }
-        Ok(other_cmd) => {
-            match dispatch_future_with_timeout(dispatch(other_cmd), Duration::from_secs(30)).await {
-                CommandResult::Success { message } => (
-                    "SUCCEEDED",
-                    Some(serde_json::json!({ "message": message })),
-                    None,
-                    None,
-                ),
-                CommandResult::Failure { code, message } => {
-                    ("FAILED", None, Some(code), Some(message))
+            Ok(Command::RestartAgent) => {
+                if restart_tx.is_some() {
+                    let _ = storage.flush();
+                    trigger_restart_after_report = true;
+                    (
+                        "SUCCEEDED",
+                        Some(serde_json::json!({
+                            "restartInitiated": true,
+                            "note": "Graceful drain scheduled; Windows SCM/supervisor will relaunch service",
+                        })),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        "FAILED",
+                        None,
+                        Some("UNSUPPORTED_CAPABILITY".to_string()),
+                        Some("Supervisor restart channel unavailable in current mode".to_string()),
+                    )
                 }
             }
+            Ok(Command::UpdateAgent) => {
+                // Tier 0F/0K: Validate channel against strict allowlist before API call (T0K-RUST-007)
+                let channel = dispatched
+                    .payload
+                    .get("channel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stable");
+                if !ALLOWED_UPDATE_CHANNELS.contains(&channel) {
+                    (
+                        "FAILED",
+                        None,
+                        Some("INVALID_COMMAND_PARAMETERS".to_string()),
+                        Some(format!(
+                            "Unsupported update channel '{channel}' (expected stable, beta, or canary)"
+                        )),
+                    )
+                } else {
+                    match api_client
+                        .check_updates(
+                            channel,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            env!("CARGO_PKG_VERSION"),
+                        )
+                        .await
+                    {
+                        Ok(upd) => (
+                            "FAILED",
+                            Some(serde_json::json!({
+                                "updateAvailable": upd.update_available,
+                                "releaseVersion": upd.release.map(|r| r.version),
+                                "manifestVerifierImplemented": true,
+                                "authenticodeMsiExecutionReady": false,
+                            })),
+                            Some("UNSUPPORTED_CAPABILITY".to_string()),
+                            Some(
+                                "Update check and cryptographic manifest verifier are available, but unattended Windows MSI Authenticode installation requires a production-signed release"
+                                    .to_string(),
+                            ),
+                        ),
+                        Err(e) => (
+                            "FAILED",
+                            None,
+                            Some("UPDATE_CHECK_FAILED".to_string()),
+                            Some(e.to_string()),
+                        ),
+                    }
+                }
+            }
+            Ok(other_cmd) => {
+                match dispatch_future_with_timeout(dispatch(other_cmd), Duration::from_secs(30))
+                    .await
+                {
+                    CommandResult::Success { message } => (
+                        "SUCCEEDED",
+                        Some(serde_json::json!({ "message": message })),
+                        None,
+                        None,
+                    ),
+                    CommandResult::Failure { code, message } => {
+                        ("FAILED", None, Some(code), Some(message))
+                    }
+                }
+            }
+            Err(parse_err) => (
+                "FAILED",
+                None,
+                Some("UNSUPPORTED_COMMAND".to_string()),
+                Some(parse_err),
+            ),
         }
-        Err(parse_err) => (
-            "FAILED",
-            None,
-            Some("UNSUPPORTED_COMMAND".to_string()),
-            Some(parse_err),
-        ),
     };
 
     // 3. Report durable completion result (REST authoritative + WS notification)
@@ -912,6 +1181,7 @@ fn build_c2_focus_mode_rule(
         payload: serde_json::json!({
             "start_time": now.format("%H:%M").to_string(),
             "end_time": end.format("%H:%M").to_string(),
+            "expires_at": end.with_timezone(&Utc).to_rfc3339(),
             "allow_weekends": true,
             "blocked_domains": blocked_domains,
             "blocked_executables": blocked_executables,
@@ -1009,5 +1279,101 @@ mod tests {
             "unexpected disable summary: {:?}",
             disable_res.summary
         );
+    }
+
+    #[test]
+    fn command_expiration_enforces_past_and_malformed_deadlines() {
+        let past = (Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        let future = (Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        assert!(is_command_expired(Some(&past)));
+        assert!(!is_command_expired(Some(&future)));
+        assert!(!is_command_expired(None));
+        assert!(is_command_expired(Some("not-a-timestamp")));
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "veyonix-orch-test-{tag}-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            );
+            let p = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&p).expect("create test temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn processed_commands_persist_across_restart() {
+        let dir = TestTempDir::new("processed");
+        let storage = StorageEngine::open(&dir.0, [0x42u8; 32]).expect("open storage");
+
+        let mut tracker = ProcessedCommands::load(&storage);
+        assert!(tracker.mark_if_new("cmd-restart-1"));
+        tracker.persist(&storage);
+        storage.flush().expect("flush");
+
+        // Reload as if process restarted
+        let mut reloaded = ProcessedCommands::load(&storage);
+        assert!(
+            !reloaded.mark_if_new("cmd-restart-1"),
+            "already-executed command must be rejected after restart"
+        );
+        assert!(reloaded.mark_if_new("cmd-restart-2"));
+    }
+
+    #[tokio::test]
+    async fn boot_restores_cached_policy_offline() {
+        let dir = TestTempDir::new("cached-policy");
+        let storage = StorageEngine::open(&dir.0, [0x77u8; 32]).expect("open storage");
+
+        let cached_policy = serde_json::json!({
+            "version": 4,
+            "configuration": {
+                "focus_mode": {
+                    "start_time": "00:00",
+                    "end_time": "23:59",
+                    "allow_weekends": true,
+                    "blocked_domains": [],
+                    "blocked_executables": []
+                }
+            }
+        });
+        storage
+            .set_json(
+                namespaces::POLICIES,
+                CACHED_POLICY_STORAGE_KEY,
+                &cached_policy,
+            )
+            .expect("seed cache");
+
+        let store = RwLock::new(PolicyStore::new());
+        let mut engine = EnforcementEngine::new();
+        engine.register(Arc::new(veyonix_enforcement_focus::FocusModeEnforcer::new()));
+
+        let restored_hash =
+            load_cached_policy_at_boot("dev-offline-1", &storage, &store, &engine).await;
+        assert!(
+            restored_hash.is_some(),
+            "cached policy hash must be restored"
+        );
+        assert_eq!(store.read().await.current_hash(), restored_hash.as_deref());
+    }
+
+    #[test]
+    fn c2_focus_rule_includes_rfc3339_expires_at() {
+        let rule = build_c2_focus_mode_rule("cmd-exp-1", 600, &serde_json::json!({}));
+        let exp = rule.payload["expires_at"]
+            .as_str()
+            .expect("expires_at present");
+        let parsed = DateTime::parse_from_rfc3339(exp).expect("valid rfc3339");
+        assert!(parsed.with_timezone(&Utc) > Utc::now());
     }
 }

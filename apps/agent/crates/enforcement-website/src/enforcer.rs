@@ -6,7 +6,10 @@ use tracing::{info, warn};
 
 use veyonix_enforcement::{EnforcementContext, EnforcementError, EnforcementResult, Enforcer};
 
-use crate::hosts::{hosts_path, read_unmanaged, write_with_block};
+use crate::hosts::{
+    hosts_path, hosts_write_mutex, read_unmanaged_section, write_with_named_block,
+    FOCUS_MANAGED_BEGIN, FOCUS_MANAGED_END, MANAGED_BEGIN, MANAGED_END,
+};
 use crate::rule::WebsiteFilterRule;
 
 /// Strictly validate an RFC 1123 hostname before writing to the OS hosts file.
@@ -36,12 +39,28 @@ pub fn is_valid_domain(domain: &str) -> bool {
 }
 
 /// Enforcer that blocks domains by injecting `0.0.0.0` entries into the OS
-/// hosts file.
-pub struct WebsiteFilterEnforcer;
+/// hosts file inside an isolated delimiter section (`VEYONIX-MANAGED` for global
+/// policy or `VEYONIX-FOCUS-MANAGED` for Focus Mode — T0K-RUST-011).
+pub struct WebsiteFilterEnforcer {
+    begin_marker: &'static str,
+    end_marker: &'static str,
+}
 
 impl WebsiteFilterEnforcer {
     pub fn new() -> Self {
-        Self
+        Self {
+            begin_marker: MANAGED_BEGIN,
+            end_marker: MANAGED_END,
+        }
+    }
+
+    /// Creates an isolated delegate enforcer for Focus Mode so lifting Focus Mode
+    /// never removes permanent organization website filter entries.
+    pub fn new_focus_mode() -> Self {
+        Self {
+            begin_marker: FOCUS_MANAGED_BEGIN,
+            end_marker: FOCUS_MANAGED_END,
+        }
     }
 }
 
@@ -82,9 +101,6 @@ impl Enforcer for WebsiteFilterEnforcer {
             }
         }
 
-        let path = hosts_path();
-        let (before, after) = read_unmanaged(&path)?;
-
         let mut sorted_domains: Vec<String> = domains.into_iter().collect();
         sorted_domains.sort();
 
@@ -94,7 +110,29 @@ impl Enforcer for WebsiteFilterEnforcer {
             .collect();
 
         let rules_applied = managed_entries.len();
-        write_with_block(&path, &before, &managed_entries, &after)?;
+        let path = hosts_path();
+        let begin_marker = self.begin_marker;
+        let end_marker = self.end_marker;
+
+        // T0K-RUST-011 / T0K-RUST-012: Serialize concurrent hosts-file updates across
+        // global & focus enforcers and execute blocking file I/O on spawn_blocking.
+        let _lock = hosts_write_mutex().lock().await;
+        tokio::task::spawn_blocking(move || -> Result<(), EnforcementError> {
+            let (before, after) = read_unmanaged_section(&path, begin_marker, end_marker)?;
+            write_with_named_block(
+                &path,
+                begin_marker,
+                end_marker,
+                &before,
+                &managed_entries,
+                &after,
+            )
+        })
+        .await
+        .map_err(|e| EnforcementError::ModuleFailed {
+            module: "website_filter",
+            reason: format!("hosts write task failed: {e}"),
+        })??;
 
         info!(
             domains = rules_applied,
@@ -120,18 +158,28 @@ impl Enforcer for WebsiteFilterEnforcer {
             return Ok(());
         }
 
-        let (before, after) = match read_unmanaged(&path) {
-            Ok(v) => v,
-            Err(EnforcementError::Io(ref e))
-                if e.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                tracing::warn!("website filter: permission denied reading hosts file during rollback — skipping");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
+        let begin_marker = self.begin_marker;
+        let end_marker = self.end_marker;
+        let _lock = hosts_write_mutex().lock().await;
+        tokio::task::spawn_blocking(move || -> Result<(), EnforcementError> {
+            let (before, after) = match read_unmanaged_section(&path, begin_marker, end_marker) {
+                Ok(v) => v,
+                Err(EnforcementError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    tracing::warn!("website filter: permission denied reading hosts file during rollback — skipping");
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
 
-        write_with_block(&path, &before, &[], &after)?;
+            write_with_named_block(&path, begin_marker, end_marker, &before, &[], &after)
+        })
+        .await
+        .map_err(|e| EnforcementError::RollbackFailed {
+            module: "website_filter",
+            reason: format!("hosts rollback task failed: {e}"),
+        })??;
         tracing::info!("website filter: hosts file block removed");
         Ok(())
     }

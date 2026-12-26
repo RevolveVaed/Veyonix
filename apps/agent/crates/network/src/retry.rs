@@ -61,14 +61,27 @@ where
                 return Err(err);
             }
             Err(err) => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as u64)
+                    .unwrap_or(0);
+                let base_ms = delay.as_millis() as u64;
+                let jitter_span = (base_ms / 4).max(1);
+                let jitter_ms =
+                    (nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9))) % jitter_span;
+                let sleep_delay = Duration::from_millis(
+                    base_ms
+                        .saturating_add(jitter_ms)
+                        .min(config.max_delay.as_millis() as u64),
+                );
                 warn!(
                     op = op_name,
                     attempt,
-                    delay_ms = delay.as_millis(),
+                    delay_ms = sleep_delay.as_millis(),
                     error = %err,
                     "transient error — retrying"
                 );
-                sleep(delay).await;
+                sleep(sleep_delay).await;
                 // Cap the delay.
                 delay = Duration::from_millis(
                     (((delay.as_millis() as f64 * config.backoff_factor) as u128)

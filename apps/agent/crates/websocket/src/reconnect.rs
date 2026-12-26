@@ -7,7 +7,21 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-use crate::{connection::connect_and_run_duplex, error::WsError, message::WireMessage};
+use crate::{
+    connection::{connect_and_run_duplex, WsConnOutcome},
+    error::WsError,
+    message::WireMessage,
+};
+
+fn add_bounded_jitter_ms(delay_ms: u64, max_delay_ms: u64, attempt: u32) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter_span = (delay_ms / 4).max(1);
+    let jitter = (nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9))) % jitter_span;
+    delay_ms.saturating_add(jitter).min(max_delay_ms)
+}
 
 /// Parameters controlling the exponential back-off strategy used when
 /// reconnecting after a dropped WebSocket connection.
@@ -56,16 +70,25 @@ where
 
     loop {
         if attempt > 0 {
+            let sleep_ms = add_bounded_jitter_ms(delay_ms, policy.max_delay_ms, attempt);
             warn!(
                 attempt = attempt,
-                delay_ms = delay_ms,
+                delay_ms = sleep_ms,
                 url = %url,
                 "WebSocket disconnected — reconnecting after delay"
             );
             tokio::select! {
                 _ = shutdown_rx.recv() => return WsExitReason::Shutdown,
-                _ = time::sleep(time::Duration::from_millis(delay_ms)) => {}
+                _ = time::sleep(time::Duration::from_millis(sleep_ms)) => {}
             }
+        }
+
+        // Honor shutdown signaled prior to connect attempt (T0K-RUST-006)
+        if !matches!(
+            shutdown_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ) {
+            return WsExitReason::Shutdown;
         }
 
         let current_token = {
@@ -99,12 +122,18 @@ where
         )
         .await
         {
-            Ok(()) => {
-                // Check if we exited due to shutdown
-                if shutdown_rx.try_recv().is_ok() {
+            Ok(WsConnOutcome::Shutdown) => {
+                // T0K-RUST-006: Return immediately on shutdown (no lost broadcast signal)
+                return WsExitReason::Shutdown;
+            }
+            Ok(WsConnOutcome::ServerClosed) => {
+                if !matches!(
+                    shutdown_rx.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty)
+                ) {
                     return WsExitReason::Shutdown;
                 }
-                info!(url = %url, "WebSocket connection closed cleanly; will reconnect");
+                info!(url = %url, "WebSocket connection closed cleanly by server; will reconnect");
                 delay_ms = policy.base_delay_ms;
             }
             Err(WsError::Revoked(reason)) => {

@@ -23,6 +23,25 @@ use crate::{
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const PROTOCOL_VERSION_HEADER: &str = "X-Veyonix-Protocol";
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const ALLOWED_UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary"];
+
+/// Strictly validate path identifiers (e.g. `command_id`) before URL interpolation
+/// to prevent path traversal or query smuggling (T0K-RUST-007).
+pub fn validate_path_segment_id(id: &str) -> Result<(), NetworkError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(NetworkError::Http {
+            status: 400,
+            body: format!("invalid identifier segment '{id}'"),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct ApiClient {
@@ -116,14 +135,47 @@ impl ApiClient {
             });
         }
 
-        let envelope = response
-            .json::<ApiEnvelope<R>>()
-            .await
-            .map_err(NetworkError::Deserialisation)?;
+        if let Some(len) = response.content_length() {
+            if len as usize > MAX_HTTP_RESPONSE_BYTES {
+                return Err(NetworkError::Http {
+                    status: 502,
+                    body: format!("response body exceeds cap ({len} bytes)"),
+                });
+            }
+        }
+        let bytes = response.bytes().await.map_err(NetworkError::Transport)?;
+        if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(NetworkError::Http {
+                status: 502,
+                body: format!("response body exceeds cap ({} bytes)", bytes.len()),
+            });
+        }
+        let envelope: ApiEnvelope<R> =
+            serde_json::from_slice(&bytes).map_err(|e| NetworkError::Http {
+                status: 502,
+                body: format!("malformed JSON response envelope: {e}"),
+            })?;
+        if !envelope.success {
+            return Err(NetworkError::Http {
+                status: 502,
+                body: "control plane returned success=false on HTTP 2xx".to_string(),
+            });
+        }
         Ok(envelope.data)
     }
 
     async fn get_json_enveloped<R>(&self, path: &str) -> Result<R, NetworkError>
+    where
+        R: serde::de::DeserializeOwned,
+    {
+        self.get_json_enveloped_with_query(path, &[]).await
+    }
+
+    async fn get_json_enveloped_with_query<R>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<R, NetworkError>
     where
         R: serde::de::DeserializeOwned,
     {
@@ -132,13 +184,12 @@ impl ApiClient {
 
         debug!(url = %url, "GET");
 
-        let response = self
-            .client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(NetworkError::Transport)?;
+        let mut req = self.client.get(&url).headers(headers);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+
+        let response = req.send().await.map_err(NetworkError::Transport)?;
 
         let status = response.status();
         if !status.is_success() {
@@ -149,10 +200,32 @@ impl ApiClient {
             });
         }
 
-        let envelope = response
-            .json::<ApiEnvelope<R>>()
-            .await
-            .map_err(NetworkError::Deserialisation)?;
+        if let Some(len) = response.content_length() {
+            if len as usize > MAX_HTTP_RESPONSE_BYTES {
+                return Err(NetworkError::Http {
+                    status: 502,
+                    body: format!("response body exceeds cap ({len} bytes)"),
+                });
+            }
+        }
+        let bytes = response.bytes().await.map_err(NetworkError::Transport)?;
+        if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(NetworkError::Http {
+                status: 502,
+                body: format!("response body exceeds cap ({} bytes)", bytes.len()),
+            });
+        }
+        let envelope: ApiEnvelope<R> =
+            serde_json::from_slice(&bytes).map_err(|e| NetworkError::Http {
+                status: 502,
+                body: format!("malformed JSON response envelope: {e}"),
+            })?;
+        if !envelope.success {
+            return Err(NetworkError::Http {
+                status: 502,
+                body: "control plane returned success=false on HTTP 2xx".to_string(),
+            });
+        }
         Ok(envelope.data)
     }
 
@@ -249,6 +322,7 @@ impl ApiClient {
         &self,
         command_id: &str,
     ) -> Result<CommandStatusResponse, NetworkError> {
+        validate_path_segment_id(command_id)?;
         let body = CommandAckRequest { received_at: None };
         self.post_json_enveloped(&format!("/api/v1/agent/commands/{command_id}/ack"), &body)
             .await
@@ -264,6 +338,7 @@ impl ApiClient {
         error_code: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<CommandStatusResponse, NetworkError> {
+        validate_path_segment_id(command_id)?;
         let body = CommandResultRequest {
             status: status.to_string(),
             result_payload,
@@ -286,10 +361,22 @@ impl ApiClient {
         arch: &str,
         current_version: &str,
     ) -> Result<UpdateCheckResponse, NetworkError> {
-        let path = format!(
-            "/api/v1/agent/updates/check?channel={channel}&os={os}&arch={arch}&currentVersion={current_version}"
-        );
-        self.get_json_enveloped(&path).await
+        if !ALLOWED_UPDATE_CHANNELS.contains(&channel) {
+            return Err(NetworkError::Http {
+                status: 400,
+                body: format!("unsupported update channel '{channel}'"),
+            });
+        }
+        self.get_json_enveloped_with_query(
+            "/api/v1/agent/updates/check",
+            &[
+                ("channel", channel),
+                ("os", os),
+                ("arch", arch),
+                ("currentVersion", current_version),
+            ],
+        )
+        .await
     }
 
     /// Submit an idempotent telemetry batch (`POST /api/v1/agent/telemetry/batch`).
@@ -364,5 +451,44 @@ impl ApiClient {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_command_id_segments_against_path_traversal_and_query_injection() {
+        assert!(validate_path_segment_id("0195f2c0-0000-7000-8000-000000000001").is_ok());
+        assert!(validate_path_segment_id("cmd_123-abc").is_ok());
+        for bad in [
+            "",
+            "../admin/revoke",
+            "cmd/../../etc",
+            "cmd?foo=bar",
+            "cmd#frag",
+            "cmd with space",
+            "cmd\\win",
+        ] {
+            assert!(
+                validate_path_segment_id(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malicious_command_id_and_channel_before_network_io() {
+        let client = ApiClient::new("https://127.0.0.1:1").unwrap();
+        assert!(client.ack_command("../evil").await.is_err());
+        assert!(client
+            .report_command_result("cmd?inject=1", "SUCCEEDED", None, None, None)
+            .await
+            .is_err());
+        assert!(client
+            .check_updates("stable&evil=1", "windows", "x86_64", "0.1.0")
+            .await
+            .is_err());
     }
 }

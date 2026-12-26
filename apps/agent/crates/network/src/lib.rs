@@ -13,6 +13,6 @@ pub mod error;
 pub mod models;
 pub mod retry;
 
-pub use client::ApiClient;
+pub use client::{validate_path_segment_id, ApiClient};
 pub use error::NetworkError;
 pub use models::{AuthResponse, ChallengeResponse, EnrollResponse, PolicySyncResult};

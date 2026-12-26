@@ -84,36 +84,60 @@ impl AgentContext {
         *guard = next;
     }
 
-    /// Main run-loop.
-    ///
-    /// 1. Transitions to [`AgentState::Running`].
-    /// 2. Waits for either Ctrl-C or an inbound shutdown signal.
-    /// 3. Transitions through [`AgentState::ShuttingDown`] → [`AgentState::Stopped`].
-    ///
-    /// Returns `Ok(())` on a clean shutdown, or an error if the signal handler
-    /// could not be installed.
+    /// Main run-loop (console/foreground mode with Ctrl-C listener).
     pub async fn run(&self) -> Result<()> {
+        self.run_with_ctrl_c(true).await
+    }
+
+    /// Service-mode run-loop (no console Ctrl-C listener; driven by SCM/external shutdown — T0K-RUST-006).
+    pub async fn run_service_loop(&self) -> Result<()> {
+        self.run_with_ctrl_c(false).await
+    }
+
+    async fn run_with_ctrl_c(&self, listen_ctrl_c: bool) -> Result<()> {
         self.set_state(AgentState::Running).await;
         info!("agent is running — waiting for shutdown signal");
 
         let mut shutdown_rx = self.shutdown_receiver();
 
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                match result {
-                    Ok(()) => info!("received Ctrl-C, initiating shutdown"),
-                    Err(e) => error!(error = %e, "failed to listen for Ctrl-C"),
+        if listen_ctrl_c {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    match result {
+                        Ok(()) => {
+                            info!("received Ctrl-C, broadcasting shutdown to all subsystems");
+                            // T0K-RUST-006: Broadcast shutdown so orchestrator drains cleanly
+                            self.shutdown();
+                        }
+                        Err(e) => {
+                            error!(error = %e, "failed to listen for Ctrl-C");
+                            self.shutdown();
+                        }
+                    }
+                }
+                result = shutdown_rx.recv() => {
+                    match result {
+                        Ok(()) => info!("received internal shutdown signal"),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(skipped = n, "shutdown receiver lagged; treating as shutdown");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            info!("shutdown channel closed, exiting");
+                        }
+                    }
                 }
             }
-            result = shutdown_rx.recv() => {
-                match result {
-                    Ok(()) => info!("received internal shutdown signal"),
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(skipped = n, "shutdown receiver lagged; treating as shutdown");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        info!("shutdown channel closed, exiting");
-                    }
+        } else {
+            match shutdown_rx.recv().await {
+                Ok(()) => info!("received service shutdown signal"),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(
+                        skipped = n,
+                        "shutdown receiver lagged; treating as shutdown"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    info!("shutdown channel closed, exiting");
                 }
             }
         }

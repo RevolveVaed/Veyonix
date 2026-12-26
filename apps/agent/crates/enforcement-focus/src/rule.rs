@@ -35,12 +35,23 @@ pub struct FocusModeRule {
     /// Executable names to kill during focus time (e.g. `"steam.exe"`).
     #[serde(default)]
     pub blocked_executables: Vec<String>,
+
+    /// Optional RFC 3339 UTC expiration timestamp for one-shot C2 focus overrides (T0K-RUST-011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl FocusModeRule {
-    /// Validate that `start_time` and `end_time` are parseable `HH:MM` strings.
+    /// Validate that `start_time` and `end_time` are parseable `HH:MM` strings
+    /// and optional `expires_at` is a valid RFC 3339 timestamp.
     pub fn is_valid(&self) -> bool {
-        parse_hhmm(&self.start_time).is_some() && parse_hhmm(&self.end_time).is_some()
+        let times_ok =
+            parse_hhmm(&self.start_time).is_some() && parse_hhmm(&self.end_time).is_some();
+        let expiry_ok = self
+            .expires_at
+            .as_deref()
+            .is_none_or(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok());
+        times_ok && expiry_ok
     }
 }
 
@@ -70,6 +81,7 @@ mod tests {
             allow_weekends: false,
             blocked_domains: vec!["youtube.com".into()],
             blocked_executables: vec!["steam.exe".into()],
+            expires_at: None,
         }
     }
 

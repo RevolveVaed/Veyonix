@@ -1,7 +1,20 @@
 use crate::{error::PolicyError, store::PolicyStore};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+
+const POLICY_HTTP_TIMEOUT_SECS: u64 = 30;
+const POLICY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const MAX_POLICY_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Raw HTTP outcome before acquiring any `PolicyStore` write lock (T0K-RUST-005).
+#[derive(Debug)]
+pub enum PolicyFetchResult {
+    UpToDate,
+    Fetched(serde_json::Value),
+    Error(PolicyError),
+}
 
 /// Outcome of a single policy synchronisation attempt.
 #[derive(Debug)]
@@ -16,65 +29,70 @@ pub enum PolicySyncOutcome {
 
 /// Synchronises the agent's policy against the Veyonix cloud API.
 ///
-/// Uses conditional GET (`If-None-Match`) to avoid redundant transfers when
-/// the policy has not changed since the last successful sync.
+/// Uses conditional GET (`If-None-Match`) with a persistent TLS-configured
+/// `reqwest::Client` and bounded timeouts/body sizes (T0K-RUST-005).
 pub struct PolicySyncer {
     device_id: String,
     current_hash: Option<String>,
     api_base_url: String,
     token: Arc<RwLock<Option<String>>>,
+    client: reqwest::Client,
 }
 
 impl PolicySyncer {
-    /// Creates a new [`PolicySyncer`].
-    ///
-    /// # Parameters
-    /// * `device_id`     – Unique device identifier sent as a request header.
-    /// * `api_base_url`  – Base URL of the Veyonix API, e.g. `https://api.veyonix.io`.
-    /// * `token`         – Shared bearer token wrapped in an async read-write lock.
+    /// Creates a new [`PolicySyncer`] with strict TLS verification enabled.
     pub fn new(
         device_id: impl Into<String>,
         api_base_url: impl Into<String>,
         token: Arc<RwLock<Option<String>>>,
     ) -> Self {
+        Self::new_with_tls(device_id, api_base_url, token, true)
+    }
+
+    /// Creates a new [`PolicySyncer`] honoring `tls_verify` with explicit timeouts.
+    pub fn new_with_tls(
+        device_id: impl Into<String>,
+        api_base_url: impl Into<String>,
+        token: Arc<RwLock<Option<String>>>,
+        tls_verify: bool,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .danger_accept_invalid_certs(!tls_verify)
+            .timeout(Duration::from_secs(POLICY_HTTP_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(POLICY_HTTP_CONNECT_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             device_id: device_id.into(),
             current_hash: None,
-            api_base_url: api_base_url.into(),
+            api_base_url: api_base_url.into().trim_end_matches('/').to_string(),
             token,
+            client,
         }
     }
 
-    /// Performs a conditional GET against `/api/v1/agent/policy`.
-    ///
-    /// * Returns [`PolicySyncOutcome::UpToDate`] on HTTP 304.
-    /// * Returns [`PolicySyncOutcome::Updated`] on HTTP 200 after loading the
-    ///   new policy into `store`.
-    /// * Returns [`PolicySyncOutcome::Error`] on any failure.
-    pub async fn check_and_sync(
-        &mut self,
-        store: &mut PolicyStore,
-    ) -> Result<PolicySyncOutcome, PolicyError> {
+    /// Performs ONLY the HTTP fetch (without holding any `PolicyStore` lock — T0K-RUST-005).
+    pub async fn fetch_latest(&self) -> Result<PolicyFetchResult, PolicyError> {
         let url = format!("{}/api/v1/agent/policy", self.api_base_url);
 
-        // Read the bearer token under a shared lock.
         let bearer = {
             let guard = self.token.read().await;
             guard.clone()
         };
 
         let bearer_value = match bearer {
-            Some(t) => t,
-            None => {
-                return Ok(PolicySyncOutcome::Error(PolicyError::SyncFailed(
+            Some(t) if !t.is_empty() => t,
+            _ => {
+                return Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(
                     "no bearer token available".to_string(),
                 )));
             }
         };
 
-        // Build request; attach conditional-GET header when we have a hash.
-        let client = reqwest::Client::new();
-        let mut request = client
+        let mut request = self
+            .client
             .get(&url)
             .header("Authorization", format!("Bearer {}", bearer_value))
             .header("X-Device-ID", &self.device_id);
@@ -92,10 +110,26 @@ impl PolicySyncer {
         match response.status().as_u16() {
             304 => {
                 debug!("policy is up-to-date (304 Not Modified)");
-                Ok(PolicySyncOutcome::UpToDate)
+                Ok(PolicyFetchResult::UpToDate)
             }
             200 => {
-                let raw_body: serde_json::Value = response.json().await.map_err(|e| {
+                if let Some(len) = response.content_length() {
+                    if len as usize > MAX_POLICY_BODY_BYTES {
+                        return Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(format!(
+                            "policy response exceeds maximum allowed size ({len} > {MAX_POLICY_BODY_BYTES})"
+                        ))));
+                    }
+                }
+                let bytes = response.bytes().await.map_err(|e| {
+                    PolicyError::SyncFailed(format!("failed to read policy response body: {e}"))
+                })?;
+                if bytes.len() > MAX_POLICY_BODY_BYTES {
+                    return Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(format!(
+                        "policy response exceeds maximum allowed size ({} > {MAX_POLICY_BODY_BYTES})",
+                        bytes.len()
+                    ))));
+                }
+                let raw_body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
                     PolicyError::SyncFailed(format!("failed to parse policy response body: {e}"))
                 })?;
 
@@ -112,25 +146,49 @@ impl PolicySyncer {
                 } else {
                     raw_body
                 };
-
-                let (_policy, new_hash) = store.load_from_json(normalized).map_err(|e| {
-                    PolicyError::SyncFailed(format!("failed to load policy into store: {e}"))
-                })?;
-
-                info!(new_hash = %new_hash, "policy updated successfully");
-                self.current_hash = Some(new_hash.clone());
-                Ok(PolicySyncOutcome::Updated { new_hash })
+                Ok(PolicyFetchResult::Fetched(normalized))
             }
             status => {
                 let body = response
                     .text()
                     .await
                     .unwrap_or_else(|_| "<unreadable>".to_string());
-                warn!(status = status, body = %body, "unexpected response from policy API");
-                Ok(PolicySyncOutcome::Error(PolicyError::SyncFailed(format!(
-                    "unexpected HTTP status {status}: {body}"
+                warn!(
+                    status = status,
+                    body_len = body.len(),
+                    "unexpected response from policy API"
+                );
+                Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(format!(
+                    "unexpected HTTP status {status}"
                 ))))
             }
+        }
+    }
+
+    /// Applies an already-fetched normalized policy JSON into `store` under a brief lock.
+    pub fn apply_fetched(
+        &mut self,
+        normalized: serde_json::Value,
+        store: &mut PolicyStore,
+    ) -> Result<PolicySyncOutcome, PolicyError> {
+        let (_policy, new_hash) = store.load_from_json(normalized).map_err(|e| {
+            PolicyError::SyncFailed(format!("failed to load policy into store: {e}"))
+        })?;
+
+        info!(new_hash = %new_hash, "policy updated successfully");
+        self.current_hash = Some(new_hash.clone());
+        Ok(PolicySyncOutcome::Updated { new_hash })
+    }
+
+    /// Performs a conditional GET against `/api/v1/agent/policy` and updates `store`.
+    pub async fn check_and_sync(
+        &mut self,
+        store: &mut PolicyStore,
+    ) -> Result<PolicySyncOutcome, PolicyError> {
+        match self.fetch_latest().await? {
+            PolicyFetchResult::UpToDate => Ok(PolicySyncOutcome::UpToDate),
+            PolicyFetchResult::Error(e) => Ok(PolicySyncOutcome::Error(e)),
+            PolicyFetchResult::Fetched(normalized) => self.apply_fetched(normalized, store),
         }
     }
 

@@ -64,7 +64,7 @@ pub struct LogConfig {
 }
 
 /// Device enrollment settings.
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Clone, Serialize, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentConfig {
     /// Pre-provisioned enrollment token (may be injected at build time or via
@@ -73,6 +73,15 @@ pub struct EnrollmentConfig {
     /// Number of enrollment retry attempts before giving up.
     #[validate(range(min = 1, max = 100))]
     pub max_retries: u32,
+}
+
+impl std::fmt::Debug for EnrollmentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollmentConfig")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 /// Heartbeat / keep-alive settings.
@@ -184,7 +193,10 @@ const EMBEDDED_DEFAULT_TOML: &str = include_str!("../../../config/agent.default.
 
 pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
     // Resolve the default-config path relative to the running binary.
+    // T0K-RUST-002 (P0): Never probe build-machine CARGO_MANIFEST_DIR in production binaries;
+    // compiled-in EMBEDDED_DEFAULT_TOML guarantees standalone boot without leaking build paths.
     let default_path = {
+        #[allow(unused_mut)]
         let mut p = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("."))
             .parent()
@@ -192,7 +204,7 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
             .join("config")
             .join("agent.default.toml");
 
-        // Fall back to a path relative to the manifest dir during development.
+        #[cfg(test)]
         if !p.exists() {
             p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -253,5 +265,16 @@ mod tests {
         assert!(!cfg.logging.log_dir.is_empty());
         assert!(cfg.server.base_url.starts_with("http"));
         assert!(cfg.server.ws_url.starts_with("ws"));
+    }
+
+    #[test]
+    fn enrollment_config_debug_redacts_token() {
+        let ec = EnrollmentConfig {
+            token: Some("super-secret-enrollment-token-12345".to_string()),
+            max_retries: 3,
+        };
+        let dbg = format!("{ec:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-enrollment-token"));
     }
 }

@@ -4,14 +4,30 @@
 //! managed Veyonix block from user-owned entries.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use veyonix_enforcement::EnforcementError;
 
-/// Delimiter lines wrapping the Veyonix-managed hosts block.
-const MANAGED_BEGIN: &str = "# --- VEYONIX-MANAGED BEGIN ---";
-const MANAGED_END: &str = "# --- VEYONIX-MANAGED END ---";
+/// Delimiter lines wrapping the global Veyonix-managed hosts block.
+pub const MANAGED_BEGIN: &str = "# --- VEYONIX-MANAGED BEGIN ---";
+pub const MANAGED_END: &str = "# --- VEYONIX-MANAGED END ---";
+
+/// Independent delimiter lines for Focus Mode so lifting Focus Mode NEVER clobbers
+/// permanent website filter blocks (T0K-RUST-011).
+pub const FOCUS_MANAGED_BEGIN: &str = "# --- VEYONIX-FOCUS-MANAGED BEGIN ---";
+pub const FOCUS_MANAGED_END: &str = "# --- VEYONIX-FOCUS-MANAGED END ---";
+
+static HOSTS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Process-wide async mutex serializing hosts-file updates across global and focus enforcers.
+pub fn hosts_write_mutex() -> &'static Mutex<()> {
+    HOSTS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Return the platform-specific path to the OS hosts file.
 pub fn hosts_path() -> PathBuf {
@@ -31,19 +47,35 @@ pub fn hosts_path() -> PathBuf {
     }
 }
 
-/// Read the hosts file and return its content split into:
-/// - `before`: lines before the managed block (or the entire file if no block)
-/// - `after`:  lines after the managed block
+/// Read the hosts file and return its content split around the global managed block.
 pub fn read_unmanaged(path: &Path) -> Result<(Vec<String>, Vec<String>), EnforcementError> {
-    let content = std::fs::read_to_string(path).map_err(EnforcementError::Io)?;
-    split_unmanaged(&content)
+    read_unmanaged_section(path, MANAGED_BEGIN, MANAGED_END)
 }
 
+/// Read the hosts file and return its content split around a named delimiter section.
+pub fn read_unmanaged_section(
+    path: &Path,
+    begin_marker: &str,
+    end_marker: &str,
+) -> Result<(Vec<String>, Vec<String>), EnforcementError> {
+    let content = std::fs::read_to_string(path).map_err(EnforcementError::Io)?;
+    split_unmanaged_section(&content, begin_marker, end_marker)
+}
+
+#[cfg(test)]
 fn split_unmanaged(content: &str) -> Result<(Vec<String>, Vec<String>), EnforcementError> {
+    split_unmanaged_section(content, MANAGED_BEGIN, MANAGED_END)
+}
+
+fn split_unmanaged_section(
+    content: &str,
+    begin_marker: &str,
+    end_marker: &str,
+) -> Result<(Vec<String>, Vec<String>), EnforcementError> {
     let lines: Vec<&str> = content.lines().collect();
 
-    let begin_pos = lines.iter().position(|l| l.trim() == MANAGED_BEGIN);
-    let end_pos = lines.iter().position(|l| l.trim() == MANAGED_END);
+    let begin_pos = lines.iter().position(|l| l.trim() == begin_marker);
+    let end_pos = lines.iter().position(|l| l.trim() == end_marker);
 
     match (begin_pos, end_pos) {
         (None, None) => {
@@ -59,10 +91,13 @@ fn split_unmanaged(content: &str) -> Result<(Vec<String>, Vec<String>), Enforcem
         _ => {
             // Malformed (only one delimiter present) — log a warning and treat
             // the entire file as pre-existing content, discarding the stale marker.
-            warn!("hosts file has malformed Veyonix delimiters — treating as unmanaged");
+            warn!(
+                begin_marker,
+                "hosts file has malformed Veyonix delimiters — treating section as unmanaged"
+            );
             let before = lines
                 .iter()
-                .filter(|l| l.trim() != MANAGED_BEGIN && l.trim() != MANAGED_END)
+                .filter(|l| l.trim() != begin_marker && l.trim() != end_marker)
                 .map(|l| l.to_string())
                 .collect();
             Ok((before, vec![]))
@@ -70,12 +105,28 @@ fn split_unmanaged(content: &str) -> Result<(Vec<String>, Vec<String>), Enforcem
     }
 }
 
-/// Atomically write the hosts file with the new managed block.
-///
-/// Writes to a temp file in the same directory and then renames it over the
-/// original, so a crash mid-write can never corrupt the hosts file.
+/// Atomically write the hosts file with the global managed block.
 pub fn write_with_block(
     path: &Path,
+    before: &[String],
+    managed_entries: &[String],
+    after: &[String],
+) -> Result<(), EnforcementError> {
+    write_with_named_block(
+        path,
+        MANAGED_BEGIN,
+        MANAGED_END,
+        before,
+        managed_entries,
+        after,
+    )
+}
+
+/// Atomically write the hosts file with a specific named delimiter section.
+pub fn write_with_named_block(
+    path: &Path,
+    begin_marker: &str,
+    end_marker: &str,
     before: &[String],
     managed_entries: &[String],
     after: &[String],
@@ -91,9 +142,9 @@ pub fn write_with_block(
     }
 
     if !managed_entries.is_empty() {
-        lines.push(MANAGED_BEGIN.to_string());
+        lines.push(begin_marker.to_string());
         lines.extend_from_slice(managed_entries);
-        lines.push(MANAGED_END.to_string());
+        lines.push(end_marker.to_string());
         lines.push(String::new()); // trailing newline after block
     }
 
@@ -101,11 +152,25 @@ pub fn write_with_block(
 
     let content = lines.join("\n");
 
-    // Write to a temp file then atomically replace target.
+    // T0K-RUST-012: Use a unique non-predictable temp filename in the same parent directory
+    // instead of a static `hosts.veyonix.tmp` name to prevent collisions / race conditions.
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("hosts");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(
+        ".{file_name}.veyonix.{}.{}.{}.tmp",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+
     // On Windows (T0E-WIN-001), use MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
     // with bounded retry on sharing violations so Defender real-time scanning never causes
     // transient rename failures (without weakening Defender or adding exclusions).
-    let tmp_path = path.with_extension("hosts.veyonix.tmp");
     std::fs::write(&tmp_path, &content).map_err(EnforcementError::Io)?;
     if let Err(e) = atomic_replace_hosts_file(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);

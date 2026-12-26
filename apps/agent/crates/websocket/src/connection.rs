@@ -14,16 +14,36 @@ use crate::{
 };
 
 /// Maximum allowed clock skew between inbound frame timestamp and local clock (ms).
-const MAX_TIMESTAMP_SKEW_MS: i64 = 60_000;
+const MAX_TIMESTAMP_SKEW_MS: u64 = 60_000;
+/// Maximum allowed inbound WebSocket text frame size (256 KiB — T0K-RUST-017).
+const MAX_INBOUND_FRAME_BYTES: usize = 256 * 1024;
 
 /// Custom WebSocket application close codes matching `/ws/v1/agent`.
 pub const CLOSE_CODE_UNAUTHORIZED: u16 = 4401;
 pub const CLOSE_CODE_REVOKED: u16 = 4403;
 
+/// Clean termination cause from [`connect_and_run_duplex`] (T0K-RUST-006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsConnOutcome {
+    /// Local shutdown signal or outbound channel close terminated the session.
+    Shutdown,
+    /// Server sent a normal close frame; caller may reconnect.
+    ServerClosed,
+}
+
 /// A configured WebSocket connection descriptor (url + auth token).
 pub struct WsConnection {
     pub url: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for WsConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsConnection")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl WsConnection {
@@ -35,11 +55,17 @@ impl WsConnection {
     }
 }
 
+/// Non-panicking wall-clock Unix epoch timestamp in milliseconds (T0K-RUST-004).
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock before UNIX_EPOCH")
-        .as_millis() as i64
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Overflow-safe timestamp skew check using `i64::abs_diff` (T0K-RUST-004).
+pub fn is_within_replay_skew(now: i64, frame_timestamp_ms: i64) -> bool {
+    now.abs_diff(frame_timestamp_ms) <= MAX_TIMESTAMP_SKEW_MS
 }
 
 /// Connects to `url` with a Bearer JWT and runs a bidirectional frame loop:
@@ -54,7 +80,7 @@ pub async fn connect_and_run_duplex(
     inbound_tx: mpsc::Sender<WireMessage>,
     outbound_rx: &mut mpsc::Receiver<WireMessage>,
     shutdown_rx: &mut broadcast::Receiver<()>,
-) -> Result<(), WsError> {
+) -> Result<WsConnOutcome, WsError> {
     let request = {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut req = url
@@ -92,7 +118,7 @@ pub async fn connect_and_run_duplex(
             _ = shutdown_rx.recv() => {
                 info!(url = %url, "closing WebSocket on shutdown signal");
                 let _ = write.send(Message::Close(None)).await;
-                return Ok(());
+                return Ok(WsConnOutcome::Shutdown);
             }
             maybe_out = outbound_rx.recv() => {
                 match maybe_out {
@@ -106,14 +132,18 @@ pub async fn connect_and_run_duplex(
                     }
                     None => {
                         let _ = write.send(Message::Close(None)).await;
-                        return Ok(());
+                        return Ok(WsConnOutcome::Shutdown);
                     }
                 }
             }
             maybe_in = read.next() => {
                 match maybe_in {
                     Some(Ok(Message::Text(text))) => {
-                        debug!(raw = %text, "received text frame");
+                        if text.len() > MAX_INBOUND_FRAME_BYTES {
+                            warn!(bytes = text.len(), "dropping oversized inbound WebSocket frame");
+                            continue;
+                        }
+                        debug!(bytes = text.len(), "received WebSocket text frame");
 
                         let wire_msg: WireMessage = match serde_json::from_str(&text) {
                             Ok(m) => m,
@@ -123,11 +153,11 @@ pub async fn connect_and_run_duplex(
                             }
                         };
 
-                        let skew = (now_ms() - wire_msg.timestamp_ms).abs();
-                        if skew > MAX_TIMESTAMP_SKEW_MS {
+                        let current_ms = now_ms();
+                        if !is_within_replay_skew(current_ms, wire_msg.timestamp_ms) {
                             warn!(
                                 msg_id = %wire_msg.id,
-                                skew_ms = skew,
+                                skew_ms = current_ms.abs_diff(wire_msg.timestamp_ms),
                                 "dropping WebSocket frame exceeding replay skew window"
                             );
                             continue;
@@ -178,7 +208,7 @@ pub async fn connect_and_run_duplex(
                                 return Err(WsError::Unauthorized(reason));
                             }
                         }
-                        return Ok(());
+                        return Ok(WsConnOutcome::ServerClosed);
                     }
                     Some(Err(e)) => {
                         return Err(WsError::Connect(e.to_string()));
@@ -200,5 +230,25 @@ pub async fn connect_and_run(
 ) -> Result<(), WsError> {
     let (_out_tx, mut out_rx) = mpsc::channel::<WireMessage>(1);
     let (_shut_tx, mut shut_rx) = broadcast::channel::<()>(1);
-    connect_and_run_duplex(url, token, tx, &mut out_rx, &mut shut_rx).await
+    connect_and_run_duplex(url, token, tx, &mut out_rx, &mut shut_rx)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_skew_check_never_overflows_on_extreme_timestamps() {
+        let now = 1_700_000_000_000i64;
+        assert!(is_within_replay_skew(now, now));
+        assert!(is_within_replay_skew(now, now + 60_000));
+        assert!(is_within_replay_skew(now, now - 60_000));
+        assert!(!is_within_replay_skew(now, now + 60_001));
+        // Previously panicked via (now - i64::MIN).abs() overflow (T0K-RUST-004)
+        assert!(!is_within_replay_skew(now, i64::MIN));
+        assert!(!is_within_replay_skew(now, i64::MAX));
+        assert!(!is_within_replay_skew(i64::MIN, i64::MAX));
+    }
 }

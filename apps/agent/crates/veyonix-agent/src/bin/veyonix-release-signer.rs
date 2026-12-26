@@ -263,11 +263,22 @@ fn keygen_dev_files(output_key: &Path, output_pub: &Path) -> Result<()> {
         .pkcs8_hex_for_file()
         .map_err(|e| anyhow::anyhow!("serialize dev key: {e}"))?;
 
-    std::fs::write(output_key, format!("{}\n", key_hex.as_str()))?;
-    #[cfg(unix)]
+    // T0K-RUST-012: Create private key file atomically with O_CREAT | O_EXCL & mode 0o600
+    // from birth so key material is never briefly world-readable (zero TOCTOU window).
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(output_key, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut key_file = opts
+            .open(output_key)
+            .with_context(|| format!("create protected key file {}", output_key.display()))?;
+        key_file.write_all(format!("{}\n", key_hex.as_str()).as_bytes())?;
+        key_file.sync_all()?;
     }
     std::fs::write(output_pub, format!("{}\n", key.public_key_hex()))?;
 

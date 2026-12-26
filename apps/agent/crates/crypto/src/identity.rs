@@ -30,6 +30,16 @@ pub struct DeviceIdentity {
     pub key_fingerprint: String,
 }
 
+impl std::fmt::Debug for DeviceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceIdentity")
+            .field("public_key_hex", &self.public_key_hex)
+            .field("key_fingerprint", &self.key_fingerprint)
+            .field("pkcs8_bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl DeviceIdentity {
     /// Generate a fresh Ed25519 device identity using the OS CSPRNG.
     pub fn generate() -> Result<Self, CryptoError> {
@@ -201,7 +211,7 @@ impl ReleaseSigningKey {
                 .map_err(|e| CryptoError::Serialisation(format!("read key file: {e}")))?,
         );
         if raw.len() == 32 {
-            let mut seed = [0u8; 32];
+            let mut seed = Zeroizing::new([0u8; 32]);
             seed.copy_from_slice(&raw);
             return Self::from_seed_bytes(&seed);
         }
@@ -221,7 +231,7 @@ impl ReleaseSigningKey {
                 .map_err(|e| CryptoError::Serialisation(format!("invalid hex key file: {e}")))?,
         );
         if decoded.len() == 32 {
-            let mut seed = [0u8; 32];
+            let mut seed = Zeroizing::new([0u8; 32]);
             seed.copy_from_slice(&decoded);
             return Self::from_seed_bytes(&seed);
         }
@@ -277,15 +287,16 @@ mod zeroizing_bytes_serde {
     where
         S: Serializer,
     {
-        hex::encode(val.as_slice()).serialize(s)
+        let encoded = Zeroizing::new(hex::encode(val.as_slice()));
+        encoded.as_str().serialize(s)
     }
 
     pub fn deserialize<'de, D>(d: D) -> Result<Zeroizing<Vec<u8>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let hex_str = String::deserialize(d)?;
-        let bytes = hex::decode(&hex_str).map_err(serde::de::Error::custom)?;
+        let hex_str = Zeroizing::new(String::deserialize(d)?);
+        let bytes = hex::decode(hex_str.as_str()).map_err(serde::de::Error::custom)?;
         Ok(Zeroizing::new(bytes))
     }
 }

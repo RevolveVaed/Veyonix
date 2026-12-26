@@ -220,7 +220,7 @@ where
                 ctx.shutdown();
                 LoopOutcome::ShutdownRequested
             }
-            res = ctx.run() => {
+            res = ctx.run_service_loop() => {
                 res.context("agent run-loop exited with an error")?;
                 if let Some(cb) = on_stop_pending {
                     cb();
