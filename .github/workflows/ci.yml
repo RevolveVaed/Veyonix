@@ -373,37 +373,102 @@ jobs:
           Write-Host "UNSIGNED_MSI_SHA256=$hash"
 
           # Inspect compiled MSI database tables via Windows Installer COM
-          $installer = New-Object -ComObject WindowsInstaller.Installer
-          $db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($msi.Path, 0))
-          function Query-MsiTable([string]$sql) {
-            $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @($sql))
-            $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
-            $rows = @()
-            while ($true) {
-              $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
-              if (-not $rec) { break }
-              $cols = @()
-              $count = $rec.GetType().InvokeMember("FieldCount", "GetProperty", $null, $rec, $null)
-              for ($i = 1; $i -le $count; $i++) {
-                $cols += $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, @($i))
-              }
-              $rows += ($cols -join " | ")
-            }
-            $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
-            return $rows
+          $invokeMethod = [System.Reflection.BindingFlags]::InvokeMethod
+          $getProperty  = [System.Reflection.BindingFlags]::GetProperty
+
+          function Invoke-ComMethod([object]$target, [string]$name, [object[]]$methodArgs = $null) {
+            return $target.GetType().InvokeMember($name, $invokeMethod, $null, $target, $methodArgs)
           }
 
-          $props = Query-MsiTable "SELECT Property, Value FROM Property WHERE Property IN ('ProductName','ProductVersion','Manufacturer','UpgradeCode')"
-          $files = Query-MsiTable "SELECT FileName FROM File"
-          $svcs  = Query-MsiTable "SELECT Name, Arguments, StartType FROM ServiceInstall"
+          function Get-ComProperty([object]$target, [string]$name, [object[]]$propArgs = $null) {
+            return $target.GetType().InvokeMember($name, $getProperty, $null, $target, $propArgs)
+          }
+
+          function Release-ComObject([object]$obj) {
+            if ($null -ne $obj -and [System.Runtime.InteropServices.Marshal]::IsComObject($obj)) {
+              [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj)
+            }
+          }
+
+          function Query-MsiTable([object]$database, [string]$tableName, [string]$sql) {
+            $view = $null
+            $rows = [System.Collections.Generic.List[object]]::new()
+            try {
+              $view = Invoke-ComMethod $database "OpenView" @([string]$sql)
+              [void](Invoke-ComMethod $view "Execute" $null)
+              while ($true) {
+                $rec = Invoke-ComMethod $view "Fetch" $null
+                if ($null -eq $rec) { break }
+                try {
+                  $count = [int](Get-ComProperty $rec "FieldCount" $null)
+                  $cols = [System.Collections.Generic.List[string]]::new()
+                  for ($i = 1; $i -le $count; $i++) {
+                    $cols.Add([string](Get-ComProperty $rec "StringData" @([int]$i)))
+                  }
+                  $rows.Add([string[]]$cols.ToArray())
+                } finally {
+                  Release-ComObject $rec
+                }
+              }
+            } catch {
+              throw "MSI inspection query failed on table '$tableName' (SQL: $sql): $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $view) {
+                try { [void](Invoke-ComMethod $view "Close" $null) } catch {}
+                Release-ComObject $view
+              }
+            }
+            return ,$rows.ToArray()
+          }
+
+          $installer = $null
+          $db = $null
+          try {
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $msiFullPath = [System.IO.Path]::GetFullPath($msi.Path)
+            # 0 = msiOpenDatabaseModeReadOnly
+            $db = Invoke-ComMethod $installer "OpenDatabase" @([string]$msiFullPath, [int]0)
+
+            $requiredProps = @("ProductName", "ProductVersion", "Manufacturer", "UpgradeCode")
+            $allPropRows = Query-MsiTable $db "Property" 'SELECT `Property`, `Value` FROM `Property`'
+            $propMap = [ordered]@{}
+            foreach ($row in $allPropRows) {
+              if ($row.Length -ge 2 -and $requiredProps -contains $row[0]) {
+                $propMap[$row[0]] = $row[1]
+              }
+            }
+            $props = @(foreach ($key in $requiredProps) {
+              if (-not $propMap.Contains($key) -or [string]::IsNullOrWhiteSpace($propMap[$key])) {
+                throw "Required MSI Property '$key' is missing or empty in Property table."
+              }
+              "$key | $($propMap[$key])"
+            })
+            if ($propMap["ProductVersion"] -ne "0.1.0") {
+              throw "Unexpected MSI ProductVersion '$($propMap['ProductVersion'])' (expected '0.1.0')."
+            }
+
+            $fileRows = Query-MsiTable $db "File" 'SELECT `FileName` FROM `File`'
+            $files = @(foreach ($row in $fileRows) { $row -join " | " })
+
+            $svcRows = Query-MsiTable $db "ServiceInstall" 'SELECT `Name`, `Arguments`, `StartType` FROM `ServiceInstall`'
+            $svcs = @(foreach ($row in $svcRows) { $row -join " | " })
+          } finally {
+            Release-ComObject $db
+            Release-ComObject $installer
+            [System.GC]::Collect()
+            [System.GC]::WaitForPendingFinalizers()
+          }
+
           Write-Host "MSI Properties:`n$($props -join "`n")"
           Write-Host "MSI Files:`n$($files -join "`n")"
           Write-Host "MSI Services:`n$($svcs -join "`n")"
 
-          if (-not (($files -join "`n") -match "veyonix-agent\.exe")) { throw "veyonix-agent.exe missing from MSI File table" }
-          if (-not (($files -join "`n") -match "agent\.toml")) { throw "agent.toml missing from MSI File table" }
-          if (-not (($svcs -join "`n") -match "VeyonixAgent")) { throw "VeyonixAgent missing from MSI ServiceInstall table" }
-          if (-not (($svcs -join "`n") -match "run --service")) { throw "run --service arguments missing from MSI ServiceInstall table" }
+          if ($files.Count -eq 0) { throw "MSI File table returned zero rows." }
+          if (-not (($files -join "`n") -match "veyonix-agent\.exe")) { throw "veyonix-agent.exe missing from MSI File table (found: $($files -join ', '))" }
+          if (-not (($files -join "`n") -match "agent\.toml")) { throw "agent.toml missing from MSI File table (found: $($files -join ', '))" }
+          if ($svcs.Count -eq 0) { throw "MSI ServiceInstall table returned zero rows." }
+          if (-not (($svcs -join "`n") -match "VeyonixAgent")) { throw "VeyonixAgent missing from MSI ServiceInstall table (found: $($svcs -join ', '))" }
+          if (-not (($svcs -join "`n") -match "run --service")) { throw "run --service arguments missing from MSI ServiceInstall table (found: $($svcs -join ', '))" }
 
           $meta = [ordered]@{
             msiFilename   = "veyonix-agent-0.1.0-x64.msi"
