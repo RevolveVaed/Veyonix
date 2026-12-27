@@ -110,6 +110,11 @@ jobs:
         env:
           DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
 
+      - name: Build shared workspace packages
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+
       - name: Run unit tests
         run: pnpm --filter=@veyonix/backend test
         env:
@@ -210,6 +215,11 @@ jobs:
           EXPOSED=$(PGPASSWORD=veyonix_test_password psql -h localhost -U veyonix -d veyonix_test -tAc "SELECT count(*) FROM veyonix_verify_telemetry_partitions();")
           test "$EXPOSED" = "0"
 
+      - name: Build shared workspace packages
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+
       - name: Run integration tests (RLS + veyonix_runtime + veyonix_maintenance)
         run: pnpm --filter=@veyonix/backend test:integration
         env:
@@ -225,11 +235,8 @@ jobs:
           JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
           JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
 
-      - name: Build shared packages & backend for compiled-server E2E
-        run: |
-          pnpm --filter=@veyonix/shared-types build
-          pnpm --filter=@veyonix/shared-config build
-          pnpm backend:build
+      - name: Build backend for compiled-server E2E
+        run: pnpm --filter=@veyonix/backend build
         env:
           DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
 
