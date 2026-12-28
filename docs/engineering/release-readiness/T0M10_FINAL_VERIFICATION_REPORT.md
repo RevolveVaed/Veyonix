@@ -38,7 +38,15 @@ Mission `VEYONIX-T0M.10` advances Veyonix from the merged T0M.9 signed policy & 
 - **Starting `main` SHA:** `310d2162bc5f184310de755ba7a13180f28cb46937f3a489bb16f61702b5984d`
 - **Working Branch:** `feat/release-readiness-qualification`
 - **Existing `.github/workflows/ci.yml` Modified?** **NO** (0 workflow file changes; `gh` OAuth token scopes are `gist, read:org, repo` without `workflow` scope; all new CI workflows are delivered as owner-activatable templates under `infra/ci-templates/`).
-- **Pull Request:** Pending publication on branch push (PR targeting `main`, titled `T0M.10: Production Readiness and Release Qualification` — **will NOT be merged**).
+- **Pull Request:** [#4 — `T0M.10: Production Readiness and Release Qualification`](https://github.com/RevolveVaed/Veyonix/pull/4) (state: **`OPEN`**, `mergeStateStatus: CLEAN` — **NOT merged**)
+- **Commits on `feat/release-readiness-qualification` (oldest to newest):**
+  1. `c33e7ae398019513ae4a4597cb5d5c53f802a9a5545ae1631bc5ce03276e40a6` — `fix(agent): block RFC 8032 test keys, Windows reparse points, and report trust posture`
+  2. `2ad6bdc7614031930e92336145d106faf250a7a882969d37d720fe48f52020f5` — `feat(policies): add Ed25519SigningProvider custody and offline revocation observability`
+  3. `13b3eb7c56789f9a15909be4c6a05674110e9af89ec9eb79bea6962e923e0f39` — `feat(release): add Windows qualification harness, Authenticode verifier, and CycloneDX/SLSA tooling`
+  4. `08128033192b96e975a81be0420cff983f36d1e9e78770141a1fe67283f19979` — `test(security): add signing custody, supply-chain, and offline revocation observability suites`
+  5. `6d7a328d88394645a443df641acb69168a53f92d352d0e0a3d6fd62e06bfe75a` — `docs(release): add T0M.10 release readiness suite, ADRs, gate matrix, and final report`
+  6. `f62049c53ae5b8825a215b7fd0dc8b7e87789d144b6bc159ef4ed86a46e21dde` — `fix(release): wrap Where-Object results in arrays for PowerShell StrictMode`
+  7. Final docs commit recording PR #4 and hosted CI Run `52324396550` evidence in this report.
 - **Original SHA-1 Repository Status:** `/home/vaed/Desktop/Veyonix/Veyonix-` verified untouched at `91de6fb5b3a10e47284256800a629c3054292c2c`.
 - **Pre-existing Local Untracked File Preserved:** `VEYONIX_T0M7_4_INTEGRATION_REPORT.md` left untracked and excluded from commits.
 
@@ -108,7 +116,7 @@ Mission `VEYONIX-T0M.10` advances Veyonix from the merged T0M.9 signed policy & 
   - `ALTER TYPE "IdentityAuditAction" ADD VALUE IF NOT EXISTS` for `TRUST_POLICY_UPDATED`, `DEVICE_CLOCK_ROLLBACK_ALERT`, `DEVICE_RECONNECTED_TRUST_SYNC`.
   - Seven nullable observability columns on `public."devices"` (`trustBundleVersion`, `trustBundleSyncedAt`, `trustBundleStatus`, `lastPolicySequence`, `clockRollbackDetectedAt`, `lastOfflineDurationSecs`, `lastReconnectedAt`) plus composite index `devices_organizationId_trustBundleStatus_idx`.
   - New table `public."organization_trust_policies"` with `veyonix_sync_tenant_id()` trigger, `ENABLE/FORCE ROW LEVEL SECURITY`, `veyonix_rls_org_match("tenantId", "organizationId")` policy for `veyonix_app`, `REVOKE ALL` from `PUBLIC`/`veyonix_runtime`/`veyonix_maintenance`, and least-privilege `GRANT SELECT, INSERT, UPDATE` to `veyonix_app`.
-- **Verification:** `prisma validate` and `prisma generate` passed locally (exit code `0`). Full `prisma migrate deploy` + RLS E2E verification executes in hosted CI against both **PostgreSQL 17 + Redis 7** and **PostgreSQL 18 + Redis 8**.
+- **Verification:** `prisma validate` and `prisma generate` passed locally (exit code `0`). All **15 migrations** (including Migration 15 `20261228160000_t0m10_offline_revocation_observability`) deployed cleanly and passed the full RLS integration (**23/23**) and E2E (**91/91**, including `OfflineRevocationObservability.e2e.test.ts`) suites in hosted CI Run `52324396550` against both **PostgreSQL 17 + Redis 7** and **PostgreSQL 18 + Redis 8**.
 
 ---
 
@@ -190,7 +198,7 @@ Executed directly against the live monorepo lockfiles (`pnpm-lock.yaml` + `apps/
   - `GET /api/v1/policies/trust/observability`: strictly RLS-isolated per organization, classifies `FRESH`, `AUTHENTIC_STALE`, `EXPIRED_BY_POLICY`, `LAGGING` vs. `SYNCHRONIZED`, offline alerts, and clock-rollback warnings.
 - **Rust Agent (`trust_bundle.rs`, `orchestrator.rs`, `sender.rs`):**
   - Tracks `TrustFreshnessState`, monotonic offline duration, host clock rollback, and post-offline trust synchronization, reporting only redacted numeric/status metadata on heartbeat.
-- **Verification:** Rust lifecycle tests passed locally (**157 passed, 0 failed, 1 ignored**); `OfflineRevocationObservability.e2e.test.ts` typechecked and linted cleanly and executes against live PG 17/18 + Redis 7/8 in hosted CI.
+- **Verification:** Rust lifecycle tests passed locally and on hosted Ubuntu (**157 passed, 0 failed, 1 ignored**) and Windows MSVC (**147 passed, 0 failed, 1 ignored**); `OfflineRevocationObservability.e2e.test.ts` passed against live **PostgreSQL 17 + Redis 7** (`619ms`) and **PostgreSQL 18 + Redis 8** (`941ms`) in hosted CI Run `52324396550`.
 
 ---
 
@@ -207,16 +215,16 @@ Documented transparently in `docs/engineering/release-readiness/T0M10_WINDOWS_PL
 ## 12. Repository & CI Protection Verification
 
 - Checked `GET /repos/RevolveVaed/Veyonix/branches/main/protection` -> **`404 Branch not protected`**; `GET /repos/RevolveVaed/Veyonix/rulesets` -> **`[]`**.
-- Exact 9 verified hosted CI status checks from `main` Run #12 (`52317706029`) documented in `T0M10_RELEASE_READINESS_PLAN.md` and `T0M10_RELEASE_GATE_MATRIX.md` for owner activation:
-  1. `Lint, Typecheck & Formatting`
-  2. `Production Dependency Audit`
-  3. `Backend Unit Tests`
+- Exact 9 verbatim hosted CI status check names verified from `main` Run #12 (`52317706029`) and PR #4 Run `52324396550` (documented in `T0M10_RELEASE_READINESS_PLAN.md` and `T0M10_RELEASE_GATE_MATRIX.md`) for owner activation:
+  1. `Lint, Type Check & Format Check`
+  2. `Dependency Security Audit`
+  3. `Unit Tests`
   4. `Integration & E2E (PG 17 + Redis 7)`
   5. `Integration & E2E (PG 18 + Redis 8)`
-  6. `Production Build & Determinism`
-  7. `Rust Agent (Linux) & Release Signer`
-  8. `Rust Agent & Unsigned MSI (Windows)`
-  9. `Docker Production & Compose Qualification`
+  6. `Build & Schema Validation`
+  7. `Rust Agent (ubuntu-latest)`
+  8. `Rust Agent (windows-latest)`
+  9. `Docker Production Image & Live SIGTERM Validation`
 
 ---
 
@@ -250,10 +258,25 @@ Documented transparently in `docs/engineering/release-readiness/T0M10_WINDOWS_PL
 
 ### Hosted GitHub Actions CI Verification
 
-| Run                         | Branch / Trigger                       | Status            | Notes                                                                                                                                                                                                                                                          |
-| --------------------------- | -------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Run #12** (`52317706029`) | `main` (`310d2162...`)                 | **9/9 `success`** | Verified baseline post-PR #3 merge (`https://github.com/RevolveVaed/Veyonix/actions/runs/52317706029`).                                                                                                                                                        |
-| **PR #4 CI Run**            | `feat/release-readiness-qualification` | **Pending Push**  | Will be executed and watched to full completion across all 9 jobs (including PG 17+Redis 7, PG 18+Redis 8 Migration 15 & `OfflineRevocationObservability.e2e.test.ts`, Windows MSVC + WiX MSI, and Docker Compose qualification) immediately upon branch push. |
+| Run                                    | Branch / Commit                                        | Status                       | Exact Verified Results                                                                                                                                                                                        |
+| -------------------------------------- | ------------------------------------------------------ | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Run #12** (`52317706029`)            | `main` (`310d2162...`)                                 | **9/9 `success`**            | Verified baseline post-PR #3 merge (`https://github.com/RevolveVaed/Veyonix/actions/runs/52317706029`).                                                                                                       |
+| **PR #4 Initial Run** (`52323209534`)  | `feat/release-readiness-qualification` (`6d7a328d...`) | **8/9 `success`**, 1 failure | Caught PowerShell `Set-StrictMode -Version Latest` `.Count` scalar defect in `build-and-sign-msi.ps1` (after Rust MSVC tests & Clippy passed); fixed across all 5 PowerShell scripts in commit `f62049c5...`. |
+| **PR #4 Verified Run** (`52324396550`) | `feat/release-readiness-qualification` (`f62049c5...`) | **9/9 `success`**            | `https://github.com/RevolveVaed/Veyonix/actions/runs/52324396550` — see exact per-job evidence below.                                                                                                         |
+
+#### Exact Hosted CI Per-Job Evidence (Run `52324396550` — 9/9 `success`)
+
+| Job ID         | Exact Check Name                                    | Conclusion | Exact Counts / Artifacts                                                                                                                                                                                                                                                                                            |
+| -------------- | --------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `161827016361` | `Lint, Type Check & Format Check`                   | `success`  | Monorepo typecheck, ESLint, Prettier format check passed                                                                                                                                                                                                                                                            |
+| `161827015870` | `Dependency Security Audit`                         | `success`  | 0 critical/high production dependency advisories                                                                                                                                                                                                                                                                    |
+| `161827016434` | `Unit Tests`                                        | `success`  | **19/19 files, 123/123 passed** (including `SigningProviderCustody` + `SupplyChainAndReleaseVerification`)                                                                                                                                                                                                          |
+| `161827016387` | `Integration & E2E (PG 17 + Redis 7)`               | `success`  | **15/15 migrations**; Integration **3/3 files, 23/23 passed**; E2E **13/13 files, 91/91 passed** (`OfflineRevocationObservability.e2e.test.ts`: `619ms`)                                                                                                                                                            |
+| `161827016462` | `Integration & E2E (PG 18 + Redis 8)`               | `success`  | **15/15 migrations**; Integration **3/3 files, 23/23 passed**; E2E **13/13 files, 91/91 passed** (`OfflineRevocationObservability.e2e.test.ts`: `941ms`)                                                                                                                                                            |
+| `161827567326` | `Build & Schema Validation`                         | `success`  | Backend/frontend build, **20/20** frontend runtime tests, ESM bundle & Prisma schema validated                                                                                                                                                                                                                      |
+| `161827016644` | `Rust Agent (ubuntu-latest)`                        | `success`  | **157 passed, 0 failed, 1 ignored**; `cargo fmt` & `clippy -D warnings` passed                                                                                                                                                                                                                                      |
+| `161827016238` | `Rust Agent (windows-latest)`                       | `success`  | **147 passed, 0 failed, 1 ignored**; `clippy -D warnings`; WiX v4 MSI `veyonix-agent-0.1.0-x64.msi` (`3,432,448` bytes, SHA-256 `6ba4e5f3769093d851282c34724d743a2285f9531687624fc6cb241ad7635ae5`, `SigningStatus=UNSIGNED_DEV_ARTIFACT`), MSI COM table check & ephemeral Ed25519 release-signer roundtrip passed |
+| `161828218419` | `Docker Production Image & Live SIGTERM Validation` | `success`  | Non-root prod & migrator images, Redis 7 `redis.conf`, least-privilege runtime role isolation, SIGTERM exit 0, Compose migration failure gating passed                                                                                                                                                              |
 
 ---
 
@@ -282,17 +305,17 @@ Documented transparently in `docs/engineering/release-readiness/T0M10_WINDOWS_PL
 
 ## 16. Final Release Gate Matrix & Verdict
 
-| Gate   | Requirement                                                                             | Status                                                        | Blocking Production?                  |
-| ------ | --------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ------------------------------------- |
-| **G1** | Codebase security audit & T0M.9 defect remediation (`AUD-001`, `AUD-002`)               | **VERIFIED**                                                  | No                                    |
-| **G2** | Backend unit, lint, typecheck, build, frontend runtime, Rust Linux/Windows GNU checks   | **VERIFIED**                                                  | No                                    |
-| **G3** | Hosted CI 9/9 checks (PG 17/18 + Redis 7/8, Migration 15, Windows MSVC/MSI, Docker)     | **IN PROGRESS (PR #4 CI)**                                    | Yes (until 9/9 green)                 |
-| **G4** | CycloneDX 1.5 SBOM + `SHA256SUMS.json` + SLSA v1.0 Provenance tooling & verification    | **VERIFIED LOCALLY** (`CI Attestation PENDING`)               | Yes (attestation workflow activation) |
-| **G5** | Offline revocation observability (Migration 15, agent posture, org thresholds, RLS E2E) | **IMPLEMENTED & LOCALLY VERIFIED** (`CI PG17/18 E2E Pending`) | Yes (until CI green)                  |
-| **G6** | Native Windows 10 & Windows 11 Client VM runtime qualification (Q01–Q22)                | **`PENDING` (EXTERNALLY BLOCKED)**                            | **YES**                               |
-| **G7** | Hardware-backed HSM/KMS Ed25519 custody & offline trust-anchor ceremony                 | **`PENDING` (EXTERNALLY BLOCKED)**                            | **YES**                               |
-| **G8** | Production EV Authenticode code signing + RFC 3161 timestamp verification               | **`PENDING` (EXTERNALLY BLOCKED)**                            | **YES**                               |
-| **G9** | GitHub `main` branch protection enforcement (9 required CI checks)                      | **`PENDING` (OWNER ACTION)**                                  | **YES**                               |
+| Gate   | Requirement                                                                             | Status                                           | Blocking Production?                  |
+| ------ | --------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------- |
+| **G1** | Codebase security audit & T0M.9 defect remediation (`AUD-001`, `AUD-002`)               | **VERIFIED**                                     | No                                    |
+| **G2** | Backend unit, lint, typecheck, build, frontend runtime, Rust Linux/Windows GNU checks   | **VERIFIED**                                     | No                                    |
+| **G3** | Hosted CI 9/9 checks (PG 17/18 + Redis 7/8, Migration 15, Windows MSVC/MSI, Docker)     | **VERIFIED (Run `52324396550` — 9/9 `success`)** | No                                    |
+| **G4** | CycloneDX 1.5 SBOM + `SHA256SUMS.json` + SLSA v1.0 Provenance tooling & verification    | **VERIFIED LOCALLY** (`CI Attestation PENDING`)  | Yes (attestation workflow activation) |
+| **G5** | Offline revocation observability (Migration 15, agent posture, org thresholds, RLS E2E) | **VERIFIED (Local + Hosted PG 17/18 CI)**        | No                                    |
+| **G6** | Native Windows 10 & Windows 11 Client VM runtime qualification (Q01–Q22)                | **`PENDING` (EXTERNALLY BLOCKED)**               | **YES**                               |
+| **G7** | Hardware-backed HSM/KMS Ed25519 custody & offline trust-anchor ceremony                 | **`PENDING` (EXTERNALLY BLOCKED)**               | **YES**                               |
+| **G8** | Production EV Authenticode code signing + RFC 3161 timestamp verification               | **`PENDING` (EXTERNALLY BLOCKED)**               | **YES**                               |
+| **G9** | GitHub `main` branch protection enforcement (9 required CI checks)                      | **`PENDING` (OWNER ACTION)**                     | **YES**                               |
 
 **Final Mission Verdict:** **`PARTIALLY VERIFIED`**  
 **Release Classification:** **`NOT FOR PRODUCTION DEPLOYMENT`**
