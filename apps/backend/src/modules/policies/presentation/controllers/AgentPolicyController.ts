@@ -9,6 +9,28 @@ import {
   type PolicySigningService,
 } from '../../infrastructure/crypto/PolicySigningService';
 import { computePolicyConfigurationHash } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
+import type {
+  CompiledPolicyRollbackMetadata,
+  PolicyRollbackAuthorization,
+} from '@veyonix/shared-types';
+
+function extractWireRollbackAuthorization(raw: unknown): PolicyRollbackAuthorization | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const meta = raw as Partial<CompiledPolicyRollbackMetadata>;
+  if (
+    typeof meta.targetPolicyVersion === 'number' &&
+    Number.isSafeInteger(meta.targetPolicyVersion) &&
+    meta.targetPolicyVersion >= 0 &&
+    typeof meta.reason === 'string' &&
+    meta.reason.trim().length > 0
+  ) {
+    return {
+      targetPolicyVersion: meta.targetPolicyVersion,
+      reason: meta.reason.trim(),
+    };
+  }
+  return undefined;
+}
 
 export interface AgentPolicyControllerDeps {
   prisma: PrismaClient;
@@ -104,14 +126,18 @@ export class AgentPolicyController {
         ? policy.compiledAt.toISOString()
         : new Date(policy.compiledAt).toISOString();
 
+    const effectivePolicyVersion = policy.effectivePolicyVersion ?? policy.version;
+    const rollbackAuth = extractWireRollbackAuthorization(policy.rollbackMetadata);
+
     const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
       policyId: policy.id,
-      policyVersion: policy.version,
+      policyVersion: effectivePolicyVersion,
       sequence: policy.version,
       organizationId: device.organizationId,
       deviceId,
       configuration,
       compiledAt: compiledAtIso,
+      ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
     });
 
     await reply.status(200).send({
@@ -119,10 +145,12 @@ export class AgentPolicyController {
       data: {
         id: policy.id,
         deviceId: policy.deviceId,
-        version: policy.version,
+        version: effectivePolicyVersion,
+        sequence: policy.version,
         policyHash,
         configuration,
         compiledAt: compiledAtIso,
+        ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
         envelope,
       },
     });

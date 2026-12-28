@@ -198,6 +198,19 @@ export const envSchema = z
     POLICY_SIGNING_PRIVATE_KEY_FILE: z.string().min(1).optional(),
     POLICY_SIGNING_REVOKED_KEY_IDS: z.string().optional(),
 
+    // Trust Anchor Signing (VEYONIX-T0M.9 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
+    TRUST_ANCHOR_KEY_ID: z
+      .string()
+      .regex(/^[A-Za-z0-9._-]{1,128}$/, 'TRUST_ANCHOR_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
+      .optional(),
+    TRUST_ANCHOR_PRIVATE_KEY_HEX: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, 'TRUST_ANCHOR_PRIVATE_KEY_HEX must be 64 hex characters')
+      .optional(),
+    TRUST_ANCHOR_PRIVATE_KEY_PEM: z.string().min(32).optional(),
+    TRUST_ANCHOR_PRIVATE_KEY_FILE: z.string().min(1).optional(),
+    TRUST_ANCHOR_REVOKED_KEY_IDS: z.string().optional(),
+
     // Agent
     AGENT_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().default(30000),
     AGENT_OFFLINE_THRESHOLD_MS: z.coerce.number().int().default(120000),
@@ -324,8 +337,84 @@ export const envSchema = z
       }
     }
 
+    // Trust Anchor Signing Configuration Validation (T0M.9 — strictly separate from policy signing keys)
+    const trustAnchorSources = [
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX,
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_PEM,
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_FILE,
+    ].filter((v) => Boolean(v && v.trim().length > 0));
+
+    if (trustAnchorSources.length > 1) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_KEY_ID'],
+        message: 'Configure at most one trust anchor key source (HEX, PEM, or FILE) at a time.',
+      });
+    }
+    if (Boolean(parsed.TRUST_ANCHOR_KEY_ID) !== (trustAnchorSources.length === 1)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_KEY_ID'],
+        message:
+          'TRUST_ANCHOR_KEY_ID and exactly one trust anchor key source must be configured together.',
+      });
+    }
+    if (parsed.TRUST_ANCHOR_KEY_ID && parsed.TRUST_ANCHOR_REVOKED_KEY_IDS) {
+      const revokedRootSet = new Set(
+        parsed.TRUST_ANCHOR_REVOKED_KEY_IDS.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      if (revokedRootSet.has(parsed.TRUST_ANCHOR_KEY_ID)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_KEY_ID'],
+          message: `Active TRUST_ANCHOR_KEY_ID '${parsed.TRUST_ANCHOR_KEY_ID}' is listed in TRUST_ANCHOR_REVOKED_KEY_IDS.`,
+        });
+      }
+    }
+    if (
+      parsed.TRUST_ANCHOR_KEY_ID &&
+      parsed.POLICY_SIGNING_KEY_ID &&
+      parsed.TRUST_ANCHOR_KEY_ID === parsed.POLICY_SIGNING_KEY_ID
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_KEY_ID'],
+        message: 'TRUST_ANCHOR_KEY_ID must be distinct from POLICY_SIGNING_KEY_ID.',
+      });
+    }
+    if (
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX &&
+      parsed.POLICY_SIGNING_PRIVATE_KEY_HEX &&
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX.toLowerCase() ===
+        parsed.POLICY_SIGNING_PRIVATE_KEY_HEX.toLowerCase()
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_PRIVATE_KEY_HEX'],
+        message:
+          'TRUST_ANCHOR_PRIVATE_KEY_HEX must be cryptographically distinct from POLICY_SIGNING_PRIVATE_KEY_HEX.',
+      });
+    }
+
     if (!isProdLike) {
       return;
+    }
+
+    if (parsed.TRUST_ANCHOR_KEY_ID) {
+      const lowerRootId = parsed.TRUST_ANCHOR_KEY_ID.toLowerCase();
+      if (
+        lowerRootId.startsWith('test-') ||
+        lowerRootId.includes('-test-') ||
+        lowerRootId.endsWith('-test')
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_KEY_ID'],
+          message: `Refusing to start in ${parsed.NODE_ENV} with test-only TRUST_ANCHOR_KEY_ID '${parsed.TRUST_ANCHOR_KEY_ID}'.`,
+        });
+      }
     }
 
     if (parsed.POLICY_SIGNING_KEY_ID) {
@@ -355,6 +444,16 @@ export const envSchema = z
         code: 'custom',
         path: ['POLICY_SIGNING_PRIVATE_KEY_HEX'],
         message: `Refusing to start in ${parsed.NODE_ENV} with an RFC 8032 test seed in POLICY_SIGNING_PRIVATE_KEY_HEX.`,
+      });
+    }
+    if (
+      parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX &&
+      rfc8032TestSeeds.has(parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX.toLowerCase())
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_PRIVATE_KEY_HEX'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with an RFC 8032 test seed in TRUST_ANCHOR_PRIVATE_KEY_HEX.`,
       });
     }
 

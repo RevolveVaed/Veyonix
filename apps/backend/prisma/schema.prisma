@@ -60,6 +60,11 @@ enum IdentityAuditAction {
   POLICY_UPDATED
   POLICY_ASSIGNED
   POLICY_DELETED
+  POLICY_ROLLED_BACK
+  TRUST_BUNDLE_PUBLISHED
+  TRUST_KEY_ROTATED
+  TRUST_KEY_REVOKED
+  TRUST_ANCHOR_PROVISIONED
   COMMAND_ISSUED
   COMMAND_COMPLETED
   SITE_CREATED
@@ -162,6 +167,9 @@ model Organization {
   scopedAssignments ScopedRoleAssignment[]
   retentionPolicies OrganizationRetentionPolicy[]
   privacyRequests   PrivacyDataRequest[]
+  policyRollbacks   PolicyRollback[]
+  policyTrustKeys   PolicyTrustKey[]
+  signedTrustBundles SignedTrustBundle[]
   createdAt         DateTime                 @default(now())
   updatedAt        DateTime                 @updatedAt
   deletedAt        DateTime?
@@ -631,6 +639,7 @@ model Policy {
   deletedAt      DateTime?
   versions       PolicyVersion[]
   assignments    PolicyAssignment[]
+  rollbacks      PolicyRollback[]
 
   @@index([tenantId, organizationId])
   @@index([organizationId])
@@ -638,15 +647,20 @@ model Policy {
 }
 
 model PolicyVersion {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId       String?  @db.Uuid
-  organizationId String?  @db.Uuid
-  policyId       String   @db.Uuid
-  policy         Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
-  versionNumber  Int
-  configuration  Json
-  createdBy      String   @db.Uuid
-  createdAt      DateTime @default(now())
+  id                          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId                    String?  @db.Uuid
+  organizationId              String?  @db.Uuid
+  policyId                    String   @db.Uuid
+  policy                      Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  versionNumber               Int
+  configuration               Json
+  createdBy                   String   @db.Uuid
+  isRollback                  Boolean  @default(false)
+  rollbackFromVersionNumber   Int?
+  rollbackTargetVersionNumber Int?
+  rollbackTargetVersionId     String?  @db.Uuid
+  rollbackReason              String?
+  createdAt                   DateTime @default(now())
 
   @@unique([policyId, versionNumber])
   @@index([tenantId, organizationId])
@@ -673,21 +687,111 @@ model PolicyAssignment {
 }
 
 model CompiledPolicy {
-  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId        String?  @db.Uuid
-  organizationId  String?  @db.Uuid
-  deviceId        String   @db.Uuid
-  device          Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  policyHash      String
-  payloadSha256   String?
-  compilerVersion String   @default("1.0.0")
-  configuration   Json
-  version         Int
-  compiledAt      DateTime @default(now())
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String?  @db.Uuid
+  organizationId         String?  @db.Uuid
+  deviceId               String   @db.Uuid
+  device                 Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  policyHash             String
+  payloadSha256          String?
+  compilerVersion        String   @default("1.0.0")
+  configuration          Json
+  version                Int
+  effectivePolicyVersion Int?
+  rollbackMetadata       Json?
+  compiledAt             DateTime @default(now())
 
   @@index([tenantId, organizationId])
   @@index([deviceId])
   @@map("compiled_policies")
+}
+
+// ================================================================
+// POLICY ROLLBACKS & TRUST LIFECYCLE (VEYONIX-T0M.9)
+// ================================================================
+
+enum TrustKeyRole {
+  TRUST_ANCHOR
+  POLICY_SIGNING
+}
+
+enum TrustKeyStatus {
+  ACTIVE
+  NEXT
+  RETIRED
+  REVOKED
+}
+
+model PolicyRollback {
+  id                     String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String?      @db.Uuid
+  organizationId         String       @db.Uuid
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  policyId               String       @db.Uuid
+  policy                 Policy       @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  actorId                String       @db.Uuid
+  previousVersionNumber  Int
+  targetVersionNumber    Int
+  targetVersionId        String       @db.Uuid
+  resultingVersionNumber Int
+  resultingVersionId     String       @db.Uuid
+  affectedDeviceCount    Int          @default(0)
+  maxCompiledSequence    Int          @default(0)
+  reason                 String
+  idempotencyKey         String?
+  requestHash            String?
+  envelopeKeyId          String
+  createdAt              DateTime     @default(now())
+
+  @@unique([organizationId, idempotencyKey])
+  @@index([tenantId, organizationId])
+  @@index([organizationId, policyId, createdAt])
+  @@map("policy_rollbacks")
+}
+
+model PolicyTrustKey {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String?        @db.Uuid
+  organizationId   String         @db.Uuid
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  keyId            String
+  role             TrustKeyRole
+  publicKeyHex     String
+  keyFingerprint   String
+  status           TrustKeyStatus @default(ACTIVE)
+  notBefore        DateTime?
+  notAfter         DateTime?
+  revokedAt        DateTime?
+  revocationReason String?
+  createdBy        String         @db.Uuid
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@unique([organizationId, keyId])
+  @@index([tenantId, organizationId])
+  @@index([organizationId, role, status])
+  @@map("policy_trust_keys")
+}
+
+model SignedTrustBundle {
+  id            String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String?      @db.Uuid
+  organizationId String      @db.Uuid
+  organization  Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bundleVersion Int
+  issuerKeyId   String
+  payloadSha256 String
+  envelopeJson  Json
+  issuedAt      DateTime
+  expiresAt     DateTime?
+  publishedBy   String       @db.Uuid
+  changeSummary String?
+  createdAt     DateTime     @default(now())
+
+  @@unique([organizationId, bundleVersion])
+  @@index([tenantId, organizationId])
+  @@index([organizationId, bundleVersion(sort: Desc)])
+  @@map("signed_trust_bundles")
 }
 
 // ================================================================

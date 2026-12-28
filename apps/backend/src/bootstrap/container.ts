@@ -70,9 +70,12 @@ import { PrismaPolicyRepository } from '@modules/policies/infrastructure/prisma/
 import { PrismaPolicyAssignmentRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyAssignmentRepository';
 import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
+import { RedisTrustBundleCache } from '@modules/policies/infrastructure/redis/RedisTrustBundleCache';
 import { PolicySigningService } from '@modules/policies/infrastructure/crypto/PolicySigningService';
+import { TrustBundleSigningService } from '@modules/policies/infrastructure/crypto/TrustBundleSigningService';
 import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
+import { TrustLifecycleController } from '@modules/policies/presentation/controllers/TrustLifecycleController';
 
 // Analytics Module
 import { PrismaAnalyticsRepository } from '@modules/analytics/infrastructure/prisma/analytics.prisma.repository';
@@ -243,12 +246,47 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
       }
       return service;
     }).singleton(),
+    trustBundleSigningService: asFunction(
+      (dependencies: { env: typeof env; policySigningService: PolicySigningService }) => {
+        const revokedKeyIds = dependencies.env.TRUST_ANCHOR_REVOKED_KEY_IDS
+          ? dependencies.env.TRUST_ANCHOR_REVOKED_KEY_IDS.split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const policyMeta = dependencies.policySigningService.getPublicMetadata();
+        const service = new TrustBundleSigningService({
+          keyId: dependencies.env.TRUST_ANCHOR_KEY_ID,
+          privateKeyHex: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_HEX,
+          privateKeyPem: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_PEM,
+          privateKeyFile: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_FILE,
+          revokedKeyIds,
+          allowTestKeys:
+            dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
+          disallowedPolicyKeyFingerprint: policyMeta.keyFingerprint,
+        });
+        const meta = service.getPublicMetadata();
+        if (meta.available) {
+          app.log.info(
+            { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint },
+            'Trust bundle signing service initialized (Ed25519 VEYONIX-TRUST-BUNDLE-V1)',
+          );
+        } else {
+          app.log.warn(
+            { available: false },
+            'Trust bundle signing service unavailable — trust bundle publication endpoints will fail closed (HTTP 503)',
+          );
+        }
+        return service;
+      },
+    ).singleton(),
     policyRepository: asClass(PrismaPolicyRepository).classic().singleton(),
     policyAssignmentRepository: asClass(PrismaPolicyAssignmentRepository).classic().singleton(),
     compiledPolicyRepository: asClass(PrismaCompiledPolicyRepository).classic().singleton(),
     redisPolicyCache: asClass(RedisPolicyCache).classic().singleton(),
+    redisTrustBundleCache: asClass(RedisTrustBundleCache).classic().singleton(),
     adminPolicyController: asClass(AdminPolicyController).singleton(),
     agentPolicyController: asClass(AgentPolicyController).singleton(),
+    trustLifecycleController: asClass(TrustLifecycleController).singleton(),
 
     // ── Analytics ──────────────────────────────────────────────────────
     analyticsRepository: asClass(PrismaAnalyticsRepository).singleton(),

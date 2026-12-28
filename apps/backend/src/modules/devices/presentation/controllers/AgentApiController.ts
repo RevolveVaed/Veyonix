@@ -33,6 +33,15 @@ import {
   type PolicySigningService,
 } from '../../../policies/infrastructure/crypto/PolicySigningService';
 import { computePolicyConfigurationHash } from '../../../policies/infrastructure/crypto/PolicyEnvelopeCrypto';
+import type {
+  CachedSignedTrustBundle,
+  RedisTrustBundleCache,
+} from '../../../policies/infrastructure/redis/RedisTrustBundleCache';
+import type {
+  CompiledPolicyRollbackMetadata,
+  PolicyRollbackAuthorization,
+  SignedTrustBundleEnvelope,
+} from '@veyonix/shared-types';
 import { veyonixMetrics } from '../../../metrics/metrics.registry';
 import {
   DeviceSuspendedError,
@@ -197,6 +206,7 @@ export interface AgentApiControllerDeps {
   compiledPolicyRepository: PrismaCompiledPolicyRepository;
   redisPolicyCache: RedisPolicyCache;
   policySigningService: PolicySigningService;
+  redisTrustBundleCache?: RedisTrustBundleCache;
 }
 
 export class AgentApiController {
@@ -557,31 +567,156 @@ export class AgentApiController {
       return;
     }
 
-    const version = compiled?.version ?? 0;
+    const sequence = compiled?.version ?? 0;
+    const effectivePolicyVersion = compiled?.effectivePolicyVersion ?? sequence;
     const compiledAtIso = compiled
       ? new Date(compiled.compiledAt).toISOString()
       : new Date().toISOString();
     const policyId = compiled?.id ?? `empty:${deviceId}`;
 
+    let rollbackAuth: PolicyRollbackAuthorization | undefined;
+    const rawRollback = compiled?.rollbackMetadata;
+    if (rawRollback && typeof rawRollback === 'object' && !Array.isArray(rawRollback)) {
+      const meta = rawRollback as Partial<CompiledPolicyRollbackMetadata>;
+      if (
+        typeof meta.targetPolicyVersion === 'number' &&
+        Number.isSafeInteger(meta.targetPolicyVersion) &&
+        meta.targetPolicyVersion >= 0 &&
+        typeof meta.reason === 'string' &&
+        meta.reason.trim().length > 0
+      ) {
+        rollbackAuth = {
+          targetPolicyVersion: meta.targetPolicyVersion,
+          reason: meta.reason.trim(),
+        };
+      }
+    }
+
     const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
       policyId,
-      policyVersion: version,
-      sequence: version,
+      policyVersion: effectivePolicyVersion,
+      sequence,
       organizationId: device.organizationId,
       deviceId,
       configuration,
       compiledAt: compiledAtIso,
+      ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
     });
 
     void reply.header('ETag', `"${policyHash}"`);
     await reply.status(200).send({
       success: true,
       data: {
-        version,
+        version: effectivePolicyVersion,
+        sequence,
         hash: policyHash,
         compiledAt: compiledAtIso,
         modules: configuration,
+        ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
         envelope,
+      },
+    });
+  }
+
+  /**
+   * GET /api/v1/agent/trust-bundle — Authenticated delivery of the latest durable
+   * signed `VEYONIX-TRUST-BUNDLE-V1` envelope for this device's organization (DEF-022).
+   * PostgreSQL is authoritative; Redis is an optional invalidatable read-through cache.
+   */
+  async getTrustBundle(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.device) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Device authentication required.' },
+      });
+      return;
+    }
+
+    const device = request.device;
+    let bundle: CachedSignedTrustBundle | null = null;
+    if (this.deps.redisTrustBundleCache) {
+      bundle = await this.deps.redisTrustBundleCache
+        .getLatest(device.organizationId)
+        .catch(() => null);
+    }
+
+    if (!bundle) {
+      const dbBundle = await withDeviceContext(
+        this.deps.prisma,
+        {
+          tenantId: device.tenantId,
+          organizationId: device.organizationId,
+          deviceId: device.id,
+        },
+        (tx) =>
+          tx.signedTrustBundle.findFirst({
+            where: { organizationId: device.organizationId },
+            orderBy: { bundleVersion: 'desc' },
+          }),
+      );
+      if (dbBundle) {
+        bundle = {
+          id: dbBundle.id,
+          organizationId: dbBundle.organizationId,
+          bundleVersion: dbBundle.bundleVersion,
+          issuerKeyId: dbBundle.issuerKeyId,
+          payloadSha256: dbBundle.payloadSha256,
+          envelope: dbBundle.envelopeJson as unknown as SignedTrustBundleEnvelope,
+          issuedAt: dbBundle.issuedAt.toISOString(),
+          expiresAt: dbBundle.expiresAt ? dbBundle.expiresAt.toISOString() : null,
+        };
+        if (this.deps.redisTrustBundleCache) {
+          await this.deps.redisTrustBundleCache
+            .setLatestIfNewer(device.organizationId, bundle)
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    if (!bundle) {
+      await reply.status(404).send({
+        success: false,
+        error: {
+          code: 'TRUST_BUNDLE_NOT_FOUND',
+          message: 'No signed trust bundle has been published for this organization.',
+        },
+      });
+      return;
+    }
+
+    if (bundle.organizationId !== device.organizationId) {
+      throw new AppError({
+        code: 'CROSS_TENANT_TRUST_BUNDLE_MISMATCH',
+        message: 'Trust bundle does not belong to the authenticated device organization.',
+        statusCode: 403,
+      });
+    }
+
+    const etagToken = `v${bundle.bundleVersion}:${bundle.payloadSha256}`;
+    const etag = `"${etagToken}"`;
+    const ifNoneMatch = request.headers['if-none-match'];
+    const normalizedClientEtag =
+      typeof ifNoneMatch === 'string'
+        ? ifNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '')
+        : null;
+    void reply.header('ETag', etag);
+
+    if (normalizedClientEtag && normalizedClientEtag === etagToken) {
+      await reply.status(304).send();
+      return;
+    }
+
+    await reply.status(200).send({
+      success: true,
+      data: {
+        id: bundle.id,
+        organizationId: bundle.organizationId,
+        bundleVersion: bundle.bundleVersion,
+        issuerKeyId: bundle.issuerKeyId,
+        payloadSha256: bundle.payloadSha256,
+        issuedAt: bundle.issuedAt,
+        expiresAt: bundle.expiresAt,
+        envelope: bundle.envelope,
       },
     });
   }
