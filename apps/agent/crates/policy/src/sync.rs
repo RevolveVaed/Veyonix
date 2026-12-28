@@ -340,4 +340,10 @@ impl PolicySyncer {
     pub fn trust_store_mut(&mut self) -> &mut PolicyTrustStore {
         &mut self.trust_store
     }
+
+    /// Atomically replaces the operational policy trust store after a verified
+    /// `VEYONIX-TRUST-BUNDLE-V1` update (DEF-022).
+    pub fn set_trust_store(&mut self, store: PolicyTrustStore) {
+        self.trust_store = store;
+    }
 }

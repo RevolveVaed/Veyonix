@@ -9,6 +9,9 @@ pub const IDENTITY: &str = "identity";
 /// Policy blobs downloaded from the management server.
 pub const POLICIES: &str = "policies";
 
+/// Provisioned trust anchors, verified trust bundles, and monotonic bundle state (DEF-022/025).
+pub const TRUST: &str = "trust";
+
 /// Telemetry events queued for upload.
 pub const TELEMETRY_QUEUE: &str = "telemetry_queue";
 

@@ -44,6 +44,7 @@
       <Directory Id="VEYONIXDATA" Name="Veyonix">
         <Directory Id="VEYONIXLOGS" Name="logs" />
         <Directory Id="VEYONIXUPDATES" Name="updates" />
+        <Directory Id="VEYONIXTRUST" Name="trust" />
       </Directory>
     </StandardDirectory>
 
@@ -83,13 +84,15 @@
           Wait="yes" />
       </Component>
 
-      <!-- Preserve operator configuration across upgrades -->
+      <!-- Preserve operator configuration across upgrades with explicit SYSTEM+Admin-only NTFS ACL (DEF-023) -->
       <Component Id="DefaultConfigFile" Directory="VEYONIXDATA" Bitness="always64" NeverOverwrite="yes" Permanent="no" Guid="C4A22E19-8311-4E56-A512-90B772F4D002">
         <File
           Id="AgentDefaultToml"
           Name="agent.toml"
           Source="$(var.AgentConfigPath)"
-          KeyPath="yes" />
+          KeyPath="yes">
+          <PermissionEx Sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)" />
+        </File>
       </Component>
 
       <!-- Restrict ProgramData\Veyonix ACLs strictly to LocalSystem + Administrators -->
@@ -112,6 +115,14 @@
           <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
         </CreateFolder>
         <RemoveFolder Id="RemoveVeyonixUpdates" On="uninstall" />
+      </Component>
+
+      <!-- Dedicated ProgramData\Veyonix\trust directory strictly locked to SYSTEM + Administrators (DEF-023/DEF-025) -->
+      <Component Id="RestrictedTrustDirectory" Directory="VEYONIXTRUST" Bitness="always64" Guid="A7412D6E-682B-4E11-8B53-41D90C44A006">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <RemoveFolder Id="RemoveVeyonixTrust" On="uninstall" />
       </Component>
     </ComponentGroup>
 

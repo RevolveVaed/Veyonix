@@ -21,13 +21,18 @@ max_retries = 5
 interval_secs = 30
 
 [policy]
-sync_interval_secs  = 300
-max_versions_cached = 5
+sync_interval_secs         = 300
+max_versions_cached        = 5
 # Pin Ed25519 policy-signing public keys here (strictly separate from release-signing keys).
-# Empty trusted_keys fails CLOSED (rejects all policies until trusted keys are provisioned).
-revoked_key_ids     = []
+# Empty trusted_keys + empty trust_anchors fails CLOSED until trust anchors are provisioned.
+revoked_key_ids            = []
+revoked_root_key_ids       = []
+enforce_config_permissions = true
+clock_skew_tolerance_secs  = 300
 
 [policy.trusted_keys]
+
+[policy.trust_anchors]
 
 [telemetry]
 flush_interval_secs   = 60
