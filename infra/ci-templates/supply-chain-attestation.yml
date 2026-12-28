@@ -1,0 +1,76 @@
+# Ready-to-Activate Software Supply-Chain SBOM & SLSA Provenance Workflow Template
+#
+# Mission: VEYONIX-T0M.10 (DEF-029)
+# Activation Path: Copy to `.github/workflows/supply-chain-attestation.yml`
+#   (Requires GitHub `workflow` OAuth scope or unlocked SSH deploy key).
+#
+# Security Invariants:
+# - Minimized permissions: `contents: read`, `id-token: write`, `attestations: write` ONLY
+#   on the attestation job (build and signing responsibilities remain strictly separated).
+# - Never uploads credentials, private keys, or signing certificates as artifacts.
+# - Generates CycloneDX 1.5 SBOM, canonical SHA256SUMS.json, SLSA v1.0 provenance statement,
+#   and GitHub Artifact Attestations (`actions/attest-build-provenance` + `actions/attest-sbom`).
+
+name: Supply-Chain SBOM & Provenance Qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  sbom-and-provenance:
+    name: Generate & Verify CycloneDX SBOM + SLSA Provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate CycloneDX 1.5 SBOM, SHA256SUMS.json, and SLSA v1.0 Provenance
+        run: |
+          node scripts/supply-chain/generate-sbom-and-provenance.mjs \
+            --out-dir supply-chain-out \
+            --signing-state UNSIGNED_DEV_ARTIFACT
+
+      - name: Verify SBOM, lockfile parity, and SLSA v1.0 Provenance
+        run: |
+          node scripts/supply-chain/verify-release-provenance.mjs \
+            --bundle-dir supply-chain-out
+
+      - name: Attest Build Provenance (GitHub Artifact Attestations)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'supply-chain-out/SHA256SUMS.json'
+
+      - name: Attest CycloneDX 1.5 SBOM (GitHub Artifact Attestations)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: 'supply-chain-out/SHA256SUMS.json'
+          sbom-path: 'supply-chain-out/veyonix-sbom.cdx.json'
+
+      - name: Upload Supply-Chain Evidence Bundle (zero secrets)
+        uses: actions/upload-artifact@v4
+        with:
+          name: veyonix-supply-chain-evidence
+          path: |
+            supply-chain-out/veyonix-sbom.cdx.json
+            supply-chain-out/SHA256SUMS.json
+            supply-chain-out/veyonix-provenance.intoto.json
+          retention-days: 30

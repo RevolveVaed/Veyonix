@@ -32,6 +32,9 @@ param(
   [switch]$BuildUnsigned,
 
   [Parameter(Mandatory = $false)]
+  [switch]$SignWithTestCert,
+
+  [Parameter(Mandatory = $false)]
   [switch]$RequireSigning,
 
   [Parameter(Mandatory = $false)]
@@ -41,12 +44,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Fail closed unless signing mode is explicitly and unambiguously selected
-if ($BuildUnsigned -and $RequireSigning) {
-  throw "INVALID_ARGS: -BuildUnsigned and -RequireSigning are mutually exclusive."
-}
-if (-not $BuildUnsigned -and -not $RequireSigning) {
-  throw "INVALID_ARGS: Specify either -BuildUnsigned (non-release CI test build ONLY) or -RequireSigning (production Authenticode signing)."
+# Fail closed unless exactly ONE signing mode is unambiguously selected (DEF-028)
+$selectedModes = @($BuildUnsigned.IsPresent, $SignWithTestCert.IsPresent, $RequireSigning.IsPresent) | Where-Object { $_ }
+if ($selectedModes.Count -ne 1) {
+  throw "INVALID_ARGS: Specify exactly ONE of -BuildUnsigned (unsigned dev/CI artifact), -SignWithTestCert (non-production self-signed test artifact), or -RequireSigning (production CA-chained Authenticode signing)."
 }
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..")
@@ -58,8 +59,8 @@ $HasPfx = -not [string]::IsNullOrWhiteSpace($env:SIGNING_PFX_PATH)
 $HasThumbprint = -not [string]::IsNullOrWhiteSpace($env:SIGNING_CERT_THUMBPRINT)
 $HasSigningCreds = $HasPfx -or $HasThumbprint
 
-if ($RequireSigning -and -not $HasSigningCreds) {
-  throw "BLOCKED: -RequireSigning specified, but neither SIGNING_PFX_PATH nor SIGNING_CERT_THUMBPRINT is configured in environment."
+if (($RequireSigning -or $SignWithTestCert) -and -not $HasSigningCreds) {
+  throw "BLOCKED: Authenticode signing requested, but neither SIGNING_PFX_PATH nor SIGNING_CERT_THUMBPRINT is configured in environment."
 }
 
 $ExePath = Join-Path $AgentRoot "target\x86_64-pc-windows-msvc\release\veyonix-agent.exe"
@@ -82,12 +83,15 @@ try {
 
 if (-not (Test-Path $ExePath)) { throw "Built binary not found at $ExePath" }
 
-function Invoke-AuthenticodeSign([string]$TargetFile) {
+function Invoke-AuthenticodeSign([string]$TargetFile, [bool]$AllowSelfSignedTestCert) {
   $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
   if (-not $signtool) {
     throw "signtool.exe (Windows SDK) not found in PATH."
   }
-  $argsList = @("sign", "/fd", "SHA256", "/tr", $TimestampServer, "/td", "SHA256")
+  $argsList = @("sign", "/fd", "SHA256")
+  if (-not $AllowSelfSignedTestCert) {
+    $argsList += @("/tr", $TimestampServer, "/td", "SHA256")
+  }
   if ($HasPfx) {
     if ([string]::IsNullOrWhiteSpace($env:SIGNING_PFX_PASSWORD)) {
       throw "SIGNING_PFX_PASSWORD is required when SIGNING_PFX_PATH is used."
@@ -101,20 +105,35 @@ function Invoke-AuthenticodeSign([string]$TargetFile) {
   if ($LASTEXITCODE -ne 0) { throw "signtool failed for $TargetFile" }
 
   $sig = Get-AuthenticodeSignature -FilePath $TargetFile
-  if ($sig.Status -ne "Valid") {
-    throw "Authenticode signature verification failed for $TargetFile (Status=$($sig.Status))"
+  if (-not $AllowSelfSignedTestCert) {
+    if ($sig.Status -ne "Valid") {
+      throw "Production Authenticode verification failed for $TargetFile (Status=$($sig.Status))"
+    }
+    if ($sig.SignerCertificate.Subject -eq $sig.SignerCertificate.Issuer) {
+      throw "PRODUCTION_SIGNING_REJECTED: Self-signed certificate cannot be used with -RequireSigning (use -SignWithTestCert for non-production tests only)."
+    }
+    if ($null -eq $sig.TimeStamperCertificate) {
+      throw "PRODUCTION_SIGNING_REJECTED: Missing RFC 3161 trusted timestamp on $TargetFile."
+    }
+    & $signtool.Source verify /pa /v $TargetFile | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "signtool verify /pa failed for $TargetFile" }
+  } elseif ($null -eq $sig.SignerCertificate) {
+    throw "Test certificate signature missing SignerCertificate on $TargetFile"
   }
   return $sig.SignerCertificate.Thumbprint.ToLowerInvariant()
 }
 
 $PublisherThumbprint = "unsigned-test-artifact-not-for-production"
-$SigningStatus = "UNSIGNED_TEST_ARTIFACT"
+$SigningStatus = "UNSIGNED_DEV_ARTIFACT"
 
 if ($RequireSigning) {
-  Write-Host "=== 2. Authenticode-signing veyonix-agent.exe ==="
-  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $ExePath
+  Write-Host "=== 2. Production Authenticode-signing veyonix-agent.exe ==="
+  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $ExePath -AllowSelfSignedTestCert $false
+} elseif ($SignWithTestCert) {
+  Write-Warning "TEST CERTIFICATE MODE (-SignWithTestCert): Producing SELF_SIGNED_TEST_ARTIFACT (NOT FOR PRODUCTION DEPLOYMENT)."
+  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $ExePath -AllowSelfSignedTestCert $true
 } else {
-  Write-Warning "UNSIGNED BUILD MODE (-BuildUnsigned): Producing UNSIGNED_TEST_ARTIFACT (NOT FOR PRODUCTION DEPLOYMENT)."
+  Write-Warning "UNSIGNED BUILD MODE (-BuildUnsigned): Producing UNSIGNED_DEV_ARTIFACT (NOT FOR PRODUCTION DEPLOYMENT)."
 }
 
 Write-Host "=== 3. Building WiX v4 x64 MSI: $MsiPath ==="
@@ -133,9 +152,13 @@ $MsiInfo = Get-Item $MsiPath
 if ($MsiInfo.Length -le 0) { throw "Generated MSI is empty: $MsiPath" }
 
 if ($RequireSigning) {
-  Write-Host "=== 4. Authenticode-signing $MsiName ==="
-  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $MsiPath
-  $SigningStatus = "AUTHENTICODE_SIGNED_MANIFEST_PENDING_OFFLINE_ED25519"
+  Write-Host "=== 4. Production Authenticode-signing $MsiName ==="
+  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $MsiPath -AllowSelfSignedTestCert $false
+  $SigningStatus = "PRODUCTION_AUTHENTICODE_SIGNED_MANIFEST_PENDING_OFFLINE_ED25519"
+} elseif ($SignWithTestCert) {
+  Write-Host "=== 4. Test-certificate Authenticode-signing $MsiName (NON-PRODUCTION) ==="
+  $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $MsiPath -AllowSelfSignedTestCert $true
+  $SigningStatus = "SELF_SIGNED_TEST_ARTIFACT"
 }
 
 $MsiHash = (Get-FileHash -Path $MsiPath -Algorithm SHA256).Hash.ToLowerInvariant()
