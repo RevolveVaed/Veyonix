@@ -15,6 +15,7 @@ RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 # ── Stage 2: Full Dependencies (build + typecheck) ────────────
 FROM base AS deps
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY scripts/prepare-husky.cjs ./scripts/prepare-husky.cjs
 COPY apps/backend/package.json ./apps/backend/
 COPY apps/frontend/package.json ./apps/frontend/
 COPY packages/shared-types/package.json ./packages/shared-types/
@@ -52,6 +53,7 @@ RUN DATABASE_URL="${PRISMA_BUILD_DATABASE_URL}" pnpm --filter=@veyonix/backend b
 # ── Stage 4: Production-Only Dependencies ─────────────────────
 FROM base AS prod-deps
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY scripts/prepare-husky.cjs ./scripts/prepare-husky.cjs
 COPY apps/backend/package.json ./apps/backend/
 COPY apps/frontend/package.json ./apps/frontend/
 COPY packages/shared-types/package.json ./packages/shared-types/
@@ -59,7 +61,23 @@ COPY packages/shared-config/package.json ./packages/shared-config/
 COPY packages/tsconfig/package.json ./packages/tsconfig/
 COPY packages/eslint-config/package.json ./packages/eslint-config/
 
-RUN pnpm install --prod --frozen-lockfile --filter=@veyonix/backend...
+# Install production dependencies only (skip Husky dev hook without disabling package install scripts),
+# exclude dev-only workspace packages via --filter-prod, and prune @prisma/client's optional dev peers
+# (typescript & prisma CLI tooling) that pnpm unpacks from the dev-resolved lockfile snapshot.
+RUN VEYONIX_SKIP_HUSKY_INSTALL=1 pnpm install --prod --frozen-lockfile --filter-prod=@veyonix/backend... && \
+    rm -rf /app/node_modules/.pnpm/typescript@* \
+           /app/node_modules/.pnpm/prisma@* \
+           /app/node_modules/.pnpm/@prisma+dev@* \
+           /app/node_modules/.pnpm/@prisma+studio-core@* \
+           /app/node_modules/.pnpm/@prisma+engines@* \
+           /app/node_modules/.pnpm/@electric-sql+pglite@* \
+           /app/node_modules/.pnpm/node_modules/typescript \
+           /app/node_modules/.pnpm/node_modules/prisma \
+           /app/node_modules/.pnpm/node_modules/@prisma/dev \
+           /app/node_modules/.pnpm/node_modules/@prisma/studio-core \
+           /app/node_modules/.pnpm/node_modules/@prisma/engines \
+           /app/node_modules/.pnpm/@prisma+client@*/node_modules/typescript \
+           /app/node_modules/.pnpm/@prisma+client@*/node_modules/prisma
 
 # ── Stage 4b: Dedicated One-Shot Migration Runner (owner role ONLY) ──
 # Keeps prisma CLI out of the `production` runtime image while giving

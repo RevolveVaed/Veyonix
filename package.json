@@ -23,7 +23,7 @@
     "db:migrate": "pnpm --filter=@veyonix/backend prisma migrate dev",
     "db:studio": "pnpm --filter=@veyonix/backend prisma studio",
     "db:reset": "pnpm --filter=@veyonix/backend prisma migrate reset",
-    "prepare": "husky"
+    "prepare": "node scripts/prepare-husky.cjs"
   },
   "devDependencies": {
     "@commitlint/cli": "^19.0.0",
