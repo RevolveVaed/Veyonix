@@ -370,38 +370,194 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Validates that a configuration or trust-provisioning file (and its immediate parent directory)
-/// is NOT a symbolic link or Windows NTFS reparse point/junction and conforms to restrictive host
-/// permissions (SYSTEM+Administrators DACL on Windows; mode 0600 on Unix) (DEF-023 / T0M10-AUD-002).
-pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(parent_meta) = std::fs::symlink_metadata(parent) {
-                if is_reparse_or_symlink(&parent_meta) {
-                    return Err(ConfigError::InsecureConfigFile(format!(
-                        "refusing to load configuration or trust file through symlink/reparse parent directory: {}",
-                        parent.display()
-                    )));
-                }
-            }
+fn describe_metadata_error(kind_label: &str, p: &Path, err: &std::io::Error) -> ConfigError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ConfigError::InsecureConfigFile(format!(
+            "{kind_label} path component does not exist: {}",
+            p.display()
+        )),
+        std::io::ErrorKind::PermissionDenied => ConfigError::InsecureConfigFile(format!(
+            "permission denied inspecting {kind_label} path component: {}",
+            p.display()
+        )),
+        _ => ConfigError::InsecureConfigFile(format!(
+            "cannot inspect {kind_label} path component {}: {err}",
+            p.display()
+        )),
+    }
+}
+
+/// Validates the target file AND every relevant ancestor component without following
+/// symbolic links or Windows NTFS reparse points (junctions, mount points, symlinks).
+///
+/// Security invariants (DEF-023 / T0M10-AUD-002 / T0M11-REV-001):
+/// - NEVER calls `std::fs::canonicalize()` before checking ancestry (canonicalization would
+///   silently traverse a malicious symlink/junction first).
+/// - Explicitly rejects missing ancestors, permission-denied metadata errors, and `..`
+///   traversal components fail-closed.
+/// - Inspects `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) on Windows and `is_symlink()` on
+///   Unix for every ancestor directory and for the target file itself.
+pub fn validate_path_ancestry_no_reparse(path: &Path) -> Result<std::fs::Metadata, ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::InsecureConfigFile(
+            "configuration or trust path cannot be empty".into(),
+        ));
+    }
+
+    // Reject explicit parent-directory traversal (`..`) so path walks cannot escape checked ancestry
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(ConfigError::InsecureConfigFile(format!(
+                "refusing configuration or trust path containing '..' traversal: {}",
+                path.display()
+            )));
         }
     }
 
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        ConfigError::InsecureConfigFile(format!("cannot inspect {}: {e}", path.display()))
+    // Anchor relative paths against current_dir without canonicalizing symlinks
+    let full_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            ConfigError::InsecureConfigFile(format!(
+                "cannot resolve current working directory for {}: {e}",
+                path.display()
+            ))
+        })?;
+        cwd.join(path)
+    };
+
+    // Collect normalized non-CurDir components so we know which component is the final target
+    let components: Vec<std::path::Component<'_>> = full_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+
+    let mut current = PathBuf::new();
+    let last_normal_idx = components
+        .iter()
+        .rposition(|c| matches!(c, std::path::Component::Normal(_)))
+        .ok_or_else(|| {
+            ConfigError::InsecureConfigFile(format!(
+                "configuration or trust path has no file component: {}",
+                path.display()
+            ))
+        })?;
+
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                current.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(seg) => {
+                current.push(seg);
+                let is_target = idx == last_normal_idx;
+                let meta = std::fs::symlink_metadata(&current).map_err(|e| {
+                    describe_metadata_error(
+                        if is_target { "target" } else { "ancestor" },
+                        &current,
+                        &e,
+                    )
+                })?;
+
+                if is_reparse_or_symlink(&meta) {
+                    return Err(ConfigError::InsecureConfigFile(format!(
+                        "refusing to load configuration or trust file through symbolic link or reparse point ({}): {}",
+                        if is_target { "target" } else { "ancestor" },
+                        current.display()
+                    )));
+                }
+
+                if is_target {
+                    if !meta.is_file() {
+                        return Err(ConfigError::InsecureConfigFile(format!(
+                            "configuration or trust path is not a regular file: {}",
+                            current.display()
+                        )));
+                    }
+                    return Ok(meta);
+                } else if !meta.is_dir() {
+                    return Err(ConfigError::InsecureConfigFile(format!(
+                        "ancestor path component is not a directory: {}",
+                        current.display()
+                    )));
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {}
+        }
+    }
+
+    Err(ConfigError::InsecureConfigFile(format!(
+        "failed to resolve target file component for {}",
+        path.display()
+    )))
+}
+
+/// Validates path ancestry/reparse safety, opens the file directly, verifies handle metadata
+/// matches the pre-open `symlink_metadata` (mitigating TOCTOU path-swap races), and reads UTF-8.
+fn read_validated_config_file(path: &Path) -> Result<String, ConfigError> {
+    let pre_meta = validate_path_ancestry_no_reparse(path)?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| describe_metadata_error("target", path, &e))?;
+    let opened_meta = file.metadata().map_err(|e| {
+        ConfigError::InsecureConfigFile(format!(
+            "cannot inspect opened file descriptor for {}: {e}",
+            path.display()
+        ))
     })?;
-    if is_reparse_or_symlink(&meta) {
+
+    if !opened_meta.is_file() || is_reparse_or_symlink(&opened_meta) {
         return Err(ConfigError::InsecureConfigFile(format!(
-            "refusing to load configuration or trust file from symbolic link or reparse point: {}",
+            "opened configuration path is not a safe regular file: {}",
             path.display()
         )));
     }
-    if !meta.is_file() {
-        return Err(ConfigError::InsecureConfigFile(format!(
-            "configuration or trust path is not a regular file: {}",
-            path.display()
-        )));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != opened_meta.dev() || pre_meta.ino() != opened_meta.ino() {
+            return Err(ConfigError::InsecureConfigFile(format!(
+                "TOCTOU path replacement detected while opening {}",
+                path.display()
+            )));
+        }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if pre_meta.file_attributes() != opened_meta.file_attributes()
+            || pre_meta.creation_time() != opened_meta.creation_time()
+        {
+            return Err(ConfigError::InsecureConfigFile(format!(
+                "TOCTOU path replacement detected while opening {}",
+                path.display()
+            )));
+        }
+    }
+
+    // Re-validate ancestry after opening to narrow path-swap race windows
+    let _ = validate_path_ancestry_no_reparse(path)?;
+
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).map_err(|e| {
+        ConfigError::InsecureConfigFile(format!(
+            "failed to read validated config file {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(content)
+}
+
+/// Validates that a configuration or trust-provisioning file and its complete ancestor chain
+/// contain NO symbolic links or Windows NTFS reparse points/junctions and conform to restrictive
+/// host permissions (SYSTEM+Administrators DACL on Windows; mode 0600 on Unix)
+/// (DEF-023 / T0M10-AUD-002 / T0M11-REV-001).
+pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
+    let _ = validate_path_ancestry_no_reparse(path)?;
     veyonix_crypto::verify_restricted_file_permissions(path).map_err(|e| {
         ConfigError::InsecureConfigFile(format!("insecure permissions on {}: {e}", path.display()))
     })?;
@@ -411,21 +567,13 @@ pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
 const EMBEDDED_DEFAULT_TOML: &str = include_str!("../../../config/agent.default.toml");
 
 pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
-    // Reject symlinks immediately before parsing any external config file
-    if let Some(path) = config_path {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| {
-            ConfigError::InsecureConfigFile(format!(
-                "failed to stat config file {}: {e}",
-                path.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(ConfigError::InsecureConfigFile(format!(
-                "refusing to load agent config from symbolic link: {}",
-                path.display()
-            )));
-        }
-    }
+    // T0M11-REV-001: Validate full path ancestry (no symlinks / Windows reparse points) and
+    // read via TOCTOU-checked handle BEFORE parsing external TOML, regardless of config flags.
+    let validated_user_toml = if let Some(path) = config_path {
+        Some(read_validated_config_file(path)?)
+    } else {
+        None
+    };
 
     // Resolve the default-config path relative to the running binary.
     // T0K-RUST-002 (P0): Never probe build-machine CARGO_MANIFEST_DIR in production binaries;
@@ -463,10 +611,15 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
         // 1. On-disk default config (if present next to binary)
         .add_source(File::from(default_path).required(false));
 
-    // 2. Optional user-supplied config file
-    if let Some(path) = config_path {
-        debug!(path = %path.display(), "layering user configuration file");
-        builder = builder.add_source(File::from(path).required(true));
+    // 2. Optional user-supplied config file (already ancestry-validated & TOCTOU-checked above)
+    if let Some(raw_user_toml) = validated_user_toml.as_deref() {
+        if let Some(path) = config_path {
+            debug!(path = %path.display(), "layering validated user configuration file");
+        }
+        builder = builder.add_source(config::File::from_str(
+            raw_user_toml,
+            config::FileFormat::Toml,
+        ));
     }
 
     // 3. Environment variables always applied last (highest precedence)
@@ -621,6 +774,215 @@ mod tests {
         assert!(load(Some(&cfg_file)).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_ordinary_path_and_rejects_missing_ancestors_and_parent_traversal() {
+        let root =
+            std::env::temp_dir().join(format!("veyonix_rev001_basic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("lvl1").join("lvl2");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let cfg_file = nested.join("agent.toml");
+        std::fs::write(&cfg_file, "[policy]\nenforce_config_permissions = false\n").unwrap();
+
+        // Ordinary valid path passes ancestry validation
+        assert!(validate_path_ancestry_no_reparse(&cfg_file).is_ok());
+        assert!(load(Some(&cfg_file)).is_ok());
+
+        // Missing ancestor directory fails closed explicitly
+        let missing_anc = root.join("nonexistent-dir").join("sub").join("agent.toml");
+        let err_missing = validate_path_ancestry_no_reparse(&missing_anc).unwrap_err();
+        assert!(matches!(err_missing, ConfigError::InsecureConfigFile(_)));
+        assert!(err_missing.to_string().contains("does not exist"));
+
+        // Explicit `..` traversal component fails closed
+        let traversal = nested.join("..").join("lvl2").join("agent.toml");
+        let err_trav = validate_path_ancestry_no_reparse(&traversal).unwrap_err();
+        assert!(matches!(err_trav, ConfigError::InsecureConfigFile(_)));
+        assert!(err_trav.to_string().contains(".."));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_parent_and_grandparent_symlinks_and_permission_denied_ancestors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root =
+            std::env::temp_dir().join(format!("veyonix_rev001_unix_anc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_grandparent = root.join("real_gp");
+        let real_parent = real_grandparent.join("real_p");
+        std::fs::create_dir_all(&real_parent).unwrap();
+
+        let real_file = real_parent.join("agent.toml");
+        std::fs::write(&real_file, "[policy]\nenforce_config_permissions = true\n").unwrap();
+        std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Target symlink rejected
+        let target_link = real_parent.join("link-agent.toml");
+        symlink(&real_file, &target_link).unwrap();
+        assert!(matches!(
+            validate_path_ancestry_no_reparse(&target_link),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(matches!(
+            load(Some(&target_link)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // 2. Immediate parent directory symlink rejected
+        let parent_link = root.join("parent_link");
+        symlink(&real_parent, &parent_link).unwrap();
+        let via_parent_link = parent_link.join("agent.toml");
+        assert!(matches!(
+            validate_path_ancestry_no_reparse(&via_parent_link),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(matches!(
+            load(Some(&via_parent_link)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // 3. Grandparent directory symlink rejected (even when enforce_config_permissions = false)
+        let gp_link = root.join("gp_link");
+        symlink(&real_grandparent, &gp_link).unwrap();
+        let via_gp_link = gp_link.join("real_p").join("agent.toml");
+        assert!(matches!(
+            validate_path_ancestry_no_reparse(&via_gp_link),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(matches!(
+            load(Some(&via_gp_link)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // 4. Permission-denied ancestor directory fails closed explicitly (when non-root)
+        let locked_dir = root.join("locked_anc");
+        let locked_child = locked_dir.join("child");
+        std::fs::create_dir_all(&locked_child).unwrap();
+        let locked_file = locked_child.join("agent.toml");
+        std::fs::write(
+            &locked_file,
+            "[policy]\nenforce_config_permissions = false\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_root = std::fs::read_dir(&locked_dir).is_ok();
+        if !is_root {
+            let err = validate_path_ancestry_no_reparse(&locked_file).unwrap_err();
+            assert!(matches!(err, ConfigError::InsecureConfigFile(_)));
+            assert!(err.to_string().contains("permission denied"));
+        }
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 5. Path replacement between valid file and symlink is caught on subsequent load
+        let swap_path = real_parent.join("swap.toml");
+        std::fs::write(&swap_path, "[policy]\nenforce_config_permissions = false\n").unwrap();
+        assert!(load(Some(&swap_path)).is_ok());
+        std::fs::remove_file(&swap_path).unwrap();
+        symlink(&real_file, &swap_path).unwrap();
+        assert!(matches!(
+            load(Some(&swap_path)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_ntfs_junction_parent_grandparent_and_reparse_target() {
+        let root =
+            std::env::temp_dir().join(format!("veyonix_rev001_win_reparse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_gp = root.join("real_gp");
+        let real_parent = real_gp.join("real_p");
+        std::fs::create_dir_all(&real_parent).unwrap();
+
+        let real_file = real_parent.join("agent.toml");
+        std::fs::write(&real_file, "[policy]\nenforce_config_permissions = false\n").unwrap();
+
+        // Ordinary valid Windows path passes
+        assert!(validate_path_ancestry_no_reparse(&real_file).is_ok());
+        assert!(load(Some(&real_file)).is_ok());
+
+        // 1. Immediate parent NTFS directory junction (`mklink /J`) MUST fail closed
+        let parent_junc = root.join("parent_junction");
+        let status_p = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                parent_junc.to_str().unwrap(),
+                real_parent.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd mklink /J should execute");
+        assert!(status_p.success(), "mklink /J parent junction failed");
+        let via_parent_junc = parent_junc.join("agent.toml");
+        assert!(matches!(
+            validate_path_ancestry_no_reparse(&via_parent_junc),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(matches!(
+            load(Some(&via_parent_junc)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // 2. Grandparent NTFS directory junction (`mklink /J`) MUST fail closed
+        let gp_junc = root.join("gp_junction");
+        let status_gp = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                gp_junc.to_str().unwrap(),
+                real_gp.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd mklink /J grandparent should execute");
+        assert!(status_gp.success(), "mklink /J grandparent junction failed");
+        let via_gp_junc = gp_junc.join("real_p").join("agent.toml");
+        assert!(matches!(
+            validate_path_ancestry_no_reparse(&via_gp_junc),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(matches!(
+            load(Some(&via_gp_junc)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // 3. Target file symlink / reparse point (when runner holds SeCreateSymbolicLinkPrivilege)
+        let file_link = real_parent.join("symlink-agent.toml");
+        let status_f = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                file_link.to_str().unwrap(),
+                real_file.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status_f {
+            if st.success() {
+                assert!(matches!(
+                    validate_path_ancestry_no_reparse(&file_link),
+                    Err(ConfigError::InsecureConfigFile(_))
+                ));
+                assert!(matches!(
+                    load(Some(&file_link)),
+                    Err(ConfigError::InsecureConfigFile(_))
+                ));
+            }
+        }
+
+        // Remove junctions safely before deleting root
+        let _ = std::fs::remove_dir(&parent_junc);
+        let _ = std::fs::remove_dir(&gp_junc);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -933,6 +933,212 @@ pub fn recover_trust_into_storage_with_options(
     Ok(outcome)
 }
 
+/// Redacted, zero-secret agent trust & policy diagnostics report (T0M11-REV-003).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDiagnosticsReport {
+    pub version: String,
+    pub config_loaded: bool,
+    pub enforce_config_permissions: bool,
+    pub allow_test_keys: bool,
+    pub storage_initialized: bool,
+    pub trust_provisioned: bool,
+    pub organization_id: Option<String>,
+    pub provisioning_version: u64,
+    pub trust_anchor_count: usize,
+    pub trust_anchor_key_ids: Vec<String>,
+    pub active_bundle_version: u64,
+    pub policy_signing_key_ids: Vec<String>,
+    pub revoked_policy_key_ids: Vec<String>,
+    pub cached_policy_sequence: Option<u64>,
+    pub cached_policy_version: Option<u64>,
+    pub cached_policy_hash: Option<String>,
+}
+
+/// Inspects persisted trust and policy state read-only without exposing any key material or secrets.
+pub fn inspect_diagnostics(
+    version: &str,
+    config: &AgentConfig,
+    storage: Option<&StorageEngine>,
+) -> Result<AgentDiagnosticsReport> {
+    let (trust_state, replay_state) = if let Some(store) = storage {
+        let trust = store
+            .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+            .context("failed to read persisted trust anchor state")?
+            .unwrap_or_default();
+        let replay = store
+            .get_json::<PolicyReplayState>(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY)
+            .context("failed to read persisted policy replay state")?;
+        (trust, replay)
+    } else {
+        (TrustAnchorState::default(), None)
+    };
+
+    let mut anchor_ids: Vec<String> = trust_state.trust_anchors.keys().cloned().collect();
+    anchor_ids.sort();
+    let mut policy_key_ids: Vec<String> = trust_state.policy_signing_keys.keys().cloned().collect();
+    policy_key_ids.sort();
+    let mut revoked_policy_ids: Vec<String> =
+        trust_state.revoked_policy_key_ids.iter().cloned().collect();
+    revoked_policy_ids.sort();
+
+    Ok(AgentDiagnosticsReport {
+        version: version.to_string(),
+        config_loaded: true,
+        enforce_config_permissions: config.policy.enforce_config_permissions,
+        allow_test_keys: config.policy.allow_test_keys,
+        storage_initialized: storage.is_some(),
+        trust_provisioned: trust_state.has_trust_anchors(),
+        organization_id: trust_state.organization_id.clone(),
+        provisioning_version: trust_state.provisioning_version,
+        trust_anchor_count: anchor_ids.len(),
+        trust_anchor_key_ids: anchor_ids,
+        active_bundle_version: trust_state.active_bundle_version,
+        policy_signing_key_ids: policy_key_ids,
+        revoked_policy_key_ids: revoked_policy_ids,
+        cached_policy_sequence: replay_state.as_ref().map(|r| r.last_accepted_sequence),
+        cached_policy_version: replay_state
+            .as_ref()
+            .map(|r| r.last_accepted_policy_version),
+        cached_policy_hash: replay_state.map(|r| r.last_policy_hash),
+    })
+}
+
+/// Verifies a signed `VEYONIX-TRUST-BUNDLE-V1` envelope through the exact production
+/// `verify_signed_trust_bundle_json` verifier against persisted encrypted `TrustAnchorState`.
+/// Never weakens signature, domain, audience, monotonic version, or test-key enforcement.
+pub fn verify_and_optionally_apply_trust_bundle(
+    config: &AgentConfig,
+    storage: &StorageEngine,
+    raw_bundle_json: &str,
+    expected_organization_id: &str,
+    mode: VerificationMode,
+    apply: bool,
+) -> Result<serde_json::Value> {
+    let existing = storage
+        .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+        .context("failed to read persisted trust anchor state")?
+        .unwrap_or_default();
+
+    let options = TrustVerificationOptions {
+        clock: TrustVerificationClock::SystemUtc,
+        clock_skew_tolerance_secs: config.policy.clock_skew_tolerance_secs,
+        allow_test_keys: config.policy.allow_test_keys,
+        max_offline_staleness_secs: config
+            .policy
+            .offline_grace_max_days
+            .map(|d| u64::from(d) * 86_400),
+        enforce_configured_expiry: false,
+    };
+
+    let audience = TrustBundleAudience {
+        expected_organization_id,
+    };
+    let verified =
+        verify_signed_trust_bundle_json(raw_bundle_json, &existing, &audience, mode, options)
+            .map_err(|e| anyhow::anyhow!("trust bundle verification failed: {e}"))?;
+
+    if apply {
+        storage
+            .set_json(
+                namespaces::TRUST,
+                TRUST_ANCHOR_STATE_KEY,
+                &verified.next_trust_state,
+            )
+            .context("failed to persist verified trust anchor state")?;
+        storage
+            .flush()
+            .context("failed to flush verified trust anchor state")?;
+    }
+
+    Ok(serde_json::json!({
+        "verified": true,
+        "applied": apply,
+        "mode": format!("{mode:?}"),
+        "bundleVersion": verified.payload.bundle_version,
+        "issuerKeyId": verified.issuer_key_id,
+        "payloadSha256": verified.payload_sha256,
+        "staleOfflineGrace": verified.stale_offline_grace,
+        "clockRollbackSuspected": verified.clock_rollback_suspected,
+        "policyKeyCount": verified.payload.policy_signing_keys.len(),
+        "revokedPolicyKeyIds": verified.payload.revoked_policy_key_ids,
+    }))
+}
+
+/// Verifies a signed `VEYONIX-POLICY-ENVELOPE-V1` envelope through the exact production
+/// `verify_signed_policy_envelope_json` verifier using ONLY persisted authenticated trust anchors
+/// and replay state. Never accepts unsigned policies or unauthenticated signing keys.
+pub fn verify_and_optionally_apply_policy(
+    config: &AgentConfig,
+    storage: &StorageEngine,
+    raw_policy_json: &str,
+    expected_organization_id: &str,
+    expected_device_id: &str,
+    mode: VerificationMode,
+    apply: bool,
+) -> Result<serde_json::Value> {
+    let trust_state = storage
+        .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+        .context("failed to read persisted trust anchor state")?
+        .unwrap_or_default();
+
+    let policy_trust_store = trust_state
+        .derive_policy_trust_store(&config.policy.trusted_keys, &config.policy.revoked_key_ids);
+
+    let replay_state = storage
+        .get_json::<PolicyReplayState>(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY)
+        .context("failed to read persisted policy replay state")?;
+
+    let audience = PolicyAudience {
+        expected_organization_id,
+        expected_device_id,
+    };
+
+    let verified = verify_signed_policy_envelope_json(
+        raw_policy_json,
+        &policy_trust_store,
+        &audience,
+        replay_state.as_ref(),
+        mode,
+    )
+    .map_err(|e| anyhow::anyhow!("policy envelope verification failed: {e}"))?;
+
+    if apply {
+        let next_replay = PolicyReplayState {
+            last_accepted_sequence: verified.payload.sequence,
+            last_accepted_policy_version: verified.payload.policy_version,
+            last_envelope_id: verified.payload.envelope_id.clone(),
+            last_policy_hash: verified.payload.policy_hash.clone(),
+        };
+        storage
+            .set_json(
+                namespaces::POLICIES,
+                CACHED_POLICY_ENVELOPE_KEY,
+                &verified.envelope,
+            )
+            .context("failed to persist verified policy envelope")?;
+        storage
+            .set_json(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY, &next_replay)
+            .context("failed to persist verified policy replay state")?;
+        storage
+            .flush()
+            .context("failed to flush verified policy state")?;
+    }
+
+    Ok(serde_json::json!({
+        "verified": true,
+        "applied": apply,
+        "mode": format!("{mode:?}"),
+        "keyId": verified.key_id,
+        "policyId": verified.payload.policy_id,
+        "policyVersion": verified.payload.policy_version,
+        "sequence": verified.payload.sequence,
+        "policyHash": verified.payload.policy_hash,
+        "isAuthorizedRollback": verified.is_authorized_rollback,
+        "isIdempotentRedelivery": verified.is_idempotent_redelivery,
+    }))
+}
+
 /// Restores persistent `TrustAnchorState` at boot, bootstraps first-boot provisioning
 /// artifact or config anchors ONLY when no trust state exists yet, and re-verifies any
 /// cached signed trust bundle in `OfflineBootRestore` mode (DEF-022/DEF-024/DEF-025).
@@ -976,7 +1182,7 @@ fn load_or_bootstrap_trust_state(
                 let perm_ok = if config.policy.enforce_config_permissions {
                     veyonix_config::validate_restricted_trust_file(prov_path)
                 } else {
-                    Ok(())
+                    veyonix_config::validate_path_ancestry_no_reparse(prov_path).map(|_| ())
                 };
                 match perm_ok.and_then(|_| {
                     std::fs::read_to_string(prov_path).map_err(|e| {

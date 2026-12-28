@@ -455,6 +455,85 @@ mod tests {
             .is_err());
         }
 
+        // T0M11-REV-004: Reject modified signed manifest, unsigned JSON, unknown key, and revoked key
+        let signed_raw = std::fs::read_to_string(&signed_path).unwrap();
+        let tampered_manifest_path = tmp.join("tampered-envelope.json");
+        std::fs::write(
+            &tampered_manifest_path,
+            signed_raw.replace("win-x64-test-01", "win-x64-tampered"),
+        )
+        .unwrap();
+        assert!(verify_release_files(&VerifyFilesRequest {
+            envelope_path: &tampered_manifest_path,
+            trusted_keys_path: &store_path,
+            current_version: "0.1.0",
+            expected_os: "windows",
+            expected_arch: "x86_64",
+            expected_channel: "stable",
+            artifact_path: Some(&artifact_path),
+            allow_unsigned_test_thumbprint: false,
+        })
+        .is_err());
+
+        // Unsigned plain JSON manifest MUST fail verification even when digest matches
+        assert!(verify_release_files(&VerifyFilesRequest {
+            envelope_path: &unsigned_path,
+            trusted_keys_path: &store_path,
+            current_version: "0.1.0",
+            expected_os: "windows",
+            expected_arch: "x86_64",
+            expected_channel: "stable",
+            artifact_path: Some(&artifact_path),
+            allow_unsigned_test_thumbprint: false,
+        })
+        .is_err());
+
+        // Unknown signing key in trust store MUST fail closed
+        let mut unknown_store = ReleaseTrustStore::default();
+        unknown_store
+            .allowed_publisher_thumbprints
+            .push("b".repeat(64));
+        let unknown_store_path = tmp.join("unknown-trust-store.json");
+        std::fs::write(
+            &unknown_store_path,
+            serde_json::to_string_pretty(&unknown_store).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_release_files(&VerifyFilesRequest {
+            envelope_path: &signed_path,
+            trusted_keys_path: &unknown_store_path,
+            current_version: "0.1.0",
+            expected_os: "windows",
+            expected_arch: "x86_64",
+            expected_channel: "stable",
+            artifact_path: Some(&artifact_path),
+            allow_unsigned_test_thumbprint: false,
+        })
+        .is_err());
+
+        // Revoked release signing key MUST fail closed even when key remains in trusted_keys
+        let mut revoked_store = store.clone();
+        revoked_store
+            .revoked_key_ids
+            .insert("dev-test-key-01".to_string());
+        let revoked_store_path = tmp.join("revoked-trust-store.json");
+        std::fs::write(
+            &revoked_store_path,
+            serde_json::to_string_pretty(&revoked_store).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_release_files(&VerifyFilesRequest {
+            envelope_path: &signed_path,
+            trusted_keys_path: &revoked_store_path,
+            current_version: "0.1.0",
+            expected_os: "windows",
+            expected_arch: "x86_64",
+            expected_channel: "stable",
+            artifact_path: Some(&artifact_path),
+            allow_unsigned_test_thumbprint: false,
+        })
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
