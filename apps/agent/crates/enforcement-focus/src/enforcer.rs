@@ -64,6 +64,85 @@ impl FocusModeEnforcer {
         }
     }
 
+    /// Reconciles one scheduled monitor tick so website/app delegation flags
+    /// stay synchronized with `apply()` (T0M7-PREFLIGHT-002).
+    async fn reconcile_monitor_tick(
+        state: &Arc<RwLock<FocusState>>,
+        website: &Arc<WebsiteFilterEnforcer>,
+        app: &Arc<AppBlockEnforcer>,
+    ) {
+        // Snapshot current rules and delegation state under a short read lock.
+        let (rules, currently_active, prev_had_website, prev_had_app) = {
+            let guard = state.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.rules.clone(),
+                guard.currently_active,
+                guard.had_website_rules,
+                guard.had_app_rules,
+            )
+        };
+
+        if rules.is_empty() {
+            debug!("focus_mode: no rules configured, monitor idle");
+            return;
+        }
+
+        // Determine if *any* rule wants focus active right now.
+        let should_be_active = rules.iter().any(is_focus_active);
+
+        if should_be_active == currently_active {
+            debug!(active = currently_active, "focus_mode: state unchanged");
+            return;
+        }
+
+        if should_be_active {
+            info!("focus_mode: window opened — applying restrictions");
+            let has_web = rules.iter().any(|r| !r.blocked_domains.is_empty());
+            let has_app = rules.iter().any(|r| !r.blocked_executables.is_empty());
+            let mut web_applied = false;
+            let mut app_applied = false;
+
+            if has_web {
+                let w_ctx = build_website_ctx(&rules);
+                if let Err(e) = website.apply(&w_ctx).await {
+                    warn!(error = %e, "focus_mode: website enforcer failed");
+                } else {
+                    web_applied = true;
+                }
+            }
+            if has_app {
+                let a_ctx = build_app_ctx(&rules);
+                if let Err(e) = app.apply(&a_ctx).await {
+                    warn!(error = %e, "focus_mode: app enforcer failed");
+                } else {
+                    app_applied = true;
+                }
+            }
+
+            let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
+            guard.currently_active = true;
+            guard.had_website_rules = web_applied;
+            guard.had_app_rules = app_applied;
+        } else {
+            info!("focus_mode: window closed — lifting restrictions");
+            if prev_had_website {
+                if let Err(e) = website.rollback().await {
+                    warn!(error = %e, "focus_mode: website rollback failed");
+                }
+            }
+            if prev_had_app {
+                if let Err(e) = app.rollback().await {
+                    warn!(error = %e, "focus_mode: app rollback failed");
+                }
+            }
+
+            let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
+            guard.currently_active = false;
+            guard.had_website_rules = false;
+            guard.had_app_rules = false;
+        }
+    }
+
     /// Spawn the background tick task.
     fn spawn_monitor(
         state: Arc<RwLock<FocusState>>,
@@ -76,53 +155,7 @@ impl FocusModeEnforcer {
 
             loop {
                 ticker.tick().await;
-
-                // Snapshot current rules under a short read lock.
-                let (rules, currently_active) = {
-                    let guard = state.read().unwrap_or_else(|e| e.into_inner());
-                    (guard.rules.clone(), guard.currently_active)
-                };
-
-                if rules.is_empty() {
-                    debug!("focus_mode: no rules configured, monitor idle");
-                    continue;
-                }
-
-                // Determine if *any* rule wants focus active right now.
-                let should_be_active = rules.iter().any(is_focus_active);
-
-                if should_be_active == currently_active {
-                    debug!(active = currently_active, "focus_mode: state unchanged");
-                    continue;
-                }
-
-                if should_be_active {
-                    info!("focus_mode: window opened — applying restrictions");
-                    // Build synthetic contexts for the delegate enforcers.
-                    let w_ctx = build_website_ctx(&rules);
-                    let a_ctx = build_app_ctx(&rules);
-
-                    if let Err(e) = website.apply(&w_ctx).await {
-                        warn!(error = %e, "focus_mode: website enforcer failed");
-                    }
-                    if let Err(e) = app.apply(&a_ctx).await {
-                        warn!(error = %e, "focus_mode: app enforcer failed");
-                    }
-                } else {
-                    info!("focus_mode: window closed — lifting restrictions");
-                    if let Err(e) = website.rollback().await {
-                        warn!(error = %e, "focus_mode: website rollback failed");
-                    }
-                    if let Err(e) = app.rollback().await {
-                        warn!(error = %e, "focus_mode: app rollback failed");
-                    }
-                }
-
-                // Update state flag.
-                {
-                    let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
-                    guard.currently_active = should_be_active;
-                }
+                Self::reconcile_monitor_tick(&state, &website, &app).await;
             }
         })
     }
@@ -498,6 +531,48 @@ mod tests {
         assert!(
             !after.contains("0.0.0.0 focus-only.example"),
             "Focus rollback MUST remove focus-only blocks"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn scheduled_activation_followed_by_disable_rolls_back_focus_hosts_entries() {
+        let _env_guard = TEST_HOSTS_ENV_LOCK.lock().await;
+        let tmp_path = setup_test_hosts();
+        let focus = FocusModeEnforcer::new();
+
+        // Seed an active-window rule directly in state as if it became active at a scheduled tick
+        {
+            let mut guard = focus.state.write().unwrap();
+            guard.rules = vec![FocusModeRule {
+                start_time: "00:00".into(),
+                end_time: "23:59".into(),
+                allow_weekends: true,
+                blocked_domains: vec!["scheduled-focus.example".into()],
+                blocked_executables: vec!["steam.exe".into()],
+                expires_at: None,
+            }];
+            guard.currently_active = false;
+            guard.had_website_rules = false;
+            guard.had_app_rules = false;
+        }
+
+        FocusModeEnforcer::reconcile_monitor_tick(&focus.state, &focus.website, &focus.app).await;
+        let during = std::fs::read_to_string(&tmp_path).unwrap();
+        assert!(during.contains("0.0.0.0 scheduled-focus.example"));
+
+        // Now simulate DISABLE_FOCUS_MODE / policy clearing via apply(&[])
+        let empty_ctx = EnforcementContext {
+            device_id: "dev-sched-1".into(),
+            policy_version: 2,
+            rules: vec![],
+        };
+        focus.apply(&empty_ctx).await.unwrap();
+
+        let after = std::fs::read_to_string(&tmp_path).unwrap();
+        assert!(
+            !after.contains("0.0.0.0 scheduled-focus.example"),
+            "T0M7-PREFLIGHT-002: disabling focus mode after scheduled monitor activation MUST roll back hosts entries"
         );
         let _ = std::fs::remove_file(&tmp_path);
     }

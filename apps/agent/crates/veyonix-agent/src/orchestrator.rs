@@ -497,25 +497,35 @@ impl AgentOrchestrator {
         let mut backoff_secs = INITIAL_BOOT_RETRY_SECS;
 
         loop {
-            let attempt: Result<(DeviceCredentials, u64)> = async {
+            let attempt: Result<Option<(DeviceCredentials, u64)>> = async {
                 if let Some(creds) = self
                     .storage
                     .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")?
                 {
                     let (_token, refresh_secs) =
                         authenticate_device(&self.api_client, &self.storage, &creds).await?;
-                    Ok((creds, refresh_secs))
+                    Ok(Some((creds, refresh_secs)))
                 } else {
-                    info!("Device Ed25519 identity not found. Generating keypair and enrolling...");
-                    let enroll_token = self
+                    let Some(enroll_token) = self
                         .config
                         .enrollment
                         .token
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Enrollment token missing from configuration")
-                        })?;
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        // T0M7-PREFLIGHT-001: Fresh MSI installs ship with empty enrollment.token
+                        // and ServiceControl Start="install". Stand by cleanly (fail-closed, zero
+                        // network requests) instead of triggering a 15-second Windows SCM crash-restart
+                        // loop until an administrator populates agent.toml and restarts VeyonixAgent.
+                        warn!(
+                            "Device is not enrolled and enrollment.token is empty — entering standby until configured and restarted"
+                        );
+                        let _ = shutdown_rx.recv().await;
+                        return Ok(None);
+                    };
+
+                    info!("Device Ed25519 identity not found. Generating keypair and enrolling...");
 
                     let identity = DeviceIdentity::generate()
                         .context("failed to generate Ed25519 identity")?;
@@ -560,18 +570,15 @@ impl AgentOrchestrator {
 
                     let (_token, refresh_secs) =
                         authenticate_device(&self.api_client, &self.storage, &creds).await?;
-                    Ok((creds, refresh_secs))
+                    Ok(Some((creds, refresh_secs)))
                 }
             }
             .await;
 
             match attempt {
-                Ok(pair) => return Ok(Some(pair)),
+                Ok(maybe_pair) => return Ok(maybe_pair),
                 Err(err) => {
-                    let missing_token = err
-                        .to_string()
-                        .contains("Enrollment token missing from configuration");
-                    if missing_token || is_permanent_auth_or_enroll_error(&err) {
+                    if is_permanent_auth_or_enroll_error(&err) {
                         return Err(err);
                     }
                     warn!(
@@ -1375,5 +1382,42 @@ mod tests {
             .expect("expires_at present");
         let parsed = DateTime::parse_from_rfc3339(exp).expect("valid rfc3339");
         assert!(parsed.with_timezone(&Utc) > Utc::now());
+    }
+
+    #[tokio::test]
+    async fn unconfigured_service_stands_by_cleanly_until_shutdown_without_crash_loop() {
+        let dir = TestTempDir::new("unconfigured-standby");
+        let storage = Arc::new(StorageEngine::open(&dir.0, [0x55u8; 32]).expect("open storage"));
+        let mut cfg = veyonix_config::load(None).expect("load default config");
+        cfg.enrollment.token = Some(String::new());
+        let engine = Arc::new(EnforcementEngine::new());
+        let orchestrator =
+            AgentOrchestrator::new(cfg, storage.clone(), engine).expect("construct orchestrator");
+
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<()>(1);
+        let task = tokio::spawn(async move {
+            orchestrator
+                .ensure_enrollment_and_auth(&mut shutdown_rx)
+                .await
+        });
+
+        // Confirm orchestrator stays alive in standby rather than failing immediately
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !task.is_finished(),
+            "T0M7-PREFLIGHT-001: unconfigured service must stand by cleanly instead of crashing SCM"
+        );
+
+        let _ = shutdown_tx.send(());
+        let res = task
+            .await
+            .expect("join standby task")
+            .expect("standby shutdown must return Ok");
+        assert!(res.is_none());
+        // Fail-closed: no fabricated credentials were written
+        assert!(storage
+            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
+            .expect("read storage")
+            .is_none());
     }
 }
