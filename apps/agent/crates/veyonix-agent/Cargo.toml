@@ -1,0 +1,48 @@
+[package]
+name = "veyonix-agent"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "veyonix_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "veyonix-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "veyonix-release-signer"
+path = "src/bin/veyonix-release-signer.rs"
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+veyonix-config = { path = "../config" }
+veyonix-logging = { path = "../logging" }
+veyonix-core = { path = "../core" }
+veyonix-crypto = { path = "../crypto" }
+veyonix-storage = { path = "../storage" }
+veyonix-network = { path = "../network" }
+veyonix-policy = { path = "../policy" }
+veyonix-websocket = { path = "../websocket" }
+veyonix-commands = { path = "../commands" }
+veyonix-telemetry = { path = "../telemetry" }
+veyonix-heartbeat = { path = "../heartbeat" }
+veyonix-scheduler = { path = "../scheduler" }
+veyonix-enforcement = { path = "../enforcement" }
+veyonix-enforcement-website = { path = "../enforcement-website" }
+veyonix-enforcement-app = { path = "../enforcement-app" }
+veyonix-enforcement-usb = { path = "../enforcement-usb" }
+veyonix-enforcement-focus = { path = "../enforcement-focus" }
+sysinfo = { workspace = true }
+chrono = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"

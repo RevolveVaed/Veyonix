@@ -1,0 +1,745 @@
+name: Veyonix CI
+
+on:
+  push:
+    branches: [main, develop, feat/hardening-and-roadmap]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '9.15.9'
+
+jobs:
+  # ── Lint, Type Check & Non-Mutating Format Check ─────────────
+  lint:
+    name: Lint, Type Check & Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+        env:
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+
+      - name: Type check
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Non-mutating format check
+        run: pnpm --filter=@veyonix/backend format:check
+
+  # ── Dependency Security Audit ────────────────────────────────
+  security-audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit production dependencies (fail on critical/high)
+        run: pnpm audit --prod --audit-level=high
+
+  # ── Unit Tests ───────────────────────────────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+        env:
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+
+      - name: Build shared workspace packages
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+
+      - name: Run unit tests
+        run: pnpm --filter=@veyonix/backend test
+        env:
+          NODE_ENV: test
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+          REDIS_URL: 'redis://localhost:6379'
+          JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
+          JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
+          JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-unit
+          path: apps/backend/coverage/
+          retention-days: 14
+
+  # ── Integration & E2E Matrix (PG 17+Redis 7 & PG 18+Redis 8) ─
+  integration-tests:
+    name: Integration & E2E (PG ${{ matrix.pg_version }} + Redis ${{ matrix.redis_version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_version: '17'
+            redis_version: '7'
+          - pg_version: '18'
+            redis_version: '8'
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg_version }}-alpine
+        env:
+          POSTGRES_USER: veyonix
+          POSTGRES_PASSWORD: veyonix_test_password
+          POSTGRES_DB: veyonix_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U veyonix -d veyonix_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Start hardened Redis ${{ matrix.redis_version }} container (infra/docker/redis/redis.conf)
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-integration-redis \
+            -p 127.0.0.1:6379:6379 \
+            -v "${{ github.workspace }}/infra/docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+            redis:${{ matrix.redis_version }}-alpine \
+            redis-server /usr/local/etc/redis/redis.conf --requirepass ci_redis_strong_secret_987654
+          for i in $(seq 1 30); do
+            docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli ping 2>/dev/null | grep -q "^PONG$" && break
+            sleep 1
+          done
+          docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli ping | grep -q "^PONG$"
+          POLICY=$(docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli CONFIG GET maxmemory-policy | tail -n 1)
+          test "$POLICY" = "noeviction"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli FLUSHALL 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli FLUSHDB 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_redis_strong_secret_987654 ci-integration-redis redis-cli DEBUG SEGFAULT 2>&1 | grep -q "^OK$"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client & deploy migrations (owner role ONLY in this step)
+        run: |
+          pnpm db:generate
+          pnpm --filter=@veyonix/backend exec prisma migrate deploy
+        env:
+          PROCESS_ROLE: migration
+          DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+
+      - name: Configure least-privilege veyonix_runtime and veyonix_maintenance passwords for CI
+        run: |
+          PGPASSWORD=veyonix_test_password psql -h localhost -U veyonix -d veyonix_test -v ON_ERROR_STOP=1 -c "SELECT version();" -c "ALTER ROLE veyonix_runtime WITH PASSWORD 'veyonix_runtime_ci_password'; ALTER ROLE veyonix_maintenance WITH PASSWORD 'veyonix_maint_ci_password';"
+
+      - name: Verify telemetry child partition hardening (DEF-004)
+        run: |
+          EXPOSED=$(PGPASSWORD=veyonix_test_password psql -h localhost -U veyonix -d veyonix_test -tAc "SELECT count(*) FROM veyonix_verify_telemetry_partitions();")
+          test "$EXPOSED" = "0"
+
+      - name: Build shared workspace packages
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+
+      - name: Run integration tests (RLS + veyonix_runtime + veyonix_maintenance)
+        run: pnpm --filter=@veyonix/backend test:integration
+        env:
+          NODE_ENV: test
+          DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          DATABASE_RUNTIME_URL: 'postgresql://veyonix_runtime:veyonix_runtime_ci_password@localhost:5432/veyonix_test'
+          DATABASE_MAINTENANCE_URL: 'postgresql://veyonix_maintenance:veyonix_maint_ci_password@localhost:5432/veyonix_test'
+          RLS_ENFORCE_RUNTIME_ROLE: 'true'
+          TEST_DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          REDIS_URL: 'redis://:ci_redis_strong_secret_987654@localhost:6379'
+          REDIS_PASSWORD: 'ci_redis_strong_secret_987654'
+          JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
+          JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
+          JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+
+      - name: Build backend for compiled-server E2E
+        run: pnpm --filter=@veyonix/backend build
+        env:
+          DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+
+      - name: Run E2E tests (live veyonix_runtime + veyonix_maintenance + Redis auth)
+        run: pnpm --filter=@veyonix/backend test:e2e
+        env:
+          NODE_ENV: test
+          LOG_LEVEL: error
+          DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          DATABASE_RUNTIME_URL: 'postgresql://veyonix_runtime:veyonix_runtime_ci_password@localhost:5432/veyonix_test'
+          DATABASE_MAINTENANCE_URL: 'postgresql://veyonix_maintenance:veyonix_maint_ci_password@localhost:5432/veyonix_test'
+          RLS_ENFORCE_RUNTIME_ROLE: 'true'
+          TEST_DATABASE_URL: 'postgresql://veyonix:veyonix_test_password@localhost:5432/veyonix_test'
+          REDIS_URL: 'redis://:ci_redis_strong_secret_987654@localhost:6379'
+          REDIS_PASSWORD: 'ci_redis_strong_secret_987654'
+          JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
+          JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
+          JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+          METRICS_TOKEN: 'ci-metrics-token-0123456789'
+
+      - name: Stop hardened Redis container
+        if: always()
+        run: docker rm -f ci-integration-redis >/dev/null 2>&1 || true
+
+  # ── Build & Artifact Integrity ───────────────────────────────
+  build:
+    name: Build & Schema Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [lint, unit-tests]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+        env:
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+
+      - name: Build backend & frontend
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+          pnpm backend:build
+          pnpm --filter=@veyonix/frontend typecheck
+          pnpm --filter=@veyonix/frontend build
+        env:
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+
+      - name: Run frontend runtime qualification tests
+        run: pnpm --filter=@veyonix/frontend test:runtime
+
+      - name: Verify production ESM bundle, worker entrypoint & path aliases
+        run: |
+          test -f apps/backend/dist/server.js
+          test -f apps/backend/dist/worker.js
+          test -f apps/frontend/dist/index.html
+          ! grep -rnE '(require\(|from )["'\'']@(config|modules|shared|)(/|["'\''])' apps/backend/dist/ --include='*.js'
+          ! grep -rnE 'from ["'\'']@(config|modules|shared|)(/|["'\''])' apps/backend/dist/ --include='*.d.ts'
+          node --input-type=module -e "import('./apps/backend/dist/generated/prisma/client.js')"
+
+      - name: Validate Prisma schema
+        run: pnpm --filter=@veyonix/backend exec prisma validate
+        env:
+          DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
+
+  # ── Rust Endpoint Agent Tests & Strict Clippy (Linux + Windows MSVC) ──
+  rust-agent:
+    name: Rust Agent (${{ matrix.os }})
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check Rust formatting
+        working-directory: apps/agent
+        run: cargo fmt --all -- --check
+
+      - name: Check Rust workspace compilation (locked)
+        working-directory: apps/agent
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run Rust workspace tests (locked)
+        working-directory: apps/agent
+        run: cargo test --workspace --locked
+
+      - name: Run Rust workspace strict clippy (locked)
+        working-directory: apps/agent
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install pinned WiX Toolset v4.0.6 and Util extension (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool install --global wix --version 4.0.6
+          wix --version
+          wix extension add --global WixToolset.Util.wixext/4.0.6
+          wix extension list --global
+
+      - name: Build and inspect unsigned Windows x64 MSI test artifact (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\apps\agent\installer\windows\build-and-sign-msi.ps1 -Version "0.1.0" -BuildUnsigned
+          $msi = Resolve-Path "apps\agent\dist-windows\veyonix-agent-0.1.0-x64.msi"
+          $hash = (Get-FileHash -Path $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "UNSIGNED_MSI_PATH=$msi"
+          Write-Host "UNSIGNED_MSI_SHA256=$hash"
+
+          # Inspect compiled MSI database tables via Windows Installer COM
+          $invokeMethod = [System.Reflection.BindingFlags]::InvokeMethod
+          $getProperty  = [System.Reflection.BindingFlags]::GetProperty
+
+          function Invoke-ComMethod([object]$target, [string]$name, [object[]]$methodArgs = $null) {
+            return $target.GetType().InvokeMember($name, $invokeMethod, $null, $target, $methodArgs)
+          }
+
+          function Get-ComProperty([object]$target, [string]$name, [object[]]$propArgs = $null) {
+            return $target.GetType().InvokeMember($name, $getProperty, $null, $target, $propArgs)
+          }
+
+          function Release-ComObject([object]$obj) {
+            if ($null -ne $obj -and [System.Runtime.InteropServices.Marshal]::IsComObject($obj)) {
+              [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj)
+            }
+          }
+
+          function Query-MsiTable([object]$database, [string]$tableName, [string]$sql) {
+            $view = $null
+            $rows = [System.Collections.Generic.List[object]]::new()
+            try {
+              $view = Invoke-ComMethod $database "OpenView" @([string]$sql)
+              [void](Invoke-ComMethod $view "Execute" $null)
+              while ($true) {
+                $rec = Invoke-ComMethod $view "Fetch" $null
+                if ($null -eq $rec) { break }
+                try {
+                  $count = [int](Get-ComProperty $rec "FieldCount" $null)
+                  $cols = [System.Collections.Generic.List[string]]::new()
+                  for ($i = 1; $i -le $count; $i++) {
+                    $cols.Add([string](Get-ComProperty $rec "StringData" @([int]$i)))
+                  }
+                  $rows.Add([string[]]$cols.ToArray())
+                } finally {
+                  Release-ComObject $rec
+                }
+              }
+            } catch {
+              throw "MSI inspection query failed on table '$tableName' (SQL: $sql): $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $view) {
+                try { [void](Invoke-ComMethod $view "Close" $null) } catch {}
+                Release-ComObject $view
+              }
+            }
+            return ,$rows.ToArray()
+          }
+
+          $installer = $null
+          $db = $null
+          try {
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $msiFullPath = [System.IO.Path]::GetFullPath($msi.Path)
+            # 0 = msiOpenDatabaseModeReadOnly
+            $db = Invoke-ComMethod $installer "OpenDatabase" @([string]$msiFullPath, [int]0)
+
+            $requiredProps = @("ProductName", "ProductVersion", "Manufacturer", "UpgradeCode")
+            $allPropRows = Query-MsiTable $db "Property" 'SELECT `Property`, `Value` FROM `Property`'
+            $propMap = [ordered]@{}
+            foreach ($row in $allPropRows) {
+              if ($row.Length -ge 2 -and $requiredProps -contains $row[0]) {
+                $propMap[$row[0]] = $row[1]
+              }
+            }
+            $props = @(foreach ($key in $requiredProps) {
+              if (-not $propMap.Contains($key) -or [string]::IsNullOrWhiteSpace($propMap[$key])) {
+                throw "Required MSI Property '$key' is missing or empty in Property table."
+              }
+              "$key | $($propMap[$key])"
+            })
+            if ($propMap["ProductVersion"] -ne "0.1.0") {
+              throw "Unexpected MSI ProductVersion '$($propMap['ProductVersion'])' (expected '0.1.0')."
+            }
+
+            $fileRows = Query-MsiTable $db "File" 'SELECT `FileName` FROM `File`'
+            $files = @(foreach ($row in $fileRows) { $row -join " | " })
+
+            $svcRows = Query-MsiTable $db "ServiceInstall" 'SELECT `Name`, `Arguments`, `StartType` FROM `ServiceInstall`'
+            $svcs = @(foreach ($row in $svcRows) { $row -join " | " })
+          } finally {
+            Release-ComObject $db
+            Release-ComObject $installer
+            [System.GC]::Collect()
+            [System.GC]::WaitForPendingFinalizers()
+          }
+
+          Write-Host "MSI Properties:`n$($props -join "`n")"
+          Write-Host "MSI Files:`n$($files -join "`n")"
+          Write-Host "MSI Services:`n$($svcs -join "`n")"
+
+          if ($files.Count -eq 0) { throw "MSI File table returned zero rows." }
+          if (-not (($files -join "`n") -match "veyonix-agent\.exe")) { throw "veyonix-agent.exe missing from MSI File table (found: $($files -join ', '))" }
+          if (-not (($files -join "`n") -match "agent\.toml")) { throw "agent.toml missing from MSI File table (found: $($files -join ', '))" }
+          if ($svcs.Count -eq 0) { throw "MSI ServiceInstall table returned zero rows." }
+          if (-not (($svcs -join "`n") -match "VeyonixAgent")) { throw "VeyonixAgent missing from MSI ServiceInstall table (found: $($svcs -join ', '))" }
+          if (-not (($svcs -join "`n") -match "run --service")) { throw "run --service arguments missing from MSI ServiceInstall table (found: $($svcs -join ', '))" }
+
+          $meta = [ordered]@{
+            msiFilename   = "veyonix-agent-0.1.0-x64.msi"
+            sha256        = $hash
+            buildVersion  = "0.1.0"
+            wixVersion    = "4.0.6"
+            agentVersion  = "0.1.0"
+            signingStatus = "UNSIGNED_TEST_ARTIFACT"
+            warning       = "NOT FOR PRODUCTION DEPLOYMENT — Authenticode and offline Ed25519 production signing are not performed in CI."
+            properties    = $props
+            services      = $svcs
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "apps\agent\dist-windows\BUILD-METADATA.json" -Encoding UTF8
+
+      - name: Verify ephemeral-key Ed25519 release-signer CLI roundtrip against built MSI (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location apps\agent
+          cargo build --locked --bin veyonix-release-signer
+          $signer = Resolve-Path "target\debug\veyonix-release-signer.exe"
+          $tmp = Join-Path $env:TEMP "veyonix-ci-signer-test"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            & $signer keygen-dev --output-key "$tmp\dev.key" --output-pub "$tmp\dev.pub"
+            if ($LASTEXITCODE -ne 0) { throw "keygen-dev failed" }
+            $pubHex = (Get-Content "$tmp\dev.pub" -Raw).Trim()
+            $msi = Resolve-Path "dist-windows\veyonix-agent-0.1.0-x64.msi"
+            $unsigned = Resolve-Path "dist-windows\unsigned-manifest-0.1.0.json"
+            & $signer sign --manifest $unsigned --artifact $msi --key-file "$tmp\dev.key" --key-id "ci-ephemeral-test-key" --output "$tmp\signed.json"
+            if ($LASTEXITCODE -ne 0) { throw "sign failed" }
+            $store = @{
+              trustedKeys = @{ "ci-ephemeral-test-key" = $pubHex }
+              revokedKeyIds = @()
+              allowedPublisherThumbprints = @()
+            }
+            $store | ConvertTo-Json -Depth 4 | Set-Content "$tmp\trust.json" -Encoding UTF8
+            & $signer verify --envelope "$tmp\signed.json" --trusted-keys "$tmp\trust.json" --current-version "0.0.1" --expected-os windows --expected-arch x86_64 --expected-channel stable --artifact $msi --allow-unsigned-test-thumbprint
+            if ($LASTEXITCODE -ne 0) { throw "verify failed" }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+
+      - name: Upload unsigned Windows x64 MSI test artifact
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: veyonix-agent-windows-x64-unsigned-msi
+          path: |
+            apps/agent/dist-windows/veyonix-agent-0.1.0-x64.msi
+            apps/agent/dist-windows/BUILD-METADATA.json
+            apps/agent/dist-windows/unsigned-manifest-0.1.0.json
+            apps/agent/dist-windows/build-summary-0.1.0.json
+          retention-days: 7
+
+  # ── Docker Production Build & Live SIGTERM Smoke Test (DEF-001 / DEF-016) ──
+  docker:
+    name: Docker Production Image & Live SIGTERM Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [build, integration-tests]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/backend/Dockerfile
+          target: production
+          load: true
+          push: false
+          tags: veyonix/backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build one-shot migrator Docker image (T0D-INFRA-001 / T0E-CI-001)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/backend/Dockerfile
+          target: migrator
+          load: true
+          push: false
+          tags: veyonix/backend-migrator:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify production & migrator image hygiene (non-root, zero devDeps in prod, prisma CLI in migrator)
+        run: |
+          docker run --rm --entrypoint sh veyonix/backend:${{ github.sha }} -c '
+            set -e
+            test "$(id -u)" = "1001"
+            test -z "$(find /app -path "*/vitest/package.json" -o -path "*/typescript/package.json" -o -path "*/eslint/package.json")"
+            test -z "$(find /app/apps/backend/dist -name "*.map" -o -name "*.d.ts")"
+            test -z "$(find /app -name ".env" -o -name "*.pem" -o -name "*.key")"
+            node --input-type=module -e "import(\"./dist/generated/prisma/client.js\")"
+          '
+          docker run --rm --entrypoint sh veyonix/backend-migrator:${{ github.sha }} -c '
+            set -e
+            test "$(id -u)" = "1001"
+            test -f /app/apps/backend/prisma/schema.prisma
+            test -d /app/apps/backend/prisma/migrations
+          '
+
+      - name: Verify live Redis 7 redis.conf + API/Worker runtime role isolation + dumb-init SIGTERM exit 0
+        run: |
+          set -euo pipefail
+          docker network create ci-veyonix-net
+          trap 'docker rm -f ci-api ci-worker ci-redis ci-pg >/dev/null 2>&1 || true; docker network rm ci-veyonix-net >/dev/null 2>&1 || true' EXIT
+
+          docker run -d --name ci-pg --network ci-veyonix-net \
+            -e POSTGRES_USER=veyonix \
+            -e POSTGRES_PASSWORD=ci_owner_secret_987654 \
+            -e POSTGRES_DB=veyonix_ci \
+            postgres:17-alpine
+          for i in $(seq 1 30); do
+            docker exec ci-pg pg_isready -U veyonix -d veyonix_ci >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          docker run -d --name ci-redis --network ci-veyonix-net \
+            -v "${{ github.workspace }}/infra/docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+            redis:7-alpine \
+            redis-server /usr/local/etc/redis/redis.conf --requirepass ci_strong_redis_secret_987654
+          for i in $(seq 1 30); do
+            docker exec -e REDISCLI_AUTH=ci_strong_redis_secret_987654 ci-redis redis-cli ping 2>/dev/null | grep -q "^PONG$" && break
+            sleep 1
+          done
+
+          POLICY=$(docker exec -e REDISCLI_AUTH=ci_strong_redis_secret_987654 ci-redis redis-cli CONFIG GET maxmemory-policy | tail -n 1)
+          test "$POLICY" = "noeviction"
+          ! docker exec -e REDISCLI_AUTH=ci_strong_redis_secret_987654 ci-redis redis-cli FLUSHALL 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_strong_redis_secret_987654 ci-redis redis-cli FLUSHDB 2>&1 | grep -q "^OK$"
+          ! docker exec -e REDISCLI_AUTH=ci_strong_redis_secret_987654 ci-redis redis-cli DEBUG SEGFAULT 2>&1 | grep -q "^OK$"
+
+          # Run Prisma migrations via the dedicated non-root migrator container (owner role ONLY here)
+          # and verify idempotent rerun against an up-to-date database (T0E-CI-001)
+          docker exec -i ci-pg psql -U veyonix -d veyonix_ci -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";"
+          docker run --rm --network ci-veyonix-net \
+            -e PROCESS_ROLE=migration \
+            -e DATABASE_URL="postgresql://veyonix:ci_owner_secret_987654@ci-pg:5432/veyonix_ci" \
+            veyonix/backend-migrator:${{ github.sha }}
+          docker run --rm --network ci-veyonix-net \
+            -e PROCESS_ROLE=migration \
+            -e DATABASE_URL="postgresql://veyonix:ci_owner_secret_987654@ci-pg:5432/veyonix_ci" \
+            veyonix/backend-migrator:${{ github.sha }}
+          EXPOSED=$(docker exec -i ci-pg psql -U veyonix -d veyonix_ci -tAc "SELECT count(*) FROM veyonix_verify_telemetry_partitions();")
+          test "$EXPOSED" = "0"
+          docker exec -i ci-pg psql -U veyonix -d veyonix_ci -v ON_ERROR_STOP=1 -c "ALTER ROLE veyonix_runtime WITH PASSWORD 'ci_rt_secret_987654'; ALTER ROLE veyonix_maintenance WITH PASSWORD 'ci_maint_secret_987654';"
+
+          # Boot API container WITHOUT migration-owner DATABASE_URL (DEF-016)
+          docker run -d --name ci-api --network ci-veyonix-net \
+            -e NODE_ENV=production \
+            -e PROCESS_ROLE=api \
+            -e RLS_ENFORCE_RUNTIME_ROLE=true \
+            -e APP_PORT=3000 \
+            -e DATABASE_RUNTIME_URL="postgresql://veyonix_runtime:ci_rt_secret_987654@ci-pg:5432/veyonix_ci" \
+            -e REDIS_URL="redis://ci-redis:6379" \
+            -e REDIS_PASSWORD="ci_strong_redis_secret_987654" \
+            -e JWT_ACCESS_SECRET="ci-access-secret-minimum-32-characters-long" \
+            -e JWT_REFRESH_SECRET="ci-refresh-secret-minimum-32-characters-long" \
+            -e JWT_AGENT_SECRET="ci-agent-secret-minimum-32-characters-long" \
+            veyonix/backend:${{ github.sha }}
+
+          for i in $(seq 1 30); do
+            docker exec ci-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" && break
+            sleep 1
+          done
+          docker exec ci-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          ! docker exec ci-api env | grep -q "^DATABASE_URL="
+
+          docker kill --signal=TERM ci-api
+          API_EXIT=$(docker wait ci-api)
+          test "$API_EXIT" = "0"
+          docker logs ci-api | grep -q "Server stopped gracefully"
+          ! docker logs ci-api 2>&1 | grep -qE "ci_rt_secret_987654|ci_strong_redis_secret_987654|ci-access-secret-minimum-32-characters-long"
+
+          # Boot Worker container WITHOUT migration-owner DATABASE_URL (DEF-016)
+          docker run -d --name ci-worker --network ci-veyonix-net \
+            -e NODE_ENV=production \
+            -e PROCESS_ROLE=worker \
+            -e RLS_ENFORCE_RUNTIME_ROLE=true \
+            -e WORKER_HEALTH_PORT=3001 \
+            -e DATABASE_RUNTIME_URL="postgresql://veyonix_runtime:ci_rt_secret_987654@ci-pg:5432/veyonix_ci" \
+            -e DATABASE_MAINTENANCE_URL="postgresql://veyonix_maintenance:ci_maint_secret_987654@ci-pg:5432/veyonix_ci" \
+            -e REDIS_URL="redis://ci-redis:6379" \
+            -e REDIS_PASSWORD="ci_strong_redis_secret_987654" \
+            -e JWT_ACCESS_SECRET="ci-access-secret-minimum-32-characters-long" \
+            -e JWT_REFRESH_SECRET="ci-refresh-secret-minimum-32-characters-long" \
+            -e JWT_AGENT_SECRET="ci-agent-secret-minimum-32-characters-long" \
+            veyonix/backend:${{ github.sha }} node dist/worker.js
+
+          for i in $(seq 1 30); do
+            docker exec ci-worker node --input-type=module -e "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" && break
+            sleep 1
+          done
+          docker exec ci-worker node --input-type=module -e "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          ! docker exec ci-worker env | grep -q "^DATABASE_URL="
+
+          docker kill --signal=TERM ci-worker
+          WORKER_EXIT=$(docker wait ci-worker)
+          test "$WORKER_EXIT" = "0"
+          docker logs ci-worker | grep -q "Worker stopped gracefully"
+          ! docker logs ci-worker 2>&1 | grep -qE "ci_rt_secret_987654|ci_maint_secret_987654|ci_strong_redis_secret_987654|ci-access-secret-minimum-32-characters-long"
+
+      - name: Verify Docker Compose migration orchestration, failure gating & pgAdmin credential hardening (T0I-DOCKER-001)
+        run: |
+          set -euo pipefail
+          COMPOSE_ENV=$(mktemp)
+          cat > "$COMPOSE_ENV" <<'EOF'
+          POSTGRES_USER=veyonix
+          POSTGRES_PASSWORD=ci_compose_owner_secret_987654
+          POSTGRES_RUNTIME_PASSWORD=ci_compose_rt_secret_987654
+          POSTGRES_MAINTENANCE_PASSWORD=ci_compose_maint_secret_987654
+          POSTGRES_DB=veyonix_compose_ci
+          REDIS_PASSWORD=ci_compose_redis_secret_987654
+          JWT_ACCESS_SECRET=ci-compose-access-secret-minimum-32-chars
+          JWT_REFRESH_SECRET=ci-compose-refresh-secret-minimum-32-chars
+          JWT_AGENT_SECRET=ci-compose-agent-secret-minimum-32-chars
+          EOF
+          trap 'docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app down -v >/dev/null 2>&1 || true; rm -f "$COMPOSE_ENV"' EXIT
+
+          # 1. Core Compose validates cleanly WITHOUT PGADMIN_DEFAULT_PASSWORD
+          docker compose --env-file "$COMPOSE_ENV" --profile app config -q
+
+          # 2. Optional tools overlay FAILS CLOSED without PGADMIN_DEFAULT_PASSWORD
+          if docker compose -f docker-compose.yml -f docker-compose.tools.yml --env-file "$COMPOSE_ENV" config -q 2>/dev/null; then
+            echo "ERROR: docker-compose.tools.yml unexpectedly allowed missing PGADMIN_DEFAULT_PASSWORD" >&2
+            exit 1
+          fi
+
+          # 3. Pre-build Compose images and prove migration failure PREVENTS API & Worker from starting
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app build
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" up -d postgres redis
+          for i in $(seq 1 30); do
+            docker exec veyonix-postgres pg_isready -U veyonix -d veyonix_compose_ci >/dev/null 2>&1 && break
+            sleep 1
+          done
+          BAD_ENV=$(mktemp)
+          sed 's/ci_compose_owner_secret_987654/wrong_owner_password_force_fail/' "$COMPOSE_ENV" > "$BAD_ENV"
+          if docker compose -p veyonix-ci-compose --env-file "$BAD_ENV" --profile app up -d --no-build --force-recreate migrate api worker 2>/dev/null; then
+            rm -f "$BAD_ENV"
+            echo "ERROR: Compose unexpectedly succeeded despite migration failure" >&2
+            exit 1
+          fi
+          rm -f "$BAD_ENV"
+          MIGRATE_FAIL_EXIT=$(docker inspect -f '{{.State.ExitCode}}' veyonix-migrate)
+          test "$MIGRATE_FAIL_EXIT" != "0"
+          test -z "$(docker ps -q --filter name=^/veyonix-api$)"
+          test -z "$(docker ps -q --filter name=^/veyonix-worker$)"
+
+          # 4. Valid Compose startup: postgres healthy -> migrate exit 0 -> api & worker start + idempotent rerun
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app up -d --no-build --force-recreate migrate api worker
+          MIGRATE_EXIT=$(docker inspect -f '{{.State.ExitCode}}' veyonix-migrate)
+          test "$MIGRATE_EXIT" = "0"
+          for i in $(seq 1 30); do
+            docker exec veyonix-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" && break
+            sleep 1
+          done
+          docker exec veyonix-api node --input-type=module -e "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          docker exec veyonix-worker node --input-type=module -e "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          ! docker exec veyonix-api env | grep -q "^DATABASE_URL="
+          ! docker exec veyonix-worker env | grep -q "^DATABASE_URL="
+
+          # Repeated Compose startup with migrations already up to date succeeds cleanly
+          docker compose -p veyonix-ci-compose --env-file "$COMPOSE_ENV" --profile app up -d

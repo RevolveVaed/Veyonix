@@ -1,0 +1,102 @@
+{
+  "missionId": "VEYONIX-T0K-ADVERSARIAL-HARDENING",
+  "startedAtUtc": "2026-12-25T13:12:58Z",
+  "lastUpdatedAtUtc": "2026-12-25T16:12:06Z",
+  "status": "COMPLETED_LOCALLY_EXTERNAL_GATES_REMAIN",
+  "repository": "/home/vaed/Desktop/Veyonix/Veyonix-",
+  "branch": "feat/hardening-and-roadmap",
+  "immutableStartingHead": "e957df998b93efedf229e90a6da4c237a172162a",
+  "protectedRefs": {
+    "main": "43d011b14243550f08dff9e78a3cd767947a2465",
+    "phase-2a/fastify-5-migration": "11627238d982dc357b678ce7c121c86aecbf35b9",
+    "origin/main": "fa434793480eb170bbbea6a47cd6384fac55416"
+  },
+  "releaseClassification": "NOT FOR PRODUCTION DEPLOYMENT",
+  "activePhase": "Completed — Final Handover Ready",
+  "findingsSummary": {
+    "total": 85,
+    "p0": 8,
+    "p1": 40,
+    "p2": 26,
+    "p3": 11,
+    "remediatedAndVerifiedLocally": 82,
+    "partiallyMitigatedWithDocumentedResidualRisk": 1,
+    "triagedSupplyChainModerate": 2,
+    "bonusCiBuildDefectFixed": "turbo.json passThroughEnv DATABASE_URL/NODE_ENV"
+  },
+  "workstreams": {
+    "A_security_reassessment": "completed_locally_verified",
+    "B_backend_reliability": "completed_locally_verified",
+    "C_database_performance_integrity": "completed_locally_verified_with_explain_benchmarks",
+    "D_redis_queues_distributed": "completed_locally_verified_with_outage_drill",
+    "E_rust_windows_agent": "completed_locally_verified_linux_and_win_gnu",
+    "F_frontend_quality_security": "completed_locally_verified_with_tailwind_v4_build",
+    "G_deployment_infrastructure": "completed_static_audit_docker_blocked_externally",
+    "H_cicd_supply_chain": "completed_static_audit_and_turbo_fix_ci_not_run",
+    "I_observability_performance": "completed_local_50k_telemetry_100_ws_redis_drill",
+    "J_privacy_governance_runbooks": "completed_11_runbooks_authored"
+  },
+  "finalVerifiedCounts": {
+    "verifiedAtUtc": "2026-12-25T16:11:53Z",
+    "backendUnit": { "passed": 93, "failed": 0, "files": 14 },
+    "backendIntegration": { "passed": 23, "failed": 0, "files": 3 },
+    "backendE2E": { "passed": 85, "failed": 0, "files": 10 },
+    "frontendRuntime": { "passed": 18, "failed": 0 },
+    "rustWorkspace": { "passed": 130, "failed": 0, "ignored": 1 },
+    "aggregateAutomatedTests": { "passed": 349, "failed": 0, "ignored": 1 },
+    "migrationsApplied": 13,
+    "exposedTelemetryPartitions": 0,
+    "prodDependencyAudit": { "critical": 0, "high": 0, "moderate": 3, "low": 0 },
+    "postgresVersionLocal": "18.6",
+    "redisVersionLocal": "8.0.6",
+    "nodeVersion": "v22.24.0",
+    "pnpmVersion": "9.15.9",
+    "rustClippyLinux": "PASS",
+    "rustClippyWindowsGnu": "PASS",
+    "rustFmtCheck": "PASS",
+    "backendFormatCheck": "PASS",
+    "workspaceTypecheck": "PASS (6/6)",
+    "workspaceLint": "PASS (6/6)",
+    "workspaceBuild": "PASS (turbo + backend + frontend)"
+  },
+  "localBenchmarks": {
+    "telemetryEventsPersisted": "50000/50000",
+    "telemetryThroughputEventsPerSec": 36648,
+    "telemetryBatchP50Ms": 64.39,
+    "telemetryBatchP95Ms": 79.86,
+    "telemetryBatchP99Ms": 124.4,
+    "telemetryLeakedQueryTokens": 0,
+    "telemetryCrossTenantLeaks": 0,
+    "concurrentWsAgentsAcked": "100/100",
+    "wsC2DeliveryLatencyMs": 23.31,
+    "wsLiveRevocationsClosed4403": "10/10",
+    "redisOutageFailClosedHttpStatus": 503,
+    "redisAofRecoveryMs": 1604.7,
+    "compiledServerSigtermExitCode": 0,
+    "compiledServerSigtermDurationMs": 54
+  },
+  "externalQualificationGates": {
+    "blocked": 7,
+    "notRun": 2,
+    "passed": 0,
+    "gates": {
+      "EXT-01_docker_prod_and_compose": "BLOCKED",
+      "EXT-02_postgres17_redis7_ci": "BLOCKED",
+      "EXT-03_github_actions_7_job_ci": "NOT_RUN",
+      "EXT-04_native_windows_msvc_scm_runtime": "BLOCKED",
+      "EXT-05_wix_msi_build_install_upgrade": "BLOCKED",
+      "EXT-06_authenticode_and_offline_ed25519_signing": "BLOCKED",
+      "EXT-07_external_email_provider_delivery": "BLOCKED",
+      "EXT-08_multinode_staging_load_soak": "NOT_RUN",
+      "EXT-09_offhost_postgres_pitr_restore": "BLOCKED"
+    }
+  },
+  "gitSafety": {
+    "commitsCreated": 0,
+    "stagedFiles": 0,
+    "preservedPreExistingEntries": 18,
+    "licenseUntouched": true,
+    "migrations1To12Untouched": true,
+    "gitDiffCheckClean": true
+  }
+}

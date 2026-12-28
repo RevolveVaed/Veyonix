@@ -1,0 +1,33 @@
+# Veyonix Agent — Default Configuration
+# Override via a user config file or VEYONIX_* environment variables
+# (e.g. VEYONIX_SERVER__BASE_URL, VEYONIX_SERVER__WS_URL, VEYONIX_STORAGE__DATA_DIR).
+
+[server]
+base_url       = "http://127.0.0.1:3000"
+ws_url         = "ws://127.0.0.1:3000/ws/v1/agent"
+tls_verify     = true
+
+[logging]
+level            = "info"
+log_dir          = ""
+max_file_size_mb = 100
+json_output      = false
+
+[enrollment]
+token       = ""
+max_retries = 5
+
+[heartbeat]
+interval_secs = 30
+
+[policy]
+sync_interval_secs  = 300
+max_versions_cached = 5
+
+[telemetry]
+flush_interval_secs   = 60
+max_queue_size        = 10000
+collect_interval_secs = 10
+
+[storage]
+data_dir = ""

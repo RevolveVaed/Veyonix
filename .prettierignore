@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+.turbo/
+coverage/
+prisma/migrations/
+apps/backend/src/generated/
+**/src/generated/
+pnpm-lock.yaml
