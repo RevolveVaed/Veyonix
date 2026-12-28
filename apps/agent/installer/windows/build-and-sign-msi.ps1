@@ -45,7 +45,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 # Fail closed unless exactly ONE signing mode is unambiguously selected (DEF-028)
-$selectedModes = @($BuildUnsigned.IsPresent, $SignWithTestCert.IsPresent, $RequireSigning.IsPresent) | Where-Object { $_ }
+$selectedModes = @(@($BuildUnsigned.IsPresent, $SignWithTestCert.IsPresent, $RequireSigning.IsPresent) | Where-Object { $_ })
 if ($selectedModes.Count -ne 1) {
   throw "INVALID_ARGS: Specify exactly ONE of -BuildUnsigned (unsigned dev/CI artifact), -SignWithTestCert (non-production self-signed test artifact), or -RequireSigning (production CA-chained Authenticode signing)."
 }

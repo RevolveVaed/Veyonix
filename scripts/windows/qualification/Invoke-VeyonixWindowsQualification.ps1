@@ -177,8 +177,8 @@ $svcStillExists = $null -ne (Get-Service -Name $ServiceName -ErrorAction Silentl
 $q22Pass = (-not $exeStillExists) -and (-not $svcStillExists)
 Record-Check "Q22" "Clean uninstall & leftover-file/service inspection" $q22Pass "binaryPresent=$exeStillExists; servicePresent=$svcStillExists; programDataPresent=$(Test-Path -LiteralPath $ProgramDataDir)"
 
-$passedCount = ($checks | Where-Object { $_.passed }).Count
-$failedCount = ($checks | Where-Object { -not $_.passed }).Count
+$passedCount = @($checks | Where-Object { $_.passed }).Count
+$failedCount = @($checks | Where-Object { -not $_.passed }).Count
 
 $report = [ordered]@{
   schemaVersion         = "1.0.0"

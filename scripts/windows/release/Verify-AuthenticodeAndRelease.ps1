@@ -157,7 +157,7 @@ if (-not [string]::IsNullOrWhiteSpace($InstalledBinaryPath) -and $null -ne $exeC
   }
 }
 
-$allPassed = (($results | Where-Object { -not $_.passed }).Count -eq 0) -and $manifestCheck.passed -and $installedCheck.passed
+$allPassed = (@($results | Where-Object { -not $_.passed }).Count -eq 0) -and $manifestCheck.passed -and $installedCheck.passed
 $report = [ordered]@{
   schemaVersion         = "1.0.0"
   mission               = "VEYONIX-T0M.10"

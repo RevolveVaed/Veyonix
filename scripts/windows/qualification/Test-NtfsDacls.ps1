@@ -200,6 +200,6 @@ if ($TestReparsePointRejection) {
 }
 
 $checks | ConvertTo-Json -Depth 6
-if (($checks | Where-Object { -not $_.passed }).Count -gt 0) {
+if (@($checks | Where-Object { -not $_.passed }).Count -gt 0) {
   exit 1
 }

@@ -162,6 +162,6 @@ allow_test_keys = false
 }
 
 $results | ConvertTo-Json -Depth 6
-if (($results | Where-Object { -not $_.passed }).Count -gt 0) {
+if (@($results | Where-Object { -not $_.passed }).Count -gt 0) {
   exit 1
 }
