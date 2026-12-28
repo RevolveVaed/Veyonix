@@ -47,6 +47,11 @@ jobs:
         env:
           DATABASE_URL: 'postgresql://placeholder:placeholder@localhost:5432/placeholder'
 
+      - name: Build shared workspace packages
+        run: |
+          pnpm --filter=@veyonix/shared-types build
+          pnpm --filter=@veyonix/shared-config build
+
       - name: Type check
         run: pnpm typecheck
 
@@ -255,6 +260,8 @@ jobs:
           JWT_ACCESS_SECRET: 'test-access-secret-at-least-32-characters-long'
           JWT_REFRESH_SECRET: 'test-refresh-secret-at-least-32-characters-long'
           JWT_AGENT_SECRET: 'test-agent-secret-at-least-32-characters-long'
+          POLICY_SIGNING_KEY_ID: 'policy-signing-test-v1'
+          POLICY_SIGNING_PRIVATE_KEY_HEX: '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'
           METRICS_TOKEN: 'ci-metrics-token-0123456789'
 
       - name: Stop hardened Redis container

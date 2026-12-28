@@ -2549,7 +2549,9 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "hex",
  "rand 0.8.7",
+ "ring",
  "serde",
  "serde_json",
  "sysinfo",
@@ -2742,12 +2744,14 @@ dependencies = [
  "chrono",
  "hex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "veyonix-crypto",
 ]
 
 [[package]]

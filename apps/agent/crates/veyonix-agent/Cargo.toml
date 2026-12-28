@@ -46,3 +46,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+
+[dev-dependencies]
+ring.workspace = true
+hex.workspace = true

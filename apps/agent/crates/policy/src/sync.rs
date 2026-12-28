@@ -1,4 +1,12 @@
-use crate::{error::PolicyError, store::PolicyStore};
+use crate::{
+    envelope::{
+        reject_duplicate_json_keys, verify_signed_policy_envelope_json, PolicyAudience,
+        PolicyReplayState, PolicySecurityEvent, PolicyTrustStore, SignedPolicyEnvelope,
+        VerificationMode,
+    },
+    error::PolicyError,
+    store::PolicyStore,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -12,27 +20,44 @@ const MAX_POLICY_BODY_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug)]
 pub enum PolicyFetchResult {
     UpToDate,
-    Fetched(serde_json::Value),
+    /// Exact raw JSON string of the `SignedPolicyEnvelope` extracted from the response.
+    Fetched {
+        raw_envelope_json: String,
+    },
     Error(PolicyError),
 }
 
-/// Outcome of a single policy synchronisation attempt.
+/// Outcome of a single authenticated policy synchronisation attempt.
 #[derive(Debug)]
 pub enum PolicySyncOutcome {
-    /// The server confirmed the agent is already running the latest policy.
+    /// The server or replay floor confirmed the agent is already running the latest policy.
     UpToDate,
-    /// A new policy was fetched and applied successfully.
-    Updated { new_hash: String },
-    /// The sync attempt failed.
+    /// A newly verified signed policy (or authorized rollback) was applied successfully.
+    Updated {
+        new_hash: String,
+        policy_version: u64,
+        sequence: u64,
+        key_id: String,
+        raw_envelope_json: String,
+        replay_state: PolicyReplayState,
+        is_authorized_rollback: bool,
+    },
+    /// The sync or verification attempt failed (last-known-good policy preserved).
     Error(PolicyError),
 }
 
-/// Synchronises the agent's policy against the Veyonix cloud API.
+/// Synchronises and cryptographically verifies the agent's policy against the Veyonix API.
 ///
-/// Uses conditional GET (`If-None-Match`) with a persistent TLS-configured
-/// `reqwest::Client` and bounded timeouts/body sizes (T0K-RUST-005).
+/// Enforces `VEYONIX-POLICY-ENVELOPE-V1` end-to-end:
+/// - Rejects unsigned responses fail-closed.
+/// - Verifies signature, pinned trust store, revocation, domain, audience, payload hash,
+///   replay floor, and authorized rollback semantics BEFORE touching `PolicyStore`.
+/// - Never mutates `current_hash`, `replay_state`, or `PolicyStore` on verification failure.
 pub struct PolicySyncer {
     device_id: String,
+    organization_id: String,
+    trust_store: PolicyTrustStore,
+    replay_state: Option<PolicyReplayState>,
     current_hash: Option<String>,
     api_base_url: String,
     token: Arc<RwLock<Option<String>>>,
@@ -43,18 +68,29 @@ impl PolicySyncer {
     /// Creates a new [`PolicySyncer`] with strict TLS verification enabled.
     pub fn new(
         device_id: impl Into<String>,
+        organization_id: impl Into<String>,
         api_base_url: impl Into<String>,
         token: Arc<RwLock<Option<String>>>,
+        trust_store: PolicyTrustStore,
     ) -> Self {
-        Self::new_with_tls(device_id, api_base_url, token, true)
+        Self::new_with_tls(
+            device_id,
+            organization_id,
+            api_base_url,
+            token,
+            true,
+            trust_store,
+        )
     }
 
     /// Creates a new [`PolicySyncer`] honoring `tls_verify` with explicit timeouts.
     pub fn new_with_tls(
         device_id: impl Into<String>,
+        organization_id: impl Into<String>,
         api_base_url: impl Into<String>,
         token: Arc<RwLock<Option<String>>>,
         tls_verify: bool,
+        trust_store: PolicyTrustStore,
     ) -> Self {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
@@ -66,6 +102,9 @@ impl PolicySyncer {
 
         Self {
             device_id: device_id.into(),
+            organization_id: organization_id.into(),
+            trust_store,
+            replay_state: None,
             current_hash: None,
             api_base_url: api_base_url.into().trim_end_matches('/').to_string(),
             token,
@@ -74,6 +113,7 @@ impl PolicySyncer {
     }
 
     /// Performs ONLY the HTTP fetch (without holding any `PolicyStore` lock — T0K-RUST-005).
+    /// Requires a signed `data.envelope` object; unsigned responses are rejected fail-closed.
     pub async fn fetch_latest(&self) -> Result<PolicyFetchResult, PolicyError> {
         let url = format!("{}/api/v1/agent/policy", self.api_base_url);
 
@@ -129,33 +169,52 @@ impl PolicySyncer {
                         bytes.len()
                     ))));
                 }
-                let raw_body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-                    PolicyError::SyncFailed(format!("failed to parse policy response body: {e}"))
+                let raw_text = std::str::from_utf8(&bytes).map_err(|e| {
+                    PolicyError::InvalidEnvelope(format!("policy response is not valid UTF-8: {e}"))
                 })?;
 
-                // Unwrap canonical `{ success: true, data: { version, modules } }` envelope if present
-                let normalized = if let Some(data) = raw_body.get("data") {
-                    if data.get("modules").is_some() {
-                        serde_json::json!({
-                            "version": data.get("version").cloned().unwrap_or(serde_json::json!(0)),
-                            "configuration": data.get("modules").cloned().unwrap_or(serde_json::json!({}))
-                        })
-                    } else {
-                        data.clone()
-                    }
-                } else {
-                    raw_body
-                };
-                Ok(PolicyFetchResult::Fetched(normalized))
+                // Scan raw wire JSON for duplicate keys BEFORE serde parsing
+                reject_duplicate_json_keys(raw_text)?;
+
+                let raw_body: serde_json::Value = serde_json::from_str(raw_text).map_err(|e| {
+                    PolicyError::InvalidEnvelope(format!(
+                        "failed to parse policy response body: {e}"
+                    ))
+                })?;
+
+                // Require explicit signed envelope (`data.envelope`) — NEVER fall back to unsigned `modules`
+                let envelope_val = raw_body
+                    .get("data")
+                    .and_then(|d| d.get("envelope"))
+                    .ok_or_else(|| {
+                        PolicyError::InvalidEnvelope(
+                            "missing required signed policy envelope ('data.envelope'); unsigned policy delivery rejected"
+                                .to_string(),
+                        )
+                    })?;
+
+                // Validate exact envelope shape (deny_unknown_fields) while preserving exact payload string
+                let envelope: SignedPolicyEnvelope = serde_json::from_value(envelope_val.clone())
+                    .map_err(|e| {
+                    PolicyError::InvalidEnvelope(format!(
+                        "invalid signed policy envelope shape: {e}"
+                    ))
+                })?;
+                let raw_envelope_json = serde_json::to_string(&envelope)?;
+
+                Ok(PolicyFetchResult::Fetched { raw_envelope_json })
+            }
+            503 => {
+                warn!("policy signing service reported HTTP 503 Unavailable — preserving last-known-good policy");
+                Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(
+                    "policy signing service unavailable (HTTP 503)".to_string(),
+                )))
             }
             status => {
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "<unreadable>".to_string());
+                let body_len = response.text().await.map(|b| b.len()).unwrap_or(0);
                 warn!(
                     status = status,
-                    body_len = body.len(),
+                    body_len = body_len,
                     "unexpected response from policy API"
                 );
                 Ok(PolicyFetchResult::Error(PolicyError::SyncFailed(format!(
@@ -165,22 +224,82 @@ impl PolicySyncer {
         }
     }
 
-    /// Applies an already-fetched normalized policy JSON into `store` under a brief lock.
+    /// Cryptographically verifies a fetched signed envelope and applies it to `store` ONLY
+    /// if all 9 verification gates pass. Failed verification NEVER mutates `store`,
+    /// `self.current_hash`, or `self.replay_state`.
     pub fn apply_fetched(
         &mut self,
-        normalized: serde_json::Value,
+        raw_envelope_json: String,
         store: &mut PolicyStore,
     ) -> Result<PolicySyncOutcome, PolicyError> {
-        let (_policy, new_hash) = store.load_from_json(normalized).map_err(|e| {
-            PolicyError::SyncFailed(format!("failed to load policy into store: {e}"))
-        })?;
+        let audience = PolicyAudience {
+            expected_organization_id: &self.organization_id,
+            expected_device_id: &self.device_id,
+        };
 
-        info!(new_hash = %new_hash, "policy updated successfully");
+        let verified = match verify_signed_policy_envelope_json(
+            &raw_envelope_json,
+            &self.trust_store,
+            &audience,
+            self.replay_state.as_ref(),
+            VerificationMode::LiveSync,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let sec_event = PolicySecurityEvent::from_error(
+                    "live_sync",
+                    &err,
+                    self.current_hash.as_deref(),
+                );
+                warn!(
+                    event_code = %sec_event.event_code,
+                    phase = %sec_event.phase,
+                    preserved_policy_hash = ?sec_event.preserved_policy_hash,
+                    detail = %sec_event.detail,
+                    "Rejected policy envelope — preserving last-known-good policy"
+                );
+                return Err(err);
+            }
+        };
+
+        if verified.is_idempotent_redelivery {
+            debug!(
+                sequence = verified.payload.sequence,
+                policy_hash = %verified.payload.policy_hash,
+                "signed policy envelope already active (idempotent redelivery)"
+            );
+            return Ok(PolicySyncOutcome::UpToDate);
+        }
+
+        let (_policy, new_hash) =
+            store.load_verified_envelope(&verified, raw_envelope_json.clone())?;
+        let next_state = verified.next_replay_state();
+
+        info!(
+            new_hash = %new_hash,
+            policy_version = verified.payload.policy_version,
+            sequence = verified.payload.sequence,
+            key_id = %verified.key_id,
+            authorized_rollback = verified.is_authorized_rollback,
+            "verified signed policy applied successfully"
+        );
+
         self.current_hash = Some(new_hash.clone());
-        Ok(PolicySyncOutcome::Updated { new_hash })
+        self.replay_state = Some(next_state.clone());
+
+        Ok(PolicySyncOutcome::Updated {
+            new_hash,
+            policy_version: verified.payload.policy_version,
+            sequence: verified.payload.sequence,
+            key_id: verified.key_id,
+            raw_envelope_json,
+            replay_state: next_state,
+            is_authorized_rollback: verified.is_authorized_rollback,
+        })
     }
 
-    /// Performs a conditional GET against `/api/v1/agent/policy` and updates `store`.
+    /// Performs a conditional GET against `/api/v1/agent/policy`, verifies the signed
+    /// envelope, and updates `store` ONLY on full cryptographic verification.
     pub async fn check_and_sync(
         &mut self,
         store: &mut PolicyStore,
@@ -188,18 +307,37 @@ impl PolicySyncer {
         match self.fetch_latest().await? {
             PolicyFetchResult::UpToDate => Ok(PolicySyncOutcome::UpToDate),
             PolicyFetchResult::Error(e) => Ok(PolicySyncOutcome::Error(e)),
-            PolicyFetchResult::Fetched(normalized) => self.apply_fetched(normalized, store),
+            PolicyFetchResult::Fetched { raw_envelope_json } => {
+                match self.apply_fetched(raw_envelope_json, store) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(e) => Ok(PolicySyncOutcome::Error(e)),
+                }
+            }
         }
     }
 
-    /// Returns the hash of the most recently synced policy, if any.
+    /// Returns the hash of the most recently verified policy, if any.
     pub fn current_hash(&self) -> Option<&str> {
         self.current_hash.as_deref()
     }
 
-    /// Overrides the internal hash – useful for initialising the syncer with
-    /// an already-known policy hash loaded from persistent storage.
+    /// Overrides the internal hash — used when restoring a verified cached policy at boot.
     pub fn set_current_hash(&mut self, hash: impl Into<String>) {
         self.current_hash = Some(hash.into());
+    }
+
+    /// Returns the current monotonic replay state, if initialized.
+    pub fn replay_state(&self) -> Option<&PolicyReplayState> {
+        self.replay_state.as_ref()
+    }
+
+    /// Restores the verified monotonic replay state loaded from encrypted boot storage.
+    pub fn set_replay_state(&mut self, state: PolicyReplayState) {
+        self.replay_state = Some(state);
+    }
+
+    /// Mutable handle to the pinned policy trust store (e.g. for explicit key rotation).
+    pub fn trust_store_mut(&mut self) -> &mut PolicyTrustStore {
+        &mut self.trust_store
     }
 }

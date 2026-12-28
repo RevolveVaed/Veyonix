@@ -7,6 +7,7 @@
 //! 2. User-supplied config file (TOML).
 //! 3. Environment variables with the `VEYONIX_` prefix.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use config::{Config, ConfigError as RawConfigError, Environment, File};
@@ -93,7 +94,10 @@ pub struct HeartbeatConfig {
     pub interval_secs: u64,
 }
 
-/// Policy synchronisation settings.
+/// Policy synchronisation and cryptographic verification settings (VEYONIX-T0M.8).
+///
+/// Policy-signing verification keys are strictly separated from release-signing keys
+/// and device identity keys. An empty `trusted_keys` map fails CLOSED.
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -103,6 +107,12 @@ pub struct PolicyConfig {
     /// Maximum number of policy versions kept in the on-disk cache.
     #[validate(range(min = 1, max = 100))]
     pub max_versions_cached: u32,
+    /// Pinned Ed25519 policy-signing public keys (`key_id -> 64-char hex`).
+    #[serde(default)]
+    pub trusted_keys: HashMap<String, String>,
+    /// Explicitly revoked policy-signing key IDs (takes strict precedence over `trusted_keys`).
+    #[serde(default)]
+    pub revoked_key_ids: Vec<String>,
 }
 
 /// Telemetry / metrics collection settings.

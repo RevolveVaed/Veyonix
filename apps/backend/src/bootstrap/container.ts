@@ -70,6 +70,7 @@ import { PrismaPolicyRepository } from '@modules/policies/infrastructure/prisma/
 import { PrismaPolicyAssignmentRepository } from '@modules/policies/infrastructure/prisma/PrismaPolicyAssignmentRepository';
 import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
+import { PolicySigningService } from '@modules/policies/infrastructure/crypto/PolicySigningService';
 import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
 
@@ -211,8 +212,37 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     adminDevicesController: asClass(AdminDevicesController).singleton(),
     requireDeviceAuth: asFunction(createRequireDeviceAuth).singleton(),
 
-    // ── Policies: Compiler, Repositories, Cache & Controllers ──────────
+    // ── Policies: Compiler, Signer, Repositories, Cache & Controllers ──
     policyCompilerService: asClass(PolicyCompilerService).singleton(),
+    policySigningService: asFunction((dependencies: { env: typeof env }) => {
+      const revokedKeyIds = dependencies.env.POLICY_SIGNING_REVOKED_KEY_IDS
+        ? dependencies.env.POLICY_SIGNING_REVOKED_KEY_IDS.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      const service = new PolicySigningService({
+        keyId: dependencies.env.POLICY_SIGNING_KEY_ID,
+        privateKeyHex: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_HEX,
+        privateKeyPem: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_PEM,
+        privateKeyFile: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_FILE,
+        revokedKeyIds,
+        allowTestKeys:
+          dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
+      });
+      const meta = service.getPublicMetadata();
+      if (meta.available) {
+        app.log.info(
+          { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint },
+          'Policy signing service initialized (Ed25519 VEYONIX-POLICY-ENVELOPE-V1)',
+        );
+      } else {
+        app.log.warn(
+          { available: false },
+          'Policy signing service unavailable — agent policy delivery endpoints will fail closed (HTTP 503)',
+        );
+      }
+      return service;
+    }).singleton(),
     policyRepository: asClass(PrismaPolicyRepository).classic().singleton(),
     policyAssignmentRepository: asClass(PrismaPolicyAssignmentRepository).classic().singleton(),
     compiledPolicyRepository: asClass(PrismaCompiledPolicyRepository).classic().singleton(),

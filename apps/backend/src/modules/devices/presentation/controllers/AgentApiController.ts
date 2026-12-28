@@ -28,6 +28,11 @@ import type { RedisSessionCache } from '../../../identity/infrastructure/service
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import type { PrismaCompiledPolicyRepository } from '../../../policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
 import type { RedisPolicyCache } from '../../../policies/infrastructure/redis/RedisPolicyCache';
+import {
+  PolicySigningUnavailableError,
+  type PolicySigningService,
+} from '../../../policies/infrastructure/crypto/PolicySigningService';
+import { computePolicyConfigurationHash } from '../../../policies/infrastructure/crypto/PolicyEnvelopeCrypto';
 import { veyonixMetrics } from '../../../metrics/metrics.registry';
 import {
   DeviceSuspendedError,
@@ -191,6 +196,7 @@ export interface AgentApiControllerDeps {
   auditLogger: IAuditLogger;
   compiledPolicyRepository: PrismaCompiledPolicyRepository;
   redisPolicyCache: RedisPolicyCache;
+  policySigningService: PolicySigningService;
 }
 
 export class AgentApiController {
@@ -489,7 +495,8 @@ export class AgentApiController {
   }
 
   /**
-   * GET /api/v1/agent/policy — Conditional ETag / If-None-Match compiled policy fetch.
+   * GET /api/v1/agent/policy — Signed policy envelope delivery (VEYONIX-POLICY-ENVELOPE-V1)
+   * with conditional ETag / If-None-Match caching. Fails closed (503) if signing is unavailable.
    */
   async getPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     if (!request.device) {
@@ -500,9 +507,16 @@ export class AgentApiController {
       return;
     }
 
+    // Fail closed immediately when policy signing key is unavailable — never fall back to unsigned
+    if (!this.deps.policySigningService.isAvailable()) {
+      throw new PolicySigningUnavailableError();
+    }
+
     const device = request.device;
     const deviceId = device.id;
-    let compiled = await this.deps.redisPolicyCache.getCompiledPolicy(deviceId).catch(() => null);
+    let compiled = await this.deps.redisPolicyCache
+      .getCompiledPolicy(deviceId, device.organizationId)
+      .catch(() => null);
     if (!compiled) {
       compiled = await withDeviceContext(
         this.deps.prisma,
@@ -520,24 +534,54 @@ export class AgentApiController {
       }
     }
 
-    const hash = compiled?.policyHash ?? 'empty';
+    // Defense-in-depth cross-organization isolation check before signing
+    if (compiled && compiled.organizationId && compiled.organizationId !== device.organizationId) {
+      throw new AppError({
+        code: 'CROSS_TENANT_POLICY_MISMATCH',
+        message: 'Compiled policy does not belong to the authenticated device organization.',
+        statusCode: 403,
+      });
+    }
+
+    const configuration = (compiled?.configuration ?? {}) as Record<string, unknown>;
+    const hash = computePolicyConfigurationHash(configuration);
     const etag = `"${hash}"`;
     const ifNoneMatch = request.headers['if-none-match'];
-    if (ifNoneMatch === etag || ifNoneMatch === hash) {
+    const normalizedClientHash =
+      typeof ifNoneMatch === 'string'
+        ? ifNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '')
+        : null;
+    if (normalizedClientHash && normalizedClientHash === hash) {
+      void reply.header('ETag', etag);
       await reply.status(304).send();
       return;
     }
 
-    void reply.header('ETag', etag);
+    const version = compiled?.version ?? 0;
+    const compiledAtIso = compiled
+      ? new Date(compiled.compiledAt).toISOString()
+      : new Date().toISOString();
+    const policyId = compiled?.id ?? `empty:${deviceId}`;
+
+    const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
+      policyId,
+      policyVersion: version,
+      sequence: version,
+      organizationId: device.organizationId,
+      deviceId,
+      configuration,
+      compiledAt: compiledAtIso,
+    });
+
+    void reply.header('ETag', `"${policyHash}"`);
     await reply.status(200).send({
       success: true,
       data: {
-        version: compiled?.version ?? 0,
-        hash,
-        compiledAt: compiled
-          ? new Date(compiled.compiledAt).toISOString()
-          : new Date().toISOString(),
-        modules: (compiled?.configuration ?? {}) as Record<string, unknown>,
+        version,
+        hash: policyHash,
+        compiledAt: compiledAtIso,
+        modules: configuration,
+        envelope,
       },
     });
   }
