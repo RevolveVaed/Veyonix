@@ -33,24 +33,24 @@ The following distinctions are enforced programmatically by `scripts/windows/qua
 
 ## 3. Reusable Qualification Harness (`scripts/windows/qualification/`)
 
-| Script                                   | Purpose                                                                                                                                                                                                                                                                             | Coverage       |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| `Invoke-VeyonixWindowsQualification.ps1` | Master elevated, idempotent orchestrator emitting machine-readable JSON report (`veyonix-windows-qualification-report.json`, zero secrets) and strict OS classification                                                                                                             | `Q01`–`Q22`    |
-| `Test-NtfsDacls.ps1`                     | Validates non-user-writable `%ProgramFiles%\Veyonix\Agent`, protected `SYSTEM`+`Administrators` DACLs on `%ProgramData%\Veyonix`, `%ProgramData%\Veyonix\trust`, and `agent.toml` via both `icacls.exe` and `.NET Get-Acl` SDDL, plus symlink/NTFS reparse-point rejection          | `Q05`–`Q09`    |
-| `Test-TrustAndPolicyLifecycle.ps1`       | Runs live `veyonix-agent.exe` CLI fail-closed diagnostics, first-boot provisioning, silent-overwrite rejection, and compiled Windows lifecycle test filters (rotation, revocation, signed policy delivery, rollback, offline boot LKG, reconnection sync, invalid bundle rejection) | `Q12`–`Q21`    |
-| `README.md`                              | Manual VM operator runbook for clean Windows 10/11 VMs                                                                                                                                                                                                                              | Operator guide |
+| Script                                   | Purpose                                                                                                                                                                                                                                                                                                       | Coverage       |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `Invoke-VeyonixWindowsQualification.ps1` | Master elevated orchestrator enforcing `-AllowPreClean` opt-in safety (stops safely if pre-existing Veyonix install detected), validating MSI `UpgradeCode`, checking exact Q02 WiX downgrade log evidence (rejecting generic `1603`), and emitting zero-secret JSON report with strict OS classification     | `Q01`–`Q22`    |
+| `Test-NtfsDacls.ps1`                     | Validates non-user-writable `%ProgramFiles%\Veyonix\Agent`, protected `SYSTEM`+`Administrators` DACLs on `%ProgramData%\Veyonix`, `%ProgramData%\Veyonix\trust`, and `agent.toml` via `icacls.exe` + `.NET Get-Acl` SDDL, plus fail-closed live installed-binary file symlink & ancestor NTFS junction checks | `Q05`–`Q09`    |
+| `Test-TrustAndPolicyLifecycle.ps1`       | Exercises the **installed** `veyonix-agent.exe` binary directly (ZERO Rust/Cargo/Git repo required on clean Windows 10/11 VMs) using ephemeral non-RFC8032 Ed25519 fixtures (`qualify-ephemeral-fixture`) across Q12–Q21 with production `allow_test_keys = false`                                            | `Q12`–`Q21`    |
+| `README.md`                              | Standalone clean-VM operator runbook with prominent `-AllowPreClean` warning                                                                                                                                                                                                                                  | Operator guide |
 
 ### Complete 22-Check Matrix (`Q01`–`Q22`)
 
 - **Q01:** Clean MSI installation (`msiexec /i /qn`) + binary verification.
-- **Q02:** MSI upgrade (when `-UpgradeMsiPath` provided) or same-version downgrade guard (`AllowDowngrades="no"` / `AllowSameVersionUpgrades="no"`).
+- **Q02:** MSI upgrade (`-UpgradeMsiPath`), explicit lower-version downgrade rejection (`-DowngradeMsiPath`), or same-version stability check verifying exact WiX `DowngradeErrorMessage` / `WIX_DOWNGRADE_DETECTED` log evidence and unchanged installed `DisplayVersion` + service health (generic `1603` without exact downgrade evidence is rejected — `T0M11-REV-005`).
 - **Q03:** MSI repair (`msiexec /fa /qn`).
 - **Q04:** Clean MSI uninstall (`msiexec /x /qn`).
 - **Q05:** Installation directory (`%ProgramFiles%\Veyonix\Agent`) denies Write/Modify/FullControl to `Users`, `Everyone`, `Authenticated Users`, `Guests`, `Anonymous`.
 - **Q06:** `%ProgramData%\Veyonix\trust` protected DACL (`SYSTEM` + `Administrators` only).
 - **Q07:** `%ProgramData%\Veyonix\agent.toml` protected DACL (`SYSTEM` + `Administrators` only).
 - **Q08:** `%ProgramData%\Veyonix` root protected DACL verified via both `icacls.exe` and `Get-Acl`.
-- **Q09:** Symlink / NTFS reparse-point config file rejected fail-closed by `veyonix-agent.exe`.
+- **Q09:** Both file symlink (`mklink`) and ancestor NTFS directory junction (`mklink /J`) config paths rejected fail-closed by the installed `veyonix-agent.exe`; missing or invalid binary fails closed (`T0M11-REV-003`).
 - **Q10:** `VeyonixAgent` Windows Service identity verified as `LocalSystem` (`NT AUTHORITY\SYSTEM`).
 - **Q11:** Windows SCM Start -> Running -> Stop -> Stopped lifecycle verified cleanly.
 - **Q12–Q21:** Startup with valid trust material, startup with missing trust material, first-boot provisioning + silent-overwrite rejection, trust-bundle rotation, revocation processing, signed policy delivery, explicit rollback, offline LKG startup, reconnection sync, and invalid bundle rejection.

@@ -24,12 +24,13 @@ Veyonix build and verification tooling (`apps/agent/installer/windows/build-and-
 1. **Executable Signing:** `build-and-sign-msi.ps1 -RequireSigning` invokes Windows SDK `signtool.exe sign /fd SHA256 /tr <RFC3161_TSA> /td SHA256` against `veyonix-agent.exe` using a hardware-backed certificate (`/sha1 <thumbprint> /sm` for HSM/KSP/Azure Trusted Signing, or isolated ephemeral PFX only in secured signing enclaves).
 2. **MSI Packaging & Signing:** WiX v4 packages the signed `veyonix-agent.exe` into `veyonix-agent-<version>-x64.msi` and Authenticode-signs + RFC 3161 timestamps the MSI itself.
 3. **Decoupled Offline Ed25519 Manifest Signing:** `build-and-sign-msi.ps1` writes `unsigned-manifest-<version>.json`; an isolated offline release custodian signs it using `veyonix-release-signer sign` (strict separation of build vs release-signing duties).
-4. **Independent Verification (`scripts/windows/release/Verify-AuthenticodeAndRelease.ps1`):**
-   - Verifies both `veyonix-agent.exe` and `veyonix-agent-<version>-x64.msi` Authenticode signatures (`Get-AuthenticodeSignature` + `signtool verify /pa /v`).
+4. **Independent Verification (`scripts/windows/release/Verify-AuthenticodeAndRelease.ps1` — hardened in `T0M11-REV-004`):**
+   - Verifies both `veyonix-agent.exe` and `veyonix-agent-<version>-x64.msi` Authenticode signatures via `Get-AuthenticodeSignature` AND mandatory `signtool verify /pa /v` (production mode fails closed with `VERIFICATION_FAILED_SIGNTOOL_MISSING` if `signtool.exe` is unavailable; never silently downgrades to `Get-AuthenticodeSignature` alone).
    - Validates online X.509 certificate revocation & trust chain (`X509Chain.Build()`).
    - Verifies RFC 3161 trusted timestamp presence and signer subject.
    - Rejects self-signed certificates fail-closed unless `-AllowTestCertificate` is set (and even then sets `productionReady: false`).
-   - Verifies MSI SHA-256 matches `artifactSha256` inside the signed Ed25519 release manifest and verifies installed `veyonix-agent.exe` matches the signed release binary digest.
+   - Cryptographically verifies `-ManifestPath` via the real `veyonix-release-signer verify` CLI against `-TrustedReleaseKeysPath` (`VEYONIX-UPDATE-MANIFEST-V1` Ed25519 signature, key identity, non-revocation, anti-downgrade version, OS/arch/channel, thumbprint allowlist, and live MSI SHA-256) — unsigned JSON manifests and missing trust stores fail closed.
+   - Requires `-ExecutablePath` whenever `-InstalledBinaryPath` is provided and never marks unchecked comparisons as `passed = $true`.
 
 ---
 

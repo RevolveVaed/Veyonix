@@ -319,3 +319,5 @@ Documented transparently in `docs/engineering/release-readiness/T0M10_WINDOWS_PL
 
 **Final Mission Verdict:** **`PARTIALLY VERIFIED`**  
 **Release Classification:** **`NOT FOR PRODUCTION DEPLOYMENT`**
+
+> **T0M.11 Pre-Merge Security Remediation Update:** Six independent PR #4 review findings (`T0M11-REV-001` through `T0M11-REV-006`) were subsequently remediated and verified on this same PR #4 branch (`feat/release-readiness-qualification`). See `docs/engineering/release-readiness/T0M11_PR4_SECURITY_REMEDIATION_REPORT.md` for exact post-remediation commits, regression results, and hosted CI Run evidence. All external production gates (`G6`/`RG-09`, `G7`/`RG-11`, `G8`/`RG-13`, `G9`/`RG-02`, and workflow activation `RG-08`/`RG-15`) remain `PENDING` / `BLOCKED`.

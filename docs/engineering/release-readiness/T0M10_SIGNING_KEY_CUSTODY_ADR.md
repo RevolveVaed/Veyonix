@@ -49,6 +49,11 @@ Implemented in `apps/backend/src/modules/policies/infrastructure/crypto/SigningP
 - **`LocalEnvEd25519Provider` (`LOCAL_DEV_ENV`):**
   - Redacts all secrets from `toJSON()` and `util.inspect`, rejects RFC 8032 / test keys when `allowTestKeys === false`.
 
+### T0M11-REV-006 Audit Note: Health States & Active Async Runtime Delegation (`DEF-035`)
+
+- **Health-State Accuracy (Fixed in `T0M.11`):** `SigningProviderStatus` explicitly distinguishes `'UNINITIALIZED'` (before `initialize()` has fetched/pinned the external public key) from `'REVOKED'`, `'UNAVAILABLE'`, `'HEALTHY'`, and `'OFFLINE_ONLY'`. Verified across all five lifecycle transitions (including outage recovery) in `SigningProviderCustody.test.ts`.
+- **Active Runtime Delegation Boundary (`DEF-035` Prerequisite):** `PolicySigningService` and `TrustBundleSigningService` expose `getProviderHealth()` honestly (`providerKind: 'LOCAL_DEV_ENV'`, `hardwareBacked: false`), while their live `signPolicyEnvelope()` / `signBundle()` paths currently remain synchronous (`ActiveKeySlot`) inside PostgreSQL transaction boundaries. Refactoring those callers to invoke asynchronous `Ed25519SigningProvider.signRawMessage()` — ensuring external HSM/KMS network round-trips are safely bounded relative to `pg_advisory_xact_lock` transactions with zero local-key fallback — is tracked explicitly under **`DEF-035`** (Production HSM Qualification) when a live PKCS#11 v3.0+ HSM SDK is provisioned.
+
 ---
 
 ## 4. Production Root-Key Custody & Dual-Control Ceremony Procedure
