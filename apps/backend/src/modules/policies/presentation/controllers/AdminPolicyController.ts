@@ -31,7 +31,19 @@ import {
 } from '../../../organizations/domain/errors/OrganizationDomainError';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import type { HierarchicalAuthorizationService } from '../../../identity/application/services/HierarchicalAuthorizationService';
-import { canonicalJsonStringify } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
+import {
+  canonicalJsonStringify,
+  computePolicyConfigurationHash,
+} from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
+import {
+  PolicySigningUnavailableError,
+  type PolicySigningService,
+} from '../../infrastructure/crypto/PolicySigningService';
+import type {
+  CompiledPolicyRollbackMetadata,
+  PolicyRollbackAuthorization,
+  SignedPolicyEnvelope,
+} from '@veyonix/shared-types';
 
 const MAX_SYNC_RECOMPILE_DEVICES = 100;
 
@@ -55,6 +67,19 @@ const UpdatePolicyBodySchema = z.object({
 const CreatePolicyVersionBodySchema = z.object({
   configuration: z.record(z.string(), z.unknown()),
 });
+
+const RollbackPolicyBodySchema = z
+  .object({
+    targetVersionNumber: z.coerce.number().int().positive().optional(),
+    targetVersionId: z.string().uuid().optional(),
+    reason: z.string().trim().min(3, 'Rollback reason must be at least 3 characters.').max(1000),
+    idempotencyKey: z.string().trim().min(8).max(128).optional(),
+    // Accepted solely so forged client organizationId values are explicitly rejected with 403.
+    organizationId: z.string().uuid().optional(),
+  })
+  .refine((data) => data.targetVersionNumber !== undefined || data.targetVersionId !== undefined, {
+    message: 'Either targetVersionNumber or targetVersionId must be provided.',
+  });
 
 const AssignPolicyBodySchema = z.object({
   targetType: z.enum(['TENANT', 'ORGANIZATION', 'SITE', 'GROUP', 'USER', 'DEVICE']),
@@ -85,6 +110,17 @@ function stableJsonStringify(value: unknown): string {
   return canonicalJsonStringify(value);
 }
 
+interface RecompileRollbackContext {
+  rollbackId: string;
+  policyId: string;
+  targetPolicyVersion: number;
+  previousPolicyVersion: number;
+  targetVersionId: string;
+  reason: string;
+  actorId: string;
+  rolledBackAt: string;
+}
+
 interface RecompileBatchResult {
   compiledPolicies: CompiledPolicy[];
   asyncDeviceIds: string[];
@@ -98,6 +134,7 @@ export interface AdminPolicyControllerDeps {
   compiledPolicyRepository: PrismaCompiledPolicyRepository;
   redisPolicyCache: RedisPolicyCache;
   policyCompilerService: PolicyCompilerService;
+  policySigningService?: PolicySigningService;
   deviceRepository: IDeviceRepository;
   membershipRepository: IMembershipRepository;
   auditLogger: IAuditLogger;
@@ -152,6 +189,7 @@ export class AdminPolicyController {
     organizationId: string,
     tenantId: string,
     extraTarget?: { targetType: PolicyTargetType; targetId: string },
+    rollbackContext?: RecompileRollbackContext,
   ): Promise<RecompileBatchResult> {
     const policyAssignments = await tx.policyAssignment.findMany({
       where: { policyId, organizationId },
@@ -304,11 +342,27 @@ export class AdminPolicyController {
 
       const previous = await this.deps.compiledPolicyRepository.findByDeviceId(dev.id);
       // T0K-DB-008: Skip inserting redundant identical compiled_policies rows when effective hash is unchanged
-      if (previous && previous.policyHash === policyHash) {
+      // (NEVER skip during an explicit administrative rollback so monotonic sequence & rollback provenance advance).
+      if (!rollbackContext && previous && previous.policyHash === policyHash) {
         compiledPolicies.push(previous);
         continue;
       }
-      const nextVersion = (previous?.version ?? 0) + 1;
+      const nextSequence = (previous?.version ?? 0) + 1;
+      const effectivePolicyVersion = rollbackContext
+        ? rollbackContext.targetPolicyVersion
+        : nextSequence;
+      const rollbackMetadata: CompiledPolicyRollbackMetadata | null = rollbackContext
+        ? {
+            rollbackId: rollbackContext.rollbackId,
+            policyId: rollbackContext.policyId,
+            targetPolicyVersion: rollbackContext.targetPolicyVersion,
+            previousPolicyVersion: rollbackContext.previousPolicyVersion,
+            targetVersionId: rollbackContext.targetVersionId,
+            reason: rollbackContext.reason,
+            actorId: rollbackContext.actorId,
+            rolledBackAt: rollbackContext.rolledBackAt,
+          }
+        : null;
 
       const saved = await this.deps.compiledPolicyRepository.create({
         deviceId: dev.id,
@@ -317,7 +371,11 @@ export class AdminPolicyController {
         policyHash,
         payloadSha256: policyHash,
         configuration: compiledConfig as Prisma.InputJsonValue,
-        version: nextVersion,
+        version: nextSequence,
+        effectivePolicyVersion,
+        rollbackMetadata: rollbackMetadata
+          ? (rollbackMetadata as unknown as Prisma.InputJsonValue)
+          : undefined,
       });
 
       compiledPolicies.push(saved);
@@ -846,6 +904,395 @@ export class AdminPolicyController {
 
     await this.publishPostCommitCache(orgId, cacheBatch);
     await reply.status(201).send({ success: true, data: version });
+  }
+
+  /**
+   * POST /api/v1/policies/:id/rollback (DEF-021)
+   *
+   * Performs a non-destructive, transactionally safe, audited administrative rollback
+   * to a historical policy version. Preserves monotonic anti-replay sequences, verifies
+   * Ed25519 signing BEFORE PostgreSQL commit (zero partial writes on signing failure),
+   * enforces idempotency keys, and records immutable rollback + audit entries.
+   */
+  async rollbackPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const orgId = this.requireOrgId(request);
+    const { id } = PolicyIdParamsSchema.parse(request.params);
+    const dto = RollbackPolicyBodySchema.parse(request.body);
+
+    if (dto.organizationId && dto.organizationId !== orgId) {
+      throw new InsufficientPermissionsError(
+        'Cannot roll back a policy using a forged or mismatched organizationId.',
+      );
+    }
+
+    const headerIdempotencyKey =
+      typeof request.headers['idempotency-key'] === 'string'
+        ? request.headers['idempotency-key'].trim()
+        : undefined;
+    if (
+      headerIdempotencyKey !== undefined &&
+      (headerIdempotencyKey.length < 8 || headerIdempotencyKey.length > 128)
+    ) {
+      throw new PolicyDomainError(
+        'VALIDATION_ERROR',
+        'Idempotency-Key header must be between 8 and 128 characters.',
+        422,
+      );
+    }
+    const idempotencyKey = dto.idempotencyKey ?? headerIdempotencyKey ?? null;
+
+    if (!this.deps.policySigningService || !this.deps.policySigningService.isAvailable()) {
+      throw new PolicySigningUnavailableError(
+        'Policy signing service is unavailable; administrative rollback aborted without state mutation.',
+      );
+    }
+    const signingService = this.deps.policySigningService;
+
+    const txResult = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
+      const existing = await tx.policy.findFirst({
+        where: { id, organizationId: orgId, deletedAt: null },
+        select: { id: true, name: true, organizationId: true, tenantId: true, status: true },
+      });
+      if (!existing) {
+        throw new PolicyNotFoundError(id);
+      }
+
+      const initialVersion = await tx.policyVersion.findFirst({
+        where: { policyId: existing.id },
+        orderBy: { versionNumber: 'asc' },
+        select: { createdBy: true },
+      });
+      await this.assertCanMutatePolicy(tx, request.user!.id, orgId, {
+        id: existing.id,
+        createdBy: initialVersion?.createdBy ?? null,
+      });
+
+      // Acquire the EXACT same advisory lock as createVersion() to prevent concurrent
+      // policy update vs rollback sequence/version races.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`policy-version:${existing.id}`}, 0))`;
+
+      // Resolve target historical policy version strictly inside this policy
+      const targetVersion = await tx.policyVersion.findFirst({
+        where: {
+          policyId: existing.id,
+          ...(dto.targetVersionId ? { id: dto.targetVersionId } : {}),
+          ...(dto.targetVersionNumber !== undefined
+            ? { versionNumber: dto.targetVersionNumber }
+            : {}),
+        },
+      });
+      if (!targetVersion) {
+        throw new PolicyDomainError(
+          'POLICY_VERSION_NOT_FOUND',
+          'Target policy version was not found for this policy.',
+          404,
+        );
+      }
+
+      const requestHash = crypto
+        .createHash('sha256')
+        .update(
+          canonicalJsonStringify({
+            policyId: existing.id,
+            targetVersionId: targetVersion.id,
+            targetVersionNumber: targetVersion.versionNumber,
+            reason: dto.reason,
+          }),
+        )
+        .digest('hex');
+
+      // Explicit idempotency replay / conflict check
+      if (idempotencyKey) {
+        const priorRollback = await tx.policyRollback.findUnique({
+          where: {
+            organizationId_idempotencyKey: {
+              organizationId: orgId,
+              idempotencyKey,
+            },
+          },
+        });
+        if (priorRollback) {
+          if (priorRollback.requestHash !== requestHash) {
+            throw new PolicyDomainError(
+              'ROLLBACK_IDEMPOTENCY_CONFLICT',
+              'Idempotency key was already used for a different rollback target or reason.',
+              409,
+            );
+          }
+          return {
+            idempotentReplay: true as const,
+            rollbackRecord: priorRollback,
+            signedEnvelopes: [] as Array<{
+              deviceId: string;
+              sequence: number;
+              policyVersion: number;
+              policyHash: string;
+              envelope: SignedPolicyEnvelope;
+            }>,
+            cacheBatch: { compiledPolicies: [], asyncDeviceIds: [], policyId: existing.id },
+          };
+        }
+      }
+
+      const latestVersion = await tx.policyVersion.findFirst({
+        where: { policyId: existing.id },
+        orderBy: { versionNumber: 'desc' },
+      });
+      if (!latestVersion) {
+        throw new PolicyDomainError(
+          'POLICY_VERSION_NOT_FOUND',
+          'Policy has no existing version history to roll back from.',
+          404,
+        );
+      }
+
+      if (targetVersion.versionNumber >= latestVersion.versionNumber) {
+        throw new PolicyDomainError(
+          'INVALID_ROLLBACK_TARGET',
+          `Rollback target version (${targetVersion.versionNumber}) must be strictly older than current version (${latestVersion.versionNumber}).`,
+          400,
+        );
+      }
+
+      const resultingVersionNumber = latestVersion.versionNumber + 1;
+      const rollbackId = crypto.randomUUID();
+      const rolledBackAt = new Date().toISOString();
+
+      // Non-destructive rollback: append a new PolicyVersion copying the historical configuration
+      const resultingVersion = await tx.policyVersion.create({
+        data: {
+          policyId: existing.id,
+          versionNumber: resultingVersionNumber,
+          configuration: targetVersion.configuration as Prisma.InputJsonValue,
+          createdBy: request.user!.id,
+          isRollback: true,
+          rollbackFromVersionNumber: latestVersion.versionNumber,
+          rollbackTargetVersionNumber: targetVersion.versionNumber,
+          rollbackTargetVersionId: targetVersion.id,
+          rollbackReason: dto.reason,
+        },
+      });
+
+      await tx.policy.update({
+        where: { id: existing.id },
+        data: { updatedAt: new Date() },
+      });
+
+      const batch = await this.recompilePolicyTargetsInTx(
+        tx,
+        existing.id,
+        orgId,
+        rlsCtx.tenantId,
+        undefined,
+        {
+          rollbackId,
+          policyId: existing.id,
+          targetPolicyVersion: targetVersion.versionNumber,
+          previousPolicyVersion: latestVersion.versionNumber,
+          targetVersionId: targetVersion.id,
+          reason: dto.reason,
+          actorId: request.user!.id,
+          rolledBackAt,
+        },
+      );
+
+      // Pre-commit cryptographic signing gate (DEF-021):
+      // Sign all resulting compiled policies (or an org-scoped verification envelope when
+      // 0 devices are currently assigned) INSIDE the transaction so any signing failure
+      // aborts the entire PostgreSQL transaction with zero partial state changes.
+      const signedEnvelopes: Array<{
+        deviceId: string;
+        sequence: number;
+        policyVersion: number;
+        policyHash: string;
+        envelope: SignedPolicyEnvelope;
+      }> = [];
+      let envelopeKeyId: string | null = null;
+
+      const rollbackAuth: PolicyRollbackAuthorization = {
+        targetPolicyVersion: targetVersion.versionNumber,
+        reason: dto.reason,
+      };
+
+      if (batch.compiledPolicies.length > 0) {
+        for (const compiled of batch.compiledPolicies) {
+          const configObj = (compiled.configuration ?? {}) as Record<string, unknown>;
+          const compiledAtIso =
+            compiled.compiledAt instanceof Date
+              ? compiled.compiledAt.toISOString()
+              : new Date(compiled.compiledAt).toISOString();
+          const signed = signingService.signDevicePolicy({
+            policyId: compiled.id,
+            policyVersion: compiled.effectivePolicyVersion ?? targetVersion.versionNumber,
+            sequence: compiled.version,
+            organizationId: orgId,
+            deviceId: compiled.deviceId,
+            configuration: configObj,
+            compiledAt: compiledAtIso,
+            rollback: rollbackAuth,
+          });
+          envelopeKeyId = signed.envelope.keyId;
+          signedEnvelopes.push({
+            deviceId: compiled.deviceId,
+            sequence: compiled.version,
+            policyVersion: compiled.effectivePolicyVersion ?? targetVersion.versionNumber,
+            policyHash: signed.policyHash,
+            envelope: signed.envelope,
+          });
+        }
+      } else {
+        const targetConfig = (targetVersion.configuration ?? {}) as Record<string, unknown>;
+        const orgSigned = signingService.signOrganizationPolicy({
+          policyId: existing.id,
+          policyVersion: targetVersion.versionNumber,
+          sequence: resultingVersionNumber,
+          organizationId: orgId,
+          configuration: targetConfig,
+          compiledAt: rolledBackAt,
+          rollback: rollbackAuth,
+        });
+        envelopeKeyId = orgSigned.envelope.keyId;
+      }
+
+      if (!envelopeKeyId) {
+        throw new PolicySigningUnavailableError();
+      }
+
+      const maxCompiledSequence = batch.compiledPolicies.reduce(
+        (max, c) => Math.max(max, c.version),
+        resultingVersionNumber,
+      );
+      const affectedDeviceCount = batch.compiledPolicies.length + batch.asyncDeviceIds.length;
+
+      const rollbackRecord = await tx.policyRollback.create({
+        data: {
+          id: rollbackId,
+          tenantId: rlsCtx.tenantId,
+          organizationId: orgId,
+          policyId: existing.id,
+          actorId: request.user!.id,
+          previousVersionNumber: latestVersion.versionNumber,
+          targetVersionNumber: targetVersion.versionNumber,
+          targetVersionId: targetVersion.id,
+          resultingVersionNumber,
+          resultingVersionId: resultingVersion.id,
+          affectedDeviceCount,
+          maxCompiledSequence,
+          reason: dto.reason,
+          idempotencyKey,
+          requestHash,
+          envelopeKeyId,
+        },
+      });
+
+      const targetConfigHash = computePolicyConfigurationHash(
+        (targetVersion.configuration ?? {}) as Record<string, unknown>,
+      );
+
+      await this.deps.auditLogger.log({
+        action: 'POLICY_ROLLED_BACK',
+        actorId: request.user!.id,
+        targetId: existing.id,
+        organizationId: orgId,
+        source: 'WEB',
+        severity: 'WARNING',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: {
+          rollbackId: rollbackRecord.id,
+          policyId: existing.id,
+          previousVersionNumber: latestVersion.versionNumber,
+          targetVersionNumber: targetVersion.versionNumber,
+          targetVersionId: targetVersion.id,
+          resultingVersionNumber,
+          resultingVersionId: resultingVersion.id,
+          targetConfigurationSha256: targetConfigHash,
+          affectedDeviceCount,
+          maxCompiledSequence,
+          envelopeKeyId,
+          reason: dto.reason,
+        },
+      });
+
+      return {
+        idempotentReplay: false as const,
+        rollbackRecord,
+        signedEnvelopes,
+        cacheBatch: batch,
+      };
+    });
+
+    if (!txResult.idempotentReplay) {
+      await this.publishPostCommitCache(orgId, txResult.cacheBatch);
+    }
+
+    const rec = txResult.rollbackRecord;
+    await reply.status(txResult.idempotentReplay ? 200 : 201).send({
+      success: true,
+      data: {
+        rollbackId: rec.id,
+        idempotentReplay: txResult.idempotentReplay,
+        policyId: rec.policyId,
+        organizationId: rec.organizationId,
+        actorId: rec.actorId,
+        previousVersionNumber: rec.previousVersionNumber,
+        targetVersionNumber: rec.targetVersionNumber,
+        targetVersionId: rec.targetVersionId,
+        resultingVersionNumber: rec.resultingVersionNumber,
+        resultingVersionId: rec.resultingVersionId,
+        reason: rec.reason,
+        affectedDeviceCount: rec.affectedDeviceCount,
+        maxCompiledSequence: rec.maxCompiledSequence,
+        envelopeKeyId: rec.envelopeKeyId,
+        signedEnvelopes: txResult.signedEnvelopes,
+        createdAt: rec.createdAt.toISOString(),
+      },
+    });
+  }
+
+  /**
+   * GET /api/v1/policies/:id/rollbacks (DEF-021)
+   * Returns the immutable administrative rollback history for a policy in caller's org.
+   */
+  async listRollbacks(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const orgId = this.requireOrgId(request);
+    const { id } = PolicyIdParamsSchema.parse(request.params);
+
+    const rollbacks = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx) => {
+      const found = await this.deps.policyRepository.findByIdInOrganization(id, orgId);
+      if (!found) {
+        throw new PolicyNotFoundError(id);
+      }
+      const allowed = await this.filterReadablePolicies(tx, request.user!.id, orgId, [found]);
+      if (allowed.length === 0) {
+        throw new InsufficientPermissionsError(
+          'You do not have permission to view rollback history for this policy within your assigned scope.',
+        );
+      }
+      return tx.policyRollback.findMany({
+        where: { policyId: found.id, organizationId: orgId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      });
+    });
+
+    await reply.status(200).send({ success: true, data: rollbacks });
   }
 
   async assignPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {

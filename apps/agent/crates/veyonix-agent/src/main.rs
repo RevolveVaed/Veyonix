@@ -54,10 +54,54 @@ struct Cli {
 enum Commands {
     /// Start the agent daemon (foreground).
     Run(RunArgs),
+    /// Provision initial Trust Anchor material on first boot (DEF-025).
+    ProvisionTrust(ProvisionTrustArgs),
+    /// Out-of-band compromised Trust Anchor recovery requiring explicit confirmation (DEF-022/025).
+    RecoverTrust(RecoverTrustArgs),
     /// Install the agent as an OS service (not yet implemented).
     Install,
     /// Remove the agent OS service registration (not yet implemented).
     Uninstall,
+}
+
+/// Arguments for the `provision-trust` subcommand (DEF-025).
+#[derive(Debug, clap::Args)]
+pub struct ProvisionTrustArgs {
+    /// Path to the `VEYONIX-TRUST-PROVISIONING-V1` JSON artifact file.
+    #[arg(short, long, value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Optional path to agent configuration file.
+    #[arg(short, long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Optional expected organization UUID to enforce audience match.
+    #[arg(long, value_name = "ORG_ID")]
+    pub organization_id: Option<String>,
+}
+
+/// Arguments for the `recover-trust` out-of-band root recovery subcommand (DEF-022/025).
+#[derive(Debug, clap::Args)]
+pub struct RecoverTrustArgs {
+    /// Path to the replacement `VEYONIX-TRUST-PROVISIONING-V1` JSON artifact file.
+    #[arg(short, long, value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Mandatory incident/ticket reason recorded in local security event log.
+    #[arg(long, value_name = "REASON")]
+    pub reason: String,
+
+    /// Explicit operator confirmation to replace established Trust Anchors out-of-band.
+    #[arg(long)]
+    pub confirm_root_reset: bool,
+
+    /// Optional path to agent configuration file.
+    #[arg(short, long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Optional expected organization UUID to enforce audience match.
+    #[arg(long, value_name = "ORG_ID")]
+    pub organization_id: Option<String>,
 }
 
 /// Arguments for the `run` subcommand.
@@ -82,6 +126,8 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Run(args) => cmd_run(args),
+        Commands::ProvisionTrust(args) => cmd_provision_trust(args),
+        Commands::RecoverTrust(args) => cmd_recover_trust(args),
         Commands::Install => cmd_install(),
         Commands::Uninstall => cmd_uninstall(),
     }
@@ -314,6 +360,68 @@ pub(crate) fn get_or_create_storage_key(data_dir: &std::path::Path) -> Result<Ze
             .context("failed to write protected storage encryption key")?;
         Ok(key)
     }
+}
+
+/// `provision-trust` subcommand — first-boot trust anchor provisioning (DEF-025).
+fn cmd_provision_trust(args: ProvisionTrustArgs) -> Result<()> {
+    let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
+    if cfg.policy.enforce_config_permissions {
+        config::validate_restricted_trust_file(&args.file)
+            .context("trust provisioning artifact failed permission/symlink security checks")?;
+    }
+    let raw_artifact = std::fs::read_to_string(&args.file).with_context(|| {
+        format!(
+            "failed to read trust provisioning artifact {}",
+            args.file.display()
+        )
+    })?;
+
+    let data_dir = std::path::Path::new(&cfg.storage.data_dir);
+    let enc_key = get_or_create_storage_key(data_dir)?;
+    let storage =
+        veyonix_storage::StorageEngine::open_zeroizing(&data_dir.join("veyonix_db"), enc_key)
+            .context("failed to open encrypted storage engine")?;
+
+    let outcome = orchestrator::provision_trust_into_storage(
+        &storage,
+        &raw_artifact,
+        args.organization_id.as_deref(),
+        cfg.policy.clock_skew_tolerance_secs,
+    )?;
+    println!("Trust provisioning completed: {outcome:?}");
+    Ok(())
+}
+
+/// `recover-trust` subcommand — explicit out-of-band root anchor recovery (DEF-022/DEF-025).
+fn cmd_recover_trust(args: RecoverTrustArgs) -> Result<()> {
+    let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
+    if cfg.policy.enforce_config_permissions {
+        config::validate_restricted_trust_file(&args.file)
+            .context("recovery provisioning artifact failed permission/symlink security checks")?;
+    }
+    let raw_artifact = std::fs::read_to_string(&args.file).with_context(|| {
+        format!(
+            "failed to read recovery provisioning artifact {}",
+            args.file.display()
+        )
+    })?;
+
+    let data_dir = std::path::Path::new(&cfg.storage.data_dir);
+    let enc_key = get_or_create_storage_key(data_dir)?;
+    let storage =
+        veyonix_storage::StorageEngine::open_zeroizing(&data_dir.join("veyonix_db"), enc_key)
+            .context("failed to open encrypted storage engine")?;
+
+    let outcome = orchestrator::recover_trust_into_storage(
+        &storage,
+        &raw_artifact,
+        args.organization_id.as_deref(),
+        &args.reason,
+        args.confirm_root_reset,
+        cfg.policy.clock_skew_tolerance_secs,
+    )?;
+    println!("Out-of-band trust anchor recovery completed: {outcome:?}");
+    Ok(())
 }
 
 /// `install` subcommand — service installation requires MSI/WiX or Windows SCM installer.

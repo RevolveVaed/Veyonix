@@ -104,6 +104,18 @@ export async function deviceRoutes(
     (req, reply) => deps.agentApiController.getPolicy(req, reply),
   );
 
+  fastify.get(
+    '/api/v1/agent/trust-bundle',
+    {
+      preHandler: [requireDeviceAuth],
+      schema: {
+        tags: ['Agent'],
+        summary: 'Fetch latest signed policy trust bundle (VEYONIX-TRUST-BUNDLE-V1)',
+      },
+    },
+    (req, reply) => deps.agentApiController.getTrustBundle(req, reply),
+  );
+
   fastify.post(
     '/api/v1/agent/telemetry/batch',
     {

@@ -11,3 +11,4 @@ thiserror.workspace = true
 config = "0.14"
 validator.workspace = true
 chrono.workspace = true
+veyonix-crypto = { path = "../crypto" }

@@ -55,6 +55,54 @@ pub enum PolicyError {
     #[error("unauthorized policy rollback: {0}")]
     UnauthorizedRollback(String),
 
+    /// No trust anchor keys provisioned to verify signed trust bundles (DEF-022/025).
+    #[error("trust anchor unavailable: {0}")]
+    TrustAnchorUnavailable(String),
+
+    /// Trust bundle formatVersion is unsupported.
+    #[error("unsupported trust bundle format version: {0}")]
+    UnsupportedBundleVersion(u32),
+
+    /// Trust bundle issuerKeyId is not a pinned trust anchor.
+    #[error("untrusted trust bundle issuer anchor: {0}")]
+    UntrustedTrustAnchor(String),
+
+    /// Trust bundle issuerKeyId has been revoked.
+    #[error("revoked trust bundle issuer anchor: {0}")]
+    RevokedTrustAnchor(String),
+
+    /// Trust anchor and operational policy signing keys must remain strictly disjoint.
+    #[error("trust key role separation violation: {0}")]
+    KeyRoleSeparationViolation(String),
+
+    /// A trust bundle would leave zero active non-revoked trust anchors.
+    #[error("trust bundle leaves zero active trust anchors: {0}")]
+    NoActiveTrustAnchor(String),
+
+    /// Incoming or cached trust bundle has a lower bundleVersion than persisted floor.
+    #[error("trust bundle rollback detected: {0}")]
+    BundleRollbackDetected(String),
+
+    /// Conflicting trust bundle content observed at an already-accepted bundleVersion.
+    #[error("trust bundle equivocation detected: {0}")]
+    BundleEquivocation(String),
+
+    /// Live trust bundle is expired beyond allowed clock-skew tolerance.
+    #[error("trust bundle expired: {0}")]
+    BundleExpired(String),
+
+    /// Live trust bundle issuedAt is in the future beyond clock-skew tolerance.
+    #[error("trust bundle not yet valid: {0}")]
+    BundleNotYetValid(String),
+
+    /// First-boot trust provisioning artifact is invalid, malformed, or unsafe.
+    #[error("invalid trust provisioning artifact: {0}")]
+    InvalidProvisioningArtifact(String),
+
+    /// Trust anchors are already established; silent replacement is prohibited.
+    #[error("trust already provisioned: {0}")]
+    TrustAlreadyProvisioned(String),
+
     /// The incoming payload does not conform to the expected policy schema.
     #[error("invalid schema: {0}")]
     InvalidSchema(String),
@@ -94,6 +142,18 @@ impl PolicyError {
             Self::AudienceMismatch(_) => "POLICY_AUDIENCE_MISMATCH",
             Self::ReplayDetected(_) => "POLICY_REPLAY_DETECTED",
             Self::UnauthorizedRollback(_) => "POLICY_UNAUTHORIZED_ROLLBACK",
+            Self::TrustAnchorUnavailable(_) => "TRUST_ANCHOR_UNAVAILABLE",
+            Self::UnsupportedBundleVersion(_) => "TRUST_BUNDLE_UNSUPPORTED_VERSION",
+            Self::UntrustedTrustAnchor(_) => "TRUST_BUNDLE_UNTRUSTED_ANCHOR",
+            Self::RevokedTrustAnchor(_) => "TRUST_BUNDLE_REVOKED_ANCHOR",
+            Self::KeyRoleSeparationViolation(_) => "TRUST_KEY_ROLE_SEPARATION_VIOLATION",
+            Self::NoActiveTrustAnchor(_) => "TRUST_NO_ACTIVE_ANCHOR",
+            Self::BundleRollbackDetected(_) => "TRUST_BUNDLE_ROLLBACK_DETECTED",
+            Self::BundleEquivocation(_) => "TRUST_BUNDLE_EQUIVOCATION",
+            Self::BundleExpired(_) => "TRUST_BUNDLE_EXPIRED",
+            Self::BundleNotYetValid(_) => "TRUST_BUNDLE_NOT_YET_VALID",
+            Self::InvalidProvisioningArtifact(_) => "TRUST_PROVISIONING_INVALID",
+            Self::TrustAlreadyProvisioned(_) => "TRUST_ALREADY_PROVISIONED",
             Self::InvalidSchema(_) => "POLICY_INVALID_SCHEMA",
             Self::CompilationFailed(_) => "POLICY_COMPILATION_FAILED",
             Self::SyncFailed(_) => "POLICY_SYNC_FAILED",

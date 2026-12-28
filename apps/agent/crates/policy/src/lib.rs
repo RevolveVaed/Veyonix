@@ -10,6 +10,7 @@ pub mod error;
 pub mod models;
 pub mod store;
 pub mod sync;
+pub mod trust_bundle;
 pub mod validator;
 
 pub use compiler::compile;
@@ -25,4 +26,14 @@ pub use error::PolicyError;
 pub use models::{EffectivePolicy, StoredVersion};
 pub use store::PolicyStore;
 pub use sync::{PolicyFetchResult, PolicySyncOutcome, PolicySyncer};
+pub use trust_bundle::{
+    apply_first_boot_provisioning, build_trust_bundle_signing_message,
+    recover_trust_anchor_out_of_band, verify_signed_trust_bundle_json, ProvisioningOutcome,
+    SignedTrustBundleEnvelope, TrustAnchorState, TrustBundleAudience, TrustBundleFetchResult,
+    TrustBundlePayload, TrustBundleScope, TrustBundleSyncer, TrustKeyEntry,
+    TrustKeyLifecycleStatus, TrustProvisioningArtifact, TrustVerificationClock,
+    TrustVerificationOptions, VerifiedTrustBundle, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+    TRUST_BUNDLE_DOMAIN_V1, TRUST_BUNDLE_DOMAIN_V1_STR, TRUST_BUNDLE_FORMAT_V1,
+    TRUST_PROVISIONING_ARTIFACT_V1,
+};
 pub use validator::validate;

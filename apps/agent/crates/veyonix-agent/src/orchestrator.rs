@@ -18,9 +18,12 @@ use veyonix_enforcement::{EnforcementEngine, PolicyRule};
 use veyonix_heartbeat::sender::{HeartbeatError, HeartbeatSender};
 use veyonix_network::{validate_path_segment_id, ApiClient, NetworkError};
 use veyonix_policy::{
-    verify_signed_policy_envelope_json, PolicyAudience, PolicyError, PolicyFetchResult,
-    PolicyReplayState, PolicySecurityEvent, PolicyStore, PolicySyncOutcome, PolicySyncer,
-    PolicyTrustStore, VerificationMode,
+    apply_first_boot_provisioning, recover_trust_anchor_out_of_band,
+    verify_signed_policy_envelope_json, verify_signed_trust_bundle_json, PolicyAudience,
+    PolicyError, PolicyFetchResult, PolicyReplayState, PolicySecurityEvent, PolicyStore,
+    PolicySyncOutcome, PolicySyncer, PolicyTrustStore, ProvisioningOutcome, TrustAnchorState,
+    TrustBundleAudience, TrustBundleFetchResult, TrustBundleSyncer, TrustVerificationClock,
+    TrustVerificationOptions, VerificationMode,
 };
 use veyonix_storage::{namespaces, StorageEngine};
 use veyonix_telemetry::{SystemCollector, TelemetryFlusher, TelemetryQueue};
@@ -36,6 +39,7 @@ const PROCESSED_COMMANDS_STORAGE_KEY: &str = "processed_commands";
 const LEGACY_UNSIGNED_POLICY_STORAGE_KEY: &str = "latest_policy";
 const CACHED_POLICY_ENVELOPE_KEY: &str = "latest_policy_envelope";
 const POLICY_REPLAY_STATE_KEY: &str = "policy_replay_state";
+const TRUST_ANCHOR_STATE_KEY: &str = "trust_anchor_state_v1";
 const POLICY_SECURITY_EVENTS_KEY: &str = "policy_security_events";
 const MAX_POLICY_SECURITY_EVENTS: usize = 64;
 const ALLOWED_UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary"];
@@ -151,22 +155,29 @@ impl AgentOrchestrator {
     }
 
     pub async fn run(self, mut shutdown_rx: broadcast::Receiver<()>) -> Result<()> {
-        // 0. Authenticated Offline Policy Boot Resilience (T0K-RUST-013 / VEYONIX-T0M.8):
-        // Build the dedicated policy-signing trust store (separate from release-signing keys).
-        // If this device was previously enrolled and cached a signed policy envelope on disk,
-        // cryptographically verify and apply it IMMEDIATELY before attempting network auth so
-        // offline endpoints remain enforced across reboots while rejecting tampered caches.
-        let policy_trust_store = PolicyTrustStore::from_config(
+        // 0. Authenticated Offline Trust & Policy Boot Resilience (T0K-RUST-013 / T0M.8 / T0M.9):
+        // Restore or bootstrap persistent TrustAnchorState (DEF-022/024/025), re-verify any
+        // cached signed trust bundle in OfflineBootRestore mode, derive the PolicyTrustStore,
+        // and authenticate/apply any cached signed policy envelope BEFORE attempting network auth.
+        let existing_creds = self
+            .storage
+            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
+            .ok()
+            .flatten();
+        let initial_trust_state = load_or_bootstrap_trust_state(
+            &self.config,
+            &self.storage,
+            existing_creds.as_ref().map(|c| c.organization_id.as_str()),
+            TrustVerificationClock::SystemUtc,
+        );
+        let policy_trust_store = initial_trust_state.derive_policy_trust_store(
             &self.config.policy.trusted_keys,
             &self.config.policy.revoked_key_ids,
         );
-        let cached_boot_state = if let Ok(Some(existing_creds)) = self
-            .storage
-            .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
-        {
+        let cached_boot_state = if let Some(ref creds) = existing_creds {
             load_cached_policy_at_boot(
-                &existing_creds.organization_id,
-                &existing_creds.device_id,
+                &creds.organization_id,
+                &creds.device_id,
                 &policy_trust_store,
                 &self.storage,
                 &self.policy_store,
@@ -194,6 +205,20 @@ impl AgentOrchestrator {
         );
 
         let token_lock = self.api_client.token_handle();
+        let mut trust_syncer_inner = TrustBundleSyncer::new_with_tls(
+            &creds.organization_id,
+            &self.config.server.base_url,
+            token_lock.clone(),
+            self.config.server.tls_verify,
+        );
+        if initial_trust_state.active_bundle_version > 0 {
+            if let Some(ref sha) = initial_trust_state.active_bundle_sha256 {
+                trust_syncer_inner.set_last_etag(initial_trust_state.active_bundle_version, sha);
+            }
+        }
+        let trust_syncer = Arc::new(Mutex::new(trust_syncer_inner));
+        let trust_state = Arc::new(Mutex::new(initial_trust_state));
+
         let mut syncer_inner = PolicySyncer::new_with_tls(
             &creds.device_id,
             &creds.organization_id,
@@ -219,8 +244,18 @@ impl AgentOrchestrator {
             HeartbeatSender::new(self.api_client.clone(), creds.device_id.clone());
         let processed_commands = Arc::new(Mutex::new(ProcessedCommands::load(&self.storage)));
 
-        // 2. Initial Policy Sync and Application
-        info!("Performing initial policy synchronization...");
+        // 2. Initial Trust Bundle Sync (DEF-022) followed by Initial Policy Sync
+        info!("Performing initial trust-bundle and policy synchronization...");
+        let _ = sync_trust_bundle_and_refresh_store(
+            &creds.organization_id,
+            &self.config,
+            &self.storage,
+            &trust_state,
+            &trust_syncer,
+            &policy_syncer,
+            TrustVerificationClock::SystemUtc,
+        )
+        .await;
         let _ = sync_and_apply_policy(
             &creds.device_id,
             &self.storage,
@@ -277,9 +312,12 @@ impl AgentOrchestrator {
         // 4. WebSocket Inbound Event & C2 Command Pump
         {
             let creds_pump = creds.clone();
+            let config_pump = self.config.clone();
             let storage_pump = self.storage.clone();
             let policy_store_pump = self.policy_store.clone();
             let engine_pump = self.engine.clone();
+            let trust_state_pump = trust_state.clone();
+            let trust_syncer_pump = trust_syncer.clone();
             let syncer_pump = policy_syncer.clone();
             let flusher_pump = telemetry_flusher.clone();
             let api_pump = self.api_client.clone();
@@ -294,6 +332,16 @@ impl AgentOrchestrator {
 
                     match msg.msg_type {
                         MsgType::PolicyInvalidated => {
+                            let _ = sync_trust_bundle_and_refresh_store(
+                                &creds_pump.organization_id,
+                                &config_pump,
+                                &storage_pump,
+                                &trust_state_pump,
+                                &trust_syncer_pump,
+                                &syncer_pump,
+                                TrustVerificationClock::SystemUtc,
+                            )
+                            .await;
                             let _ = sync_and_apply_policy(
                                 &creds_pump.device_id,
                                 &storage_pump,
@@ -465,6 +513,16 @@ impl AgentOrchestrator {
                     }
                 }
                 _ = policy_sync_ticker.tick() => {
+                    let _ = sync_trust_bundle_and_refresh_store(
+                        &creds.organization_id,
+                        &self.config,
+                        &self.storage,
+                        &trust_state,
+                        &trust_syncer,
+                        &policy_syncer,
+                        TrustVerificationClock::SystemUtc,
+                    )
+                    .await;
                     let _ = sync_and_apply_policy(
                         &creds.device_id,
                         &self.storage,
@@ -696,6 +754,409 @@ fn record_policy_security_event(storage: &StorageEngine, event: &PolicySecurityE
     if let Err(e) = storage.set_json(namespaces::META, POLICY_SECURITY_EVENTS_KEY, &events) {
         warn!(error = %e, "Failed to persist policy security event");
     }
+}
+
+fn record_custom_security_event(
+    storage: &StorageEngine,
+    event_code: &str,
+    phase: &str,
+    detail: impl Into<String>,
+) {
+    let ev = PolicySecurityEvent {
+        event_code: event_code.to_string(),
+        phase: phase.to_string(),
+        detail: detail.into(),
+        preserved_policy_hash: None,
+        occurred_at: Utc::now().to_rfc3339(),
+    };
+    record_policy_security_event(storage, &ev);
+}
+
+/// First-boot trust anchor provisioning into encrypted storage (DEF-025).
+pub fn provision_trust_into_storage(
+    storage: &StorageEngine,
+    raw_artifact_json: &str,
+    expected_organization_id: Option<&str>,
+    clock_skew_tolerance_secs: u64,
+) -> Result<ProvisioningOutcome> {
+    provision_trust_into_storage_with_clock(
+        storage,
+        raw_artifact_json,
+        expected_organization_id,
+        clock_skew_tolerance_secs,
+        TrustVerificationClock::SystemUtc,
+    )
+}
+
+pub fn provision_trust_into_storage_with_clock(
+    storage: &StorageEngine,
+    raw_artifact_json: &str,
+    expected_organization_id: Option<&str>,
+    clock_skew_tolerance_secs: u64,
+    clock: TrustVerificationClock,
+) -> Result<ProvisioningOutcome> {
+    let existing = storage
+        .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+        .context("failed to read existing trust anchor state")?;
+    let options = TrustVerificationOptions {
+        clock,
+        clock_skew_tolerance_secs,
+    };
+    let (next_state, outcome) = apply_first_boot_provisioning(
+        raw_artifact_json,
+        expected_organization_id,
+        existing.as_ref(),
+        options,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if matches!(outcome, ProvisioningOutcome::Provisioned { .. }) {
+        storage
+            .set_json(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY, &next_state)
+            .context("failed to persist provisioned trust anchor state")?;
+        storage
+            .flush()
+            .context("failed to flush provisioned trust anchor state")?;
+        record_custom_security_event(
+            storage,
+            "TRUST_ANCHOR_PROVISIONED",
+            "first_boot_provisioning",
+            format!(
+                "Provisioned trust anchors (version={})",
+                next_state.provisioning_version
+            ),
+        );
+    }
+    Ok(outcome)
+}
+
+/// Explicit out-of-band recovery replacing established Trust Anchors after root compromise (DEF-022/025).
+pub fn recover_trust_into_storage(
+    storage: &StorageEngine,
+    raw_artifact_json: &str,
+    expected_organization_id: Option<&str>,
+    reason: &str,
+    confirm_root_reset: bool,
+    clock_skew_tolerance_secs: u64,
+) -> Result<ProvisioningOutcome> {
+    recover_trust_into_storage_with_clock(
+        storage,
+        raw_artifact_json,
+        expected_organization_id,
+        reason,
+        confirm_root_reset,
+        clock_skew_tolerance_secs,
+        TrustVerificationClock::SystemUtc,
+    )
+}
+
+pub fn recover_trust_into_storage_with_clock(
+    storage: &StorageEngine,
+    raw_artifact_json: &str,
+    expected_organization_id: Option<&str>,
+    reason: &str,
+    confirm_root_reset: bool,
+    clock_skew_tolerance_secs: u64,
+    clock: TrustVerificationClock,
+) -> Result<ProvisioningOutcome> {
+    let existing = storage
+        .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+        .context("failed to read existing trust anchor state")?;
+    let options = TrustVerificationOptions {
+        clock,
+        clock_skew_tolerance_secs,
+    };
+    let (next_state, outcome) = recover_trust_anchor_out_of_band(
+        raw_artifact_json,
+        expected_organization_id,
+        existing.as_ref(),
+        reason,
+        confirm_root_reset,
+        options,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    storage
+        .set_json(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY, &next_state)
+        .context("failed to persist recovered trust anchor state")?;
+    storage
+        .flush()
+        .context("failed to flush recovered trust anchor state")?;
+    record_custom_security_event(
+        storage,
+        "TRUST_ANCHOR_RECOVERED",
+        "out_of_band_recovery",
+        format!(
+            "Out-of-band trust anchor recovery completed (version={}, reason={})",
+            next_state.provisioning_version,
+            reason.trim()
+        ),
+    );
+    Ok(outcome)
+}
+
+/// Restores persistent `TrustAnchorState` at boot, bootstraps first-boot provisioning
+/// artifact or config anchors ONLY when no trust state exists yet, and re-verifies any
+/// cached signed trust bundle in `OfflineBootRestore` mode (DEF-022/DEF-024/DEF-025).
+fn load_or_bootstrap_trust_state(
+    config: &AgentConfig,
+    storage: &StorageEngine,
+    enrolled_org_id: Option<&str>,
+    clock: TrustVerificationClock,
+) -> TrustAnchorState {
+    let options = TrustVerificationOptions {
+        clock,
+        clock_skew_tolerance_secs: config.policy.clock_skew_tolerance_secs,
+    };
+
+    let mut state =
+        match storage.get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => TrustAnchorState::default(),
+            Err(e) => {
+                let err = PolicyError::TrustAnchorUnavailable(format!(
+                    "corrupted persisted trust anchor state rejected fail-closed: {e}"
+                ));
+                let ev = PolicySecurityEvent::from_error("offline_trust_restore", &err, None);
+                record_policy_security_event(storage, &ev);
+                return TrustAnchorState::default();
+            }
+        };
+
+    // Bootstrap first-boot provisioning artifact ONLY when no trust anchors exist yet (DEF-025)
+    if !state.has_trust_anchors() {
+        if let Some(ref prov_path_str) = config.policy.trust_provisioning_path {
+            let trimmed = prov_path_str.trim();
+            if !trimmed.is_empty() {
+                let prov_path = std::path::Path::new(trimmed);
+                let perm_ok = if config.policy.enforce_config_permissions {
+                    veyonix_config::validate_restricted_trust_file(prov_path)
+                } else {
+                    Ok(())
+                };
+                match perm_ok.and_then(|_| {
+                    std::fs::read_to_string(prov_path).map_err(|e| {
+                        veyonix_config::ConfigError::InsecureConfigFile(format!(
+                            "failed to read provisioning file {}: {e}",
+                            prov_path.display()
+                        ))
+                    })
+                }) {
+                    Ok(raw) => match apply_first_boot_provisioning(
+                        &raw,
+                        enrolled_org_id,
+                        Some(&state),
+                        options,
+                    ) {
+                        Ok((provisioned, _)) => {
+                            if let Err(e) = storage.set_json(
+                                namespaces::TRUST,
+                                TRUST_ANCHOR_STATE_KEY,
+                                &provisioned,
+                            ) {
+                                warn!(error = %e, "Failed to persist bootstrapped trust state");
+                            } else {
+                                let _ = storage.flush();
+                                state = provisioned;
+                            }
+                        }
+                        Err(err) => {
+                            let ev = PolicySecurityEvent::from_error(
+                                "first_boot_provisioning",
+                                &err,
+                                None,
+                            );
+                            record_policy_security_event(storage, &ev);
+                        }
+                    },
+                    Err(err) => {
+                        record_custom_security_event(
+                            storage,
+                            "TRUST_PROVISIONING_INSECURE_FILE",
+                            "first_boot_provisioning",
+                            err.to_string(),
+                        );
+                    }
+                }
+            }
+        } else if !config.policy.trust_anchors.is_empty() {
+            let revoked_roots: HashSet<String> = config
+                .policy
+                .revoked_root_key_ids
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            state =
+                TrustAnchorState::from_anchors(config.policy.trust_anchors.clone(), revoked_roots);
+            state.provisioning_version = 1;
+            state.organization_id = enrolled_org_id.map(|s| s.to_string());
+            let _ = storage.set_json(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY, &state);
+            let _ = storage.flush();
+        }
+    }
+
+    // Re-verify any persisted signed trust bundle at offline boot (DEF-024)
+    if let (Some(raw_bundle), Some(org_id)) = (
+        state.active_bundle_raw_json.clone(),
+        enrolled_org_id.or(state.organization_id.as_deref()),
+    ) {
+        match verify_signed_trust_bundle_json(
+            &raw_bundle,
+            &state,
+            &TrustBundleAudience {
+                expected_organization_id: org_id,
+            },
+            VerificationMode::OfflineBootRestore,
+            options,
+        ) {
+            Ok(verified) => {
+                if verified.stale_offline_grace {
+                    record_custom_security_event(
+                        storage,
+                        "TRUST_BUNDLE_OFFLINE_STALE",
+                        "offline_trust_restore",
+                        format!(
+                            "Cached trust bundle v{} is past expiresAt; preserving authentic LKG trust state while offline",
+                            verified.payload.bundle_version
+                        ),
+                    );
+                }
+                if verified.clock_rollback_suspected {
+                    record_custom_security_event(
+                        storage,
+                        "CLOCK_ROLLBACK_DETECTED",
+                        "offline_trust_restore",
+                        "Host system clock appears rolled back or invalid; preserving monotonic trust floor",
+                    );
+                }
+                return verified.next_trust_state;
+            }
+            Err(err) => {
+                let ev = PolicySecurityEvent::from_error("offline_trust_restore", &err, None);
+                record_policy_security_event(storage, &ev);
+                // Fail closed on tampered cached trust bundle — drop untrusted bundle policy keys
+                // while retaining only the verified Trust Anchors so network recovery can fetch a valid bundle.
+                state.policy_signing_keys.clear();
+                state.active_bundle_raw_json = None;
+                return state;
+            }
+        }
+    }
+
+    state
+}
+
+/// Fetches the latest signed `VEYONIX-TRUST-BUNDLE-V1`, verifies it against persisted Trust
+/// Anchors, persists updated monotonic trust state atomically, and updates `PolicySyncer`'s
+/// operational `PolicyTrustStore`. Failed verification NEVER mutates LKG trust state.
+async fn sync_trust_bundle_and_refresh_store(
+    organization_id: &str,
+    config: &AgentConfig,
+    storage: &StorageEngine,
+    trust_state: &Mutex<TrustAnchorState>,
+    trust_syncer: &Mutex<TrustBundleSyncer>,
+    policy_syncer: &Mutex<PolicySyncer>,
+    clock: TrustVerificationClock,
+) -> Result<bool, PolicyError> {
+    {
+        let state_guard = trust_state.lock().await;
+        if !state_guard.has_trust_anchors() {
+            return Ok(false);
+        }
+    }
+
+    let fetch_res = {
+        let syncer_guard = trust_syncer.lock().await;
+        syncer_guard.fetch_latest().await
+    };
+
+    let raw_bundle_json = match fetch_res {
+        Ok(TrustBundleFetchResult::UpToDate | TrustBundleFetchResult::NotPublished) => {
+            return Ok(false);
+        }
+        Ok(TrustBundleFetchResult::Error(err)) | Err(err) => {
+            let ev = PolicySecurityEvent::from_error("trust_bundle_fetch", &err, None);
+            record_policy_security_event(storage, &ev);
+            return Err(err);
+        }
+        Ok(TrustBundleFetchResult::Fetched { raw_envelope_json }) => raw_envelope_json,
+    };
+
+    let options = TrustVerificationOptions {
+        clock,
+        clock_skew_tolerance_secs: config.policy.clock_skew_tolerance_secs,
+    };
+
+    let verified = {
+        let state_guard = trust_state.lock().await;
+        match verify_signed_trust_bundle_json(
+            &raw_bundle_json,
+            &state_guard,
+            &TrustBundleAudience {
+                expected_organization_id: organization_id,
+            },
+            VerificationMode::LiveSync,
+            options,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let ev = PolicySecurityEvent::from_error("trust_bundle_verify", &err, None);
+                record_policy_security_event(storage, &ev);
+                return Err(err);
+            }
+        }
+    };
+
+    if verified.clock_rollback_suspected {
+        record_custom_security_event(
+            storage,
+            "CLOCK_ROLLBACK_DETECTED",
+            "trust_bundle_sync",
+            "Host system clock appears rolled back or invalid during trust bundle sync; monotonic floor preserved",
+        );
+    }
+
+    if verified.is_idempotent_redelivery {
+        return Ok(false);
+    }
+
+    // Persist atomically to encrypted storage and flush BEFORE activating in memory
+    if let Err(e) = storage.set_json(
+        namespaces::TRUST,
+        TRUST_ANCHOR_STATE_KEY,
+        &verified.next_trust_state,
+    ) {
+        let err = PolicyError::SyncFailed(format!("failed to persist verified trust state: {e}"));
+        let ev = PolicySecurityEvent::from_error("trust_bundle_persist", &err, None);
+        record_policy_security_event(storage, &ev);
+        return Err(err);
+    }
+    let _ = storage.flush();
+
+    let derived = verified
+        .next_trust_state
+        .derive_policy_trust_store(&config.policy.trusted_keys, &config.policy.revoked_key_ids);
+
+    {
+        let mut state_guard = trust_state.lock().await;
+        *state_guard = verified.next_trust_state;
+    }
+    {
+        let mut tsync_guard = trust_syncer.lock().await;
+        tsync_guard.set_last_etag(verified.payload.bundle_version, &verified.payload_sha256);
+    }
+    {
+        let mut psync_guard = policy_syncer.lock().await;
+        psync_guard.set_trust_store(derived);
+    }
+
+    info!(
+        bundle_version = verified.payload.bundle_version,
+        issuer_key_id = %verified.issuer_key_id,
+        "Verified and atomically applied signed trust bundle"
+    );
+    Ok(true)
 }
 
 /// Cryptographically authenticates and restores the last-known-good signed policy envelope
@@ -1880,5 +2341,308 @@ mod tests {
             .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
             .expect("read storage")
             .is_none());
+    }
+
+    #[test]
+    fn provision_and_recover_trust_anchor_persists_in_encrypted_storage_and_blocks_silent_overwrite(
+    ) {
+        let dir = TestTempDir::new("t0m9-trust-prov-storage");
+        let storage = StorageEngine::open(&dir.0, [0x61u8; 32]).expect("open storage");
+
+        let vectors_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docs/engineering/policy-integrity/test-vectors/trust-bundle-v1.vectors.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vectors_path).expect("read vectors"))
+                .expect("parse vectors");
+        let org_a = vectors["audience"]["organizationA"].as_str().unwrap();
+        let root1_pub = vectors["publicKeys"]["trust-root-test-v1"]
+            .as_str()
+            .unwrap();
+
+        let initial_artifact = serde_json::json!({
+            "formatVersion": 1,
+            "artifactType": "VEYONIX-TRUST-PROVISIONING-V1",
+            "provisioningId": "prov-orch-001",
+            "provisioningVersion": 1,
+            "organizationId": org_a,
+            "trustAnchors": { "trust-root-test-v1": root1_pub },
+            "createdAt": "2026-12-28T10:00:00.000Z"
+        })
+        .to_string();
+
+        let ref_now: chrono::DateTime<Utc> = vectors["referenceNowUtc"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .expect("parse referenceNowUtc");
+        let ref_clock = TrustVerificationClock::Fixed(ref_now);
+
+        // First boot provisioning succeeds & persists
+        let out1 = provision_trust_into_storage_with_clock(
+            &storage,
+            &initial_artifact,
+            Some(org_a),
+            300,
+            ref_clock,
+        )
+        .unwrap();
+        assert!(matches!(out1, ProvisioningOutcome::Provisioned { .. }));
+
+        // Repeated identical provisioning is idempotent
+        let out2 = provision_trust_into_storage_with_clock(
+            &storage,
+            &initial_artifact,
+            Some(org_a),
+            300,
+            ref_clock,
+        )
+        .unwrap();
+        assert!(matches!(
+            out2,
+            ProvisioningOutcome::AlreadyProvisionedIdentical { .. }
+        ));
+
+        // Silent overwrite with different root MUST fail closed
+        let recovery_artifact =
+            vectors["compromisedRootRecovery"]["provisioningArtifact"].to_string();
+        assert!(provision_trust_into_storage_with_clock(
+            &storage,
+            &recovery_artifact,
+            Some(org_a),
+            300,
+            ref_clock,
+        )
+        .is_err());
+
+        // Explicit out-of-band recovery replaces anchor, increments provisioning_version, and records security event
+        let rec = recover_trust_into_storage_with_clock(
+            &storage,
+            &recovery_artifact,
+            Some(org_a),
+            "INC-T0M9-ROOT-RESET",
+            true,
+            300,
+            ref_clock,
+        )
+        .expect("explicit recovery must succeed");
+        assert!(matches!(
+            rec,
+            ProvisioningOutcome::Provisioned {
+                provisioning_version: 2,
+                ..
+            }
+        ));
+        let persisted = storage
+            .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+            .unwrap()
+            .expect("trust state persisted");
+        assert!(persisted.trust_anchors.contains_key("trust-root-test-v3"));
+        assert!(persisted
+            .revoked_root_key_ids
+            .contains("trust-root-test-v1"));
+    }
+
+    #[test]
+    fn offline_boot_restores_stale_authentic_trust_bundle_with_warning_and_rejects_tampered_trust_cache(
+    ) {
+        use chrono::TimeZone;
+
+        let dir = TestTempDir::new("t0m9-offline-trust-boot");
+        let storage = StorageEngine::open(&dir.0, [0x62u8; 32]).expect("open storage");
+        let cfg = veyonix_config::load(None).expect("load default config");
+
+        let vectors_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docs/engineering/policy-integrity/test-vectors/trust-bundle-v1.vectors.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vectors_path).expect("read vectors"))
+                .expect("parse vectors");
+        let org_a = vectors["audience"]["organizationA"].as_str().unwrap();
+        let root1_pub = vectors["publicKeys"]["trust-root-test-v1"]
+            .as_str()
+            .unwrap();
+        let v1_bundle = &vectors["sequentialValidVectors"][0]["envelope"];
+
+        let prov_artifact = serde_json::json!({
+            "formatVersion": 1,
+            "artifactType": "VEYONIX-TRUST-PROVISIONING-V1",
+            "provisioningId": "prov-offline-001",
+            "provisioningVersion": 1,
+            "organizationId": org_a,
+            "trustAnchors": { "trust-root-test-v1": root1_pub },
+            "initialTrustBundle": v1_bundle,
+            "createdAt": "2026-12-28T10:00:00.000Z"
+        })
+        .to_string();
+        let ref_now: chrono::DateTime<Utc> = vectors["referenceNowUtc"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .expect("parse referenceNowUtc");
+        let ref_clock = TrustVerificationClock::Fixed(ref_now);
+        provision_trust_into_storage_with_clock(
+            &storage,
+            &prov_artifact,
+            Some(org_a),
+            300,
+            ref_clock,
+        )
+        .unwrap();
+
+        // Simulate multi-week offline boot PAST expiresAt (2028-01-01):
+        // Must STILL preserve authentic policy signing keys AND emit TRUST_BUNDLE_OFFLINE_STALE warning!
+        let stale_clock =
+            TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap());
+        let restored = load_or_bootstrap_trust_state(&cfg, &storage, Some(org_a), stale_clock);
+        let derived = restored.derive_policy_trust_store(&cfg.policy.trusted_keys, &[]);
+        assert!(derived.trusted_keys.contains_key("policy-signing-test-v1"));
+
+        let events = storage
+            .get_json::<VecDeque<PolicySecurityEvent>>(namespaces::META, POLICY_SECURITY_EVENTS_KEY)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(events
+            .iter()
+            .any(|e| e.event_code == "TRUST_BUNDLE_OFFLINE_STALE"));
+
+        // Now tamper with the persisted raw bundle JSON on disk -> MUST fail closed and clear untrusted policy keys!
+        let mut tampered_state = storage
+            .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
+            .unwrap()
+            .unwrap();
+        tampered_state.active_bundle_raw_json = Some(
+            tampered_state
+                .active_bundle_raw_json
+                .unwrap()
+                .replace("policy-signing-test-v1", "policy-evil-tampered"),
+        );
+        storage
+            .set_json(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY, &tampered_state)
+            .unwrap();
+
+        let ref_clock =
+            TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2026, 12, 28, 15, 0, 0).unwrap());
+        let failed_restore = load_or_bootstrap_trust_state(&cfg, &storage, Some(org_a), ref_clock);
+        let failed_derived =
+            failed_restore.derive_policy_trust_store(&cfg.policy.trusted_keys, &[]);
+        assert!(failed_derived.trusted_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_trust_bundle_sync_rotates_policy_keys_and_preserves_lkg_on_invalid_bundle() {
+        use chrono::TimeZone;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = TestTempDir::new("t0m9-live-trust-sync");
+        let storage = StorageEngine::open(&dir.0, [0x63u8; 32]).expect("open storage");
+        let cfg = veyonix_config::load(None).expect("load default config");
+
+        let vectors_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docs/engineering/policy-integrity/test-vectors/trust-bundle-v1.vectors.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vectors_path).expect("read vectors"))
+                .expect("parse vectors");
+        let org_a = vectors["audience"]["organizationA"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let root1_pub = vectors["publicKeys"]["trust-root-test-v1"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v1_bundle = vectors["sequentialValidVectors"][0]["envelope"].clone();
+        let mut tampered_v2 = vectors["sequentialValidVectors"][1]["envelope"].clone();
+        tampered_v2["signature"] = serde_json::json!("f".repeat(128));
+
+        let resp1 =
+            serde_json::json!({ "success": true, "data": { "envelope": v1_bundle } }).to_string();
+        let resp2 =
+            serde_json::json!({ "success": true, "data": { "envelope": tampered_v2 } }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for body in [resp1, resp2] {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let mut initial_anchors = std::collections::HashMap::new();
+        initial_anchors.insert("trust-root-test-v1".to_string(), root1_pub);
+        let trust_state = Mutex::new(TrustAnchorState::from_anchors(
+            initial_anchors,
+            HashSet::new(),
+        ));
+        let token = Arc::new(RwLock::new(Some("device-jwt".to_string())));
+        let trust_syncer = Mutex::new(TrustBundleSyncer::new_with_tls(
+            &org_a,
+            format!("http://{addr}"),
+            token.clone(),
+            true,
+        ));
+        let policy_syncer = Mutex::new(PolicySyncer::new_with_tls(
+            "dev-trust-1",
+            &org_a,
+            format!("http://{addr}"),
+            token,
+            true,
+            PolicyTrustStore::default(),
+        ));
+        let ref_clock =
+            TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2026, 12, 28, 15, 0, 0).unwrap());
+
+        // 1st sync: valid v1 bundle populates PolicySyncer trust store and persists to disk
+        let updated = sync_trust_bundle_and_refresh_store(
+            &org_a,
+            &cfg,
+            &storage,
+            &trust_state,
+            &trust_syncer,
+            &policy_syncer,
+            ref_clock,
+        )
+        .await
+        .expect("valid v1 bundle sync must succeed");
+        assert!(updated);
+        assert_eq!(trust_state.lock().await.active_bundle_version, 1);
+        assert!(policy_syncer
+            .lock()
+            .await
+            .trust_store_mut()
+            .trusted_keys
+            .contains_key("policy-signing-test-v1"));
+
+        // 2nd sync: tampered v2 bundle MUST fail closed and preserve LKG v1 trust state!
+        let err = sync_trust_bundle_and_refresh_store(
+            &org_a,
+            &cfg,
+            &storage,
+            &trust_state,
+            &trust_syncer,
+            &policy_syncer,
+            ref_clock,
+        )
+        .await
+        .expect_err("tampered v2 bundle must be rejected");
+        assert!(matches!(err, PolicyError::InvalidSignature));
+        assert_eq!(trust_state.lock().await.active_bundle_version, 1);
+        assert!(policy_syncer
+            .lock()
+            .await
+            .trust_store_mut()
+            .trusted_keys
+            .contains_key("policy-signing-test-v1"));
+
+        let _ = server.await;
     }
 }

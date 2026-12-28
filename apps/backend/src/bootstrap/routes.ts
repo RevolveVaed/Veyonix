@@ -25,6 +25,7 @@ import type { AgentApiController } from '@modules/devices/presentation/controlle
 import type { PrismaClient } from '@/generated/prisma/client';
 import type { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import type { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
+import type { TrustLifecycleController } from '@modules/policies/presentation/controllers/TrustLifecycleController';
 import type { AnalyticsController } from '@modules/analytics/presentation/controllers/analytics.controller';
 import type { HierarchicalAuthorizationService } from '@modules/identity/application/services/HierarchicalAuthorizationService';
 import type { PrivacyController } from '@modules/privacy/presentation/controllers/PrivacyController';
@@ -91,6 +92,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
               app.container.resolve<AdminPolicyController>('adminPolicyController'),
             agentPolicyController:
               app.container.resolve<AgentPolicyController>('agentPolicyController'),
+            trustLifecycleController: app.container.resolve<TrustLifecycleController>(
+              'trustLifecycleController',
+            ),
             authMiddlewareDeps,
             permissionMiddlewareDeps,
             deviceAuthMiddlewareDeps,

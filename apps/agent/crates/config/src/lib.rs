@@ -7,7 +7,7 @@
 //! 2. User-supplied config file (TOML).
 //! 3. Environment variables with the `VEYONIX_` prefix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use config::{Config, ConfigError as RawConfigError, Environment, File};
@@ -29,6 +29,12 @@ pub enum ConfigError {
 
     #[error("default config file not found at {0}")]
     DefaultFileNotFound(PathBuf),
+
+    #[error("trust configuration validation failed: {0}")]
+    InvalidTrustConfig(String),
+
+    #[error("insecure configuration file or permissions: {0}")]
+    InsecureConfigFile(String),
 }
 
 // ─── Sub-structs ──────────────────────────────────────────────────────────────
@@ -94,10 +100,20 @@ pub struct HeartbeatConfig {
     pub interval_secs: u64,
 }
 
-/// Policy synchronisation and cryptographic verification settings (VEYONIX-T0M.8).
+fn default_true() -> bool {
+    true
+}
+
+fn default_clock_skew_tolerance_secs() -> u64 {
+    300
+}
+
+/// Policy synchronisation, cryptographic verification, and trust-root lifecycle settings
+/// (VEYONIX-T0M.8 / VEYONIX-T0M.9).
 ///
-/// Policy-signing verification keys are strictly separated from release-signing keys
-/// and device identity keys. An empty `trusted_keys` map fails CLOSED.
+/// Trust Anchors (`trust_anchors`) authorize signed trust bundles (`VEYONIX-TRUST-BUNDLE-V1`).
+/// Policy-signing verification keys (`trusted_keys`) verify policy envelopes (`VEYONIX-POLICY-ENVELOPE-V1`).
+/// Both maps default to empty, failing CLOSED until trust material is provisioned.
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -113,6 +129,25 @@ pub struct PolicyConfig {
     /// Explicitly revoked policy-signing key IDs (takes strict precedence over `trusted_keys`).
     #[serde(default)]
     pub revoked_key_ids: Vec<String>,
+    /// Provisioned Ed25519 Trust Anchor root public keys (`root_key_id -> 64-char hex`, DEF-022).
+    #[serde(default)]
+    pub trust_anchors: HashMap<String, String>,
+    /// Explicitly revoked Trust Anchor root key IDs.
+    #[serde(default)]
+    pub revoked_root_key_ids: Vec<String>,
+    /// Optional path to a `VEYONIX-TRUST-PROVISIONING-V1` first-boot provisioning artifact (DEF-025).
+    #[serde(default)]
+    pub trust_provisioning_path: Option<String>,
+    /// Enforce restrictive ACL/mode checks and symlink rejection on loaded config & trust files (DEF-023).
+    #[serde(default = "default_true")]
+    pub enforce_config_permissions: bool,
+    /// Wall-clock skew tolerance in seconds for live trust bundle validity checks (DEF-024).
+    #[serde(default = "default_clock_skew_tolerance_secs")]
+    #[validate(range(min = 0, max = 3600))]
+    pub clock_skew_tolerance_secs: u64,
+    /// Optional advisory threshold (days) for stale offline trust warnings (never disables LKG).
+    #[serde(default)]
+    pub offline_grace_max_days: Option<u32>,
 }
 
 /// Telemetry / metrics collection settings.
@@ -199,9 +234,131 @@ pub fn default_log_dir() -> String {
     }
 }
 
+/// Return OS-appropriate default trust provisioning directory (`%ProgramData%\Veyonix\trust` on Windows).
+pub fn default_trust_dir() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        format!("{root}\\Veyonix\\trust")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("VEYONIX_TRUST_DIR").unwrap_or_else(|_| "/var/lib/veyonix/trust".to_string())
+    }
+}
+
+fn is_valid_key_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_hex_64(hex: &str) -> bool {
+    let trimmed = hex.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates cryptographic key entries and strict Trust Anchor vs Policy Signing Key separation (DEF-023).
+pub fn validate_trust_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
+    let mut anchor_pubs = HashSet::new();
+    for (kid, pub_hex) in &policy.trust_anchors {
+        if !is_valid_key_id(kid) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "invalid trust_anchors keyId '{kid}'"
+            )));
+        }
+        if !is_valid_hex_64(pub_hex) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "trust_anchors['{kid}'] must be 64 hexadecimal characters"
+            )));
+        }
+        anchor_pubs.insert(pub_hex.trim().to_ascii_lowercase());
+    }
+
+    for (kid, pub_hex) in &policy.trusted_keys {
+        if !is_valid_key_id(kid) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "invalid trusted_keys keyId '{kid}'"
+            )));
+        }
+        if !is_valid_hex_64(pub_hex) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "trusted_keys['{kid}'] must be 64 hexadecimal characters"
+            )));
+        }
+        if policy.trust_anchors.contains_key(kid)
+            || anchor_pubs.contains(&pub_hex.trim().to_ascii_lowercase())
+        {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "key '{kid}' cannot be shared between trust_anchors and policy trusted_keys"
+            )));
+        }
+    }
+
+    for r in &policy.revoked_key_ids {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() && !is_valid_key_id(trimmed) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "invalid revoked_key_ids entry '{trimmed}'"
+            )));
+        }
+    }
+    for r in &policy.revoked_root_key_ids {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() && !is_valid_key_id(trimmed) {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "invalid revoked_root_key_ids entry '{trimmed}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a configuration or trust-provisioning file is NOT a symbolic link and
+/// conforms to restrictive host permissions (SYSTEM+Administrators DACL on Windows; mode 0600 on Unix).
+pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        ConfigError::InsecureConfigFile(format!("cannot inspect {}: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ConfigError::InsecureConfigFile(format!(
+            "refusing to load configuration or trust file from symbolic link: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(ConfigError::InsecureConfigFile(format!(
+            "configuration or trust path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    veyonix_crypto::verify_restricted_file_permissions(path).map_err(|e| {
+        ConfigError::InsecureConfigFile(format!("insecure permissions on {}: {e}", path.display()))
+    })?;
+    Ok(())
+}
+
 const EMBEDDED_DEFAULT_TOML: &str = include_str!("../../../config/agent.default.toml");
 
 pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
+    // Reject symlinks immediately before parsing any external config file
+    if let Some(path) = config_path {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            ConfigError::InsecureConfigFile(format!(
+                "failed to stat config file {}: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::InsecureConfigFile(format!(
+                "refusing to load agent config from symbolic link: {}",
+                path.display()
+            )));
+        }
+    }
+
     // Resolve the default-config path relative to the running binary.
     // T0K-RUST-002 (P0): Never probe build-machine CARGO_MANIFEST_DIR in production binaries;
     // compiled-in EMBEDDED_DEFAULT_TOML guarantees standalone boot without leaking build paths.
@@ -260,6 +417,14 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
         cfg.logging.log_dir = default_log_dir();
     }
     cfg.validate()?;
+    validate_trust_config(&cfg.policy)?;
+
+    // DEF-023: Enforce restrictive ACL/mode on external config file when enabled
+    if cfg.policy.enforce_config_permissions {
+        if let Some(path) = config_path {
+            validate_restricted_trust_file(path)?;
+        }
+    }
 
     Ok(cfg)
 }
@@ -286,5 +451,97 @@ mod tests {
         let dbg = format!("{ec:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-enrollment-token"));
+    }
+
+    #[test]
+    fn rejects_malformed_trust_keys_and_anchor_policy_key_overlap() {
+        let mut cfg = load(None).expect("default config should load");
+        assert!(cfg.policy.trusted_keys.is_empty());
+        assert!(cfg.policy.trust_anchors.is_empty());
+        assert!(cfg.policy.enforce_config_permissions);
+        assert_eq!(cfg.policy.clock_skew_tolerance_secs, 300);
+
+        // Malformed public key hex rejected
+        cfg.policy
+            .trust_anchors
+            .insert("root-1".to_string(), "not-hex".to_string());
+        assert!(matches!(
+            validate_trust_config(&cfg.policy),
+            Err(ConfigError::InvalidTrustConfig(_))
+        ));
+
+        // Same key ID or same public key hex shared across trust_anchors and trusted_keys rejected
+        let valid_pub = "a".repeat(64);
+        cfg.policy.trust_anchors.clear();
+        cfg.policy
+            .trust_anchors
+            .insert("root-1".to_string(), valid_pub.clone());
+        cfg.policy
+            .trusted_keys
+            .insert("policy-1".to_string(), valid_pub);
+        assert!(matches!(
+            validate_trust_config(&cfg.policy),
+            Err(ConfigError::InvalidTrustConfig(_))
+        ));
+
+        // Disjoint valid anchors and policy keys accepted
+        cfg.policy
+            .trusted_keys
+            .insert("policy-1".to_string(), "b".repeat(64));
+        assert!(validate_trust_config(&cfg.policy).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_permissive_or_symlinked_config_files_and_accepts_mode_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("veyonix_cfg_acl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_file = dir.join("agent.toml");
+        std::fs::write(&cfg_file, "[policy]\nenforce_config_permissions = true\n").unwrap();
+
+        // Permissive 0644 file MUST fail closed when enforce_config_permissions = true
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load(Some(&cfg_file)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // Symlink MUST fail closed immediately
+        let link_path = dir.join("agent-link.toml");
+        symlink(&cfg_file, &link_path).unwrap();
+        assert!(matches!(
+            load(Some(&link_path)),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // Restricted 0600 file MUST succeed
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(Some(&cfg_file)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wix_installer_protects_config_and_trust_directory_with_valid_strict_sddl() {
+        let wxs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../installer/windows/veyonix-agent.wxs");
+        let wxs = std::fs::read_to_string(&wxs_path).expect("veyonix-agent.wxs must exist");
+
+        assert!(wxs.contains("AllowDowngrades=\"no\""));
+        assert!(wxs.contains("NeverOverwrite=\"yes\""));
+        assert!(wxs.contains("Id=\"VEYONIXTRUST\""));
+        assert!(wxs.contains("Id=\"RestrictedTrustDirectory\""));
+        assert!(wxs.contains("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        assert!(wxs.contains("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+
+        // Validate both Windows SDDL strings through the actual fail-closed SDDL validator
+        veyonix_crypto::validate_windows_dacl_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+            .expect("directory SDDL must pass strict SY+BA validation");
+        veyonix_crypto::validate_windows_dacl_sddl("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+            .expect("file SDDL must pass strict SY+BA validation");
     }
 }
