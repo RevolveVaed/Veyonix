@@ -1557,6 +1557,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_powershell_scripts_parse_cleanly_and_verifiers_fail_closed() {
+        // When invoked from PowerShell 7 (`pwsh.exe` in CI), inherited `PSModulePath` prevents
+        // Windows PowerShell 5.1 (`powershell.exe`) from autoloading built-in utility modules.
+        fn ps51_cmd() -> std::process::Command {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.env_remove("PSModulePath");
+            cmd
+        }
+
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let scripts = [
             repo_root.join("apps/agent/installer/windows/build-and-sign-msi.ps1"),
@@ -1573,7 +1581,7 @@ mod tests {
                 "$tokens = $null; $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_.ToString() }}; exit 1 }}",
                 script.display().to_string().replace('\'', "''")
             );
-            let out = std::process::Command::new("powershell.exe")
+            let out = ps51_cmd()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
                 .output()
                 .expect("powershell.exe must execute on Windows");
@@ -1593,12 +1601,20 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let fake_msi = tmp.join("unsigned-test.msi");
         let fake_manifest = tmp.join("unsigned-manifest.json");
+        let fake_signed_manifest = tmp.join("bad-signed-manifest.json");
+        let fake_keys = tmp.join("trusted-keys.json");
         std::fs::write(&fake_msi, b"SYNTHETIC_UNSIGNED_MSI_BYTES").unwrap();
         std::fs::write(&fake_manifest, r#"{"product":"veyonix-agent"}"#).unwrap();
+        std::fs::write(
+            &fake_signed_manifest,
+            r#"{"formatVersion":1,"signingDomain":"VEYONIX-UPDATE-MANIFEST-V1","keyId":"k1","payload":"{}","signature":"00"}"#,
+        )
+        .unwrap();
+        std::fs::write(&fake_keys, r#"{"trustedKeys":{},"revokedKeyIds":[]}"#).unwrap();
 
         let verify_script =
             repo_root.join("scripts/windows/release/Verify-AuthenticodeAndRelease.ps1");
-        let out = std::process::Command::new("powershell.exe")
+        let out = ps51_cmd()
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1642,10 +1658,52 @@ mod tests {
             serde_json::json!("FAIL")
         );
 
+        // 2b. Prove Invoke-NativeCommand handles stderr-emitting non-zero native exe cleanly in PS 5.1
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let whoami_exe = PathBuf::from(&sys_root).join("System32").join("whoami.exe");
+        let out_native_err = ps51_cmd()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                verify_script.to_str().unwrap(),
+                "-MsiPath",
+                fake_msi.to_str().unwrap(),
+                "-ManifestPath",
+                fake_signed_manifest.to_str().unwrap(),
+                "-TrustedReleaseKeysPath",
+                fake_keys.to_str().unwrap(),
+                "-ReleaseSignerPath",
+                whoami_exe.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Verify-AuthenticodeAndRelease.ps1 native stderr test must execute");
+        assert!(!out_native_err.status.success());
+        let parsed_err: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&out_native_err.stdout)).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "Verify-AuthenticodeAndRelease.ps1 must emit valid JSON even when native verifier writes to stderr: {e}\nstdout={}\nstderr={}",
+                        String::from_utf8_lossy(&out_native_err.stdout),
+                        String::from_utf8_lossy(&out_native_err.stderr)
+                    )
+                },
+            );
+        assert_eq!(
+            parsed_err["manifestDigestCheck"]["status"],
+            serde_json::json!("FAIL")
+        );
+        assert!(parsed_err["manifestDigestCheck"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("veyonix-release-signer verify rejected manifest"));
+
         // 3. Live Windows PowerShell 5.1 fail-closed execution of Test-NtfsDacls.ps1 Q09 missing binary
         let dacl_script = repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1");
         let missing_bin = tmp.join("nonexistent-agent.exe");
-        let dacl_out = std::process::Command::new("powershell.exe")
+        let dacl_out = ps51_cmd()
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1687,7 +1745,7 @@ mod tests {
         // 4. Live Windows PowerShell 5.1 fail-closed execution of Test-TrustAndPolicyLifecycle.ps1 missing binary
         let life_script =
             repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1");
-        let life_out = std::process::Command::new("powershell.exe")
+        let life_out = ps51_cmd()
             .args([
                 "-NoProfile",
                 "-NonInteractive",
