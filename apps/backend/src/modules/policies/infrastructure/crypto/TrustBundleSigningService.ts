@@ -19,6 +19,7 @@ import {
   type ParsedEd25519SigningKey,
 } from './PolicyEnvelopeCrypto';
 import { signTrustBundleEnvelope } from './TrustBundleCrypto';
+import type { SigningProviderHealth } from './SigningProvider';
 
 export class TrustBundleSigningUnavailableError extends AppError {
   constructor(
@@ -183,6 +184,27 @@ export class TrustBundleSigningService {
       publicKeyHex: this.activeSlot.signingKey.publicKeyHex,
       keyFingerprint: this.activeSlot.signingKey.keyFingerprint,
       revokedKeyIds: Array.from(this.revokedKeyIds),
+    };
+  }
+
+  public async getProviderHealth(): Promise<SigningProviderHealth> {
+    const meta = this.getPublicMetadata();
+    return {
+      providerKind: 'LOCAL_DEV_ENV',
+      role: 'TRUST_ANCHOR',
+      algorithm: 'Ed25519',
+      hardwareBacked: false,
+      available: meta.available,
+      status: meta.available ? 'HEALTHY' : 'UNAVAILABLE',
+      keyId: meta.keyId,
+      publicKeyHex: meta.publicKeyHex,
+      keyFingerprint: meta.keyFingerprint,
+      maxRawPayloadBytes: null,
+      revokedKeyIds: meta.revokedKeyIds,
+      detail: meta.available
+        ? 'Environment/mounted-file Ed25519 trust-anchor signer active (offline air-gapped HSM root ceremony required for production).'
+        : (this.unavailableReason ?? 'Trust anchor signing key unavailable.'),
+      checkedAt: new Date().toISOString(),
     };
   }
 

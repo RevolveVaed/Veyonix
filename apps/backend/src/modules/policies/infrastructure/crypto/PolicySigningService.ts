@@ -24,6 +24,7 @@ import {
   validatePolicyKeyId,
   type ParsedEd25519SigningKey,
 } from './PolicyEnvelopeCrypto';
+import type { SigningProviderHealth } from './SigningProvider';
 
 export class PolicySigningUnavailableError extends AppError {
   constructor(message = 'Policy signing service is unavailable; refusing unsigned delivery.') {
@@ -212,6 +213,27 @@ export class PolicySigningService {
       publicKeyHex: this.activeSlot.signingKey.publicKeyHex,
       keyFingerprint: this.activeSlot.signingKey.keyFingerprint,
       revokedKeyIds: Array.from(this.revokedKeyIds),
+    };
+  }
+
+  public async getProviderHealth(): Promise<SigningProviderHealth> {
+    const meta = this.getPublicMetadata();
+    return {
+      providerKind: 'LOCAL_DEV_ENV',
+      role: 'POLICY_SIGNING',
+      algorithm: 'Ed25519',
+      hardwareBacked: false,
+      available: meta.available,
+      status: meta.available ? 'HEALTHY' : 'UNAVAILABLE',
+      keyId: meta.keyId,
+      publicKeyHex: meta.publicKeyHex,
+      keyFingerprint: meta.keyFingerprint,
+      maxRawPayloadBytes: null,
+      revokedKeyIds: meta.revokedKeyIds,
+      detail: meta.available
+        ? 'Environment/mounted-file Ed25519 policy signer active (production KMS/HSM adapter pending external custody provisioning).'
+        : (this.unavailableReason ?? 'Policy signing key unavailable.'),
+      checkedAt: new Date().toISOString(),
     };
   }
 

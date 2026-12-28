@@ -77,3 +77,78 @@ export interface CompiledPolicyRollbackMetadata {
   actorId: string;
   rolledBackAt: string;
 }
+
+// ============================================================
+// Offline Revocation & Trust Freshness Observability (DEF-030)
+// ============================================================
+
+export type TrustBundleObservabilityStatus =
+  | 'FRESH'
+  | 'AUTHENTIC_STALE'
+  | 'EXPIRED_BY_POLICY'
+  | 'INVALID'
+  | 'REVOKED'
+  | 'UNAVAILABLE'
+  | 'UNPROVISIONED';
+
+export type RevocationSyncStatus = 'SYNCHRONIZED' | 'LAGGING' | 'UNPROVISIONED' | 'NOT_PUBLISHED';
+
+export interface AgentTrustPostureReport {
+  bundleVersion?: number;
+  lastTrustSyncAt?: string;
+  trustBundleStatus: TrustBundleObservabilityStatus;
+  policySequence?: number;
+  offlineDurationSecs?: number;
+  clockRollbackDetected: boolean;
+  reconnectedAfterOffline: boolean;
+  revokedKeyCount?: number;
+}
+
+export interface OrganizationTrustFreshnessPolicy {
+  organizationId: string;
+  maxTrustBundleStalenessHours: number | null;
+  offlineAlertThresholdHours: number;
+  checkinExpectedIntervalMins: number;
+  enforceStaleBundleExpiry: boolean;
+  escalationSeverity: 'INFO' | 'WARNING' | 'CRITICAL';
+  updatedAt: string | null;
+}
+
+export interface DeviceRevocationObservabilityEntry {
+  deviceId: string;
+  hostname: string;
+  status: string;
+  trustBundleVersion: number | null;
+  latestOrgBundleVersion: number | null;
+  revocationSyncStatus: RevocationSyncStatus;
+  trustBundleStatus: TrustBundleObservabilityStatus;
+  lastTrustSyncAt: string | null;
+  lastPolicySequence: number | null;
+  lastSeenAt: string;
+  timeOfflineSecs: number;
+  clockRollbackDetectedAt: string | null;
+  lastReconnectedAt: string | null;
+  alertTriggered: boolean;
+  alertReasons: string[];
+}
+
+export interface FleetRevocationObservabilitySummary {
+  organizationId: string;
+  latestOrgBundleVersion: number | null;
+  latestOrgBundleIssuedAt: string | null;
+  policy: OrganizationTrustFreshnessPolicy;
+  counts: {
+    totalDevices: number;
+    fresh: number;
+    authenticStale: number;
+    expiredByPolicy: number;
+    invalid: number;
+    revoked: number;
+    unavailable: number;
+    unprovisioned: number;
+    revocationLagging: number;
+    offlineAlertDevices: number;
+    clockRollbackAlerts: number;
+  };
+  devices: DeviceRevocationObservabilityEntry[];
+}

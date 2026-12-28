@@ -65,6 +65,9 @@ enum IdentityAuditAction {
   TRUST_KEY_ROTATED
   TRUST_KEY_REVOKED
   TRUST_ANCHOR_PROVISIONED
+  TRUST_POLICY_UPDATED
+  DEVICE_CLOCK_ROLLBACK_ALERT
+  DEVICE_RECONNECTED_TRUST_SYNC
   COMMAND_ISSUED
   COMMAND_COMPLETED
   SITE_CREATED
@@ -170,6 +173,7 @@ model Organization {
   policyRollbacks   PolicyRollback[]
   policyTrustKeys   PolicyTrustKey[]
   signedTrustBundles SignedTrustBundle[]
+  trustPolicy       OrganizationTrustPolicy?
   createdAt         DateTime                 @default(now())
   updatedAt        DateTime                 @updatedAt
   deletedAt        DateTime?
@@ -522,11 +526,18 @@ model Device {
   enrollmentMethod EnrollmentMethod @default(MANUAL)
   revokedAt        DateTime?
   revokedReason    String?
-  lastPolicyHash   String?
-  lastIp           String?
-  latestMetrics    Json?
-  lastSeenAt       DateTime         @default(now())
-  createdAt        DateTime         @default(now())
+  lastPolicyHash          String?
+  lastIp                  String?
+  latestMetrics           Json?
+  lastSeenAt              DateTime         @default(now())
+  trustBundleVersion      Int?
+  trustBundleSyncedAt     DateTime?
+  trustBundleStatus       String?
+  lastPolicySequence      Int?
+  clockRollbackDetectedAt DateTime?
+  lastOfflineDurationSecs Int?
+  lastReconnectedAt       DateTime?
+  createdAt               DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
   deletedAt        DateTime?
 
@@ -1004,4 +1015,26 @@ model PrivacyDataRequest {
   @@index([organizationId, requestType, createdAt])
   @@index([organizationId, subjectType, subjectId])
   @@map("privacy_data_requests")
+}
+
+// ================================================================
+// OFFLINE REVOCATION & TRUST FRESHNESS POLICY (VEYONIX-T0M.10 — DEF-030)
+// ================================================================
+
+model OrganizationTrustPolicy {
+  id                           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId                     String?      @db.Uuid
+  organizationId               String       @unique @db.Uuid
+  organization                 Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  maxTrustBundleStalenessHours Int?         @default(720)
+  offlineAlertThresholdHours   Int          @default(72)
+  checkinExpectedIntervalMins  Int          @default(60)
+  enforceStaleBundleExpiry     Boolean      @default(false)
+  escalationSeverity           String       @default("WARNING")
+  updatedBy                    String?      @db.Uuid
+  createdAt                    DateTime     @default(now())
+  updatedAt                    DateTime     @updatedAt
+
+  @@index([tenantId, organizationId])
+  @@map("organization_trust_policies")
 }

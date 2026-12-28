@@ -17,7 +17,12 @@ import type { Prisma, PrismaClient, TrustKeyRole, TrustKeyStatus } from '@/gener
 import { z } from 'zod';
 import { uuidv7 } from 'uuidv7';
 import type {
+  DeviceRevocationObservabilityEntry,
+  FleetRevocationObservabilitySummary,
+  OrganizationTrustFreshnessPolicy,
+  RevocationSyncStatus,
   SignedTrustBundleEnvelope,
+  TrustBundleObservabilityStatus,
   TrustBundlePayload,
   TrustPolicySigningKeyEntry,
   TrustRootAnchorEntry,
@@ -85,6 +90,35 @@ const RevokeKeyBodySchema = z.object({
   validityDays: z.coerce.number().int().min(1).max(3650).optional().default(90),
   organizationId: z.string().uuid().optional(),
 });
+
+const UpdateFreshnessPolicyBodySchema = z.object({
+  maxTrustBundleStalenessHours: z.coerce.number().int().min(1).max(87600).nullable().optional(),
+  offlineAlertThresholdHours: z.coerce.number().int().min(1).max(8760).optional(),
+  checkinExpectedIntervalMins: z.coerce.number().int().min(1).max(10080).optional(),
+  enforceStaleBundleExpiry: z.boolean().optional(),
+  escalationSeverity: z.enum(['INFO', 'WARNING', 'CRITICAL']).optional(),
+  organizationId: z.string().uuid().optional(),
+});
+
+const VALID_OBSERVABILITY_STATUSES = new Set<TrustBundleObservabilityStatus>([
+  'FRESH',
+  'AUTHENTIC_STALE',
+  'EXPIRED_BY_POLICY',
+  'INVALID',
+  'REVOKED',
+  'UNAVAILABLE',
+  'UNPROVISIONED',
+]);
+
+function normalizeObservabilityStatus(
+  raw: string | null | undefined,
+  bundleVersion: number | null,
+): TrustBundleObservabilityStatus {
+  if (raw && VALID_OBSERVABILITY_STATUSES.has(raw as TrustBundleObservabilityStatus)) {
+    return raw as TrustBundleObservabilityStatus;
+  }
+  return bundleVersion && bundleVersion > 0 ? 'FRESH' : 'UNPROVISIONED';
+}
 
 export interface TrustLifecycleControllerDeps {
   prisma: PrismaClient;
@@ -790,5 +824,331 @@ export class TrustLifecycleController {
 
     await this.publishCachePostCommit(orgId, published);
     await reply.status(200).send({ success: true, data: published });
+  }
+
+  /**
+   * GET /api/v1/policies/trust/freshness-policy (DEF-030)
+   * Returns organization-configurable offline trust-bundle staleness & alert thresholds.
+   */
+  async getFreshnessPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const orgId = this.requireOrgId(request);
+    await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.read');
+
+    const policy = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx) => {
+      const row = await tx.organizationTrustPolicy.findUnique({
+        where: { organizationId: orgId },
+      });
+      return this.formatFreshnessPolicy(orgId, row);
+    });
+
+    await reply.status(200).send({ success: true, data: policy });
+  }
+
+  /**
+   * PUT /api/v1/policies/trust/freshness-policy (DEF-030)
+   * Updates organization-configurable offline staleness, alert, and escalation settings.
+   */
+  async updateFreshnessPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const orgId = this.requireOrgId(request);
+    const dto = UpdateFreshnessPolicyBodySchema.parse(request.body ?? {});
+    this.assertNotForgedOrg(orgId, dto.organizationId);
+    await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.manage');
+
+    const updated = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
+      const row = await tx.organizationTrustPolicy.upsert({
+        where: { organizationId: orgId },
+        update: {
+          ...(dto.maxTrustBundleStalenessHours !== undefined
+            ? { maxTrustBundleStalenessHours: dto.maxTrustBundleStalenessHours }
+            : {}),
+          ...(dto.offlineAlertThresholdHours !== undefined
+            ? { offlineAlertThresholdHours: dto.offlineAlertThresholdHours }
+            : {}),
+          ...(dto.checkinExpectedIntervalMins !== undefined
+            ? { checkinExpectedIntervalMins: dto.checkinExpectedIntervalMins }
+            : {}),
+          ...(dto.enforceStaleBundleExpiry !== undefined
+            ? { enforceStaleBundleExpiry: dto.enforceStaleBundleExpiry }
+            : {}),
+          ...(dto.escalationSeverity !== undefined
+            ? { escalationSeverity: dto.escalationSeverity }
+            : {}),
+          updatedBy: request.user!.id,
+        },
+        create: {
+          tenantId: rlsCtx.tenantId,
+          organizationId: orgId,
+          maxTrustBundleStalenessHours:
+            dto.maxTrustBundleStalenessHours === undefined ? 720 : dto.maxTrustBundleStalenessHours,
+          offlineAlertThresholdHours: dto.offlineAlertThresholdHours ?? 72,
+          checkinExpectedIntervalMins: dto.checkinExpectedIntervalMins ?? 60,
+          enforceStaleBundleExpiry: dto.enforceStaleBundleExpiry ?? false,
+          escalationSeverity: dto.escalationSeverity ?? 'WARNING',
+          updatedBy: request.user!.id,
+        },
+      });
+
+      const formatted = this.formatFreshnessPolicy(orgId, row);
+      await this.deps.auditLogger.log({
+        action: 'TRUST_POLICY_UPDATED',
+        actorId: request.user!.id,
+        targetId: row.id,
+        organizationId: orgId,
+        source: 'WEB',
+        severity: 'INFO',
+        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+        ipAddress: request.ip,
+        details: {
+          maxTrustBundleStalenessHours: formatted.maxTrustBundleStalenessHours,
+          offlineAlertThresholdHours: formatted.offlineAlertThresholdHours,
+          checkinExpectedIntervalMins: formatted.checkinExpectedIntervalMins,
+          enforceStaleBundleExpiry: formatted.enforceStaleBundleExpiry,
+          escalationSeverity: formatted.escalationSeverity,
+        },
+      });
+
+      return formatted;
+    });
+
+    await reply.status(200).send({ success: true, data: updated });
+  }
+
+  /**
+   * GET /api/v1/policies/trust/observability (DEF-030)
+   * Returns privacy-preserving, tenant-isolated fleet revocation freshness and offline
+   * posture observability (zero secrets, zero raw keys, zero policy payloads).
+   */
+  async getRevocationObservability(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    if (!request.user) {
+      await reply.status(401).send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Not authenticated.' },
+      });
+      return;
+    }
+
+    const orgId = this.requireOrgId(request);
+    await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.read');
+
+    const nowMs = Date.now();
+    const summary: FleetRevocationObservabilitySummary = await withOrgContextForOrg(
+      this.deps.prisma,
+      orgId,
+      async (tx) => {
+        const [latestBundle, policyRow, devices] = await Promise.all([
+          tx.signedTrustBundle.findFirst({
+            where: { organizationId: orgId },
+            orderBy: { bundleVersion: 'desc' },
+            select: { bundleVersion: true, issuedAt: true },
+          }),
+          tx.organizationTrustPolicy.findUnique({ where: { organizationId: orgId } }),
+          tx.device.findMany({
+            where: { organizationId: orgId, deletedAt: null },
+            orderBy: { lastSeenAt: 'asc' },
+            take: 500,
+            select: {
+              id: true,
+              hostname: true,
+              status: true,
+              lastSeenAt: true,
+              trustBundleVersion: true,
+              trustBundleSyncedAt: true,
+              trustBundleStatus: true,
+              lastPolicySequence: true,
+              clockRollbackDetectedAt: true,
+              lastOfflineDurationSecs: true,
+              lastReconnectedAt: true,
+            },
+          }),
+        ]);
+
+        const policy = this.formatFreshnessPolicy(orgId, policyRow);
+        const latestVer = latestBundle?.bundleVersion ?? null;
+        const offlineAlertSecs = policy.offlineAlertThresholdHours * 3600;
+        const maxStaleSecs =
+          policy.maxTrustBundleStalenessHours !== null
+            ? policy.maxTrustBundleStalenessHours * 3600
+            : null;
+
+        const counts = {
+          totalDevices: devices.length,
+          fresh: 0,
+          authenticStale: 0,
+          expiredByPolicy: 0,
+          invalid: 0,
+          revoked: 0,
+          unavailable: 0,
+          unprovisioned: 0,
+          revocationLagging: 0,
+          offlineAlertDevices: 0,
+          clockRollbackAlerts: 0,
+        };
+
+        const entries: DeviceRevocationObservabilityEntry[] = devices.map((d) => {
+          const observedOfflineSecs = Math.max(
+            0,
+            Math.floor((nowMs - d.lastSeenAt.getTime()) / 1000),
+          );
+          const timeOfflineSecs = Math.max(observedOfflineSecs, d.lastOfflineDurationSecs ?? 0);
+          let bundleStatus = normalizeObservabilityStatus(
+            d.trustBundleStatus,
+            d.trustBundleVersion,
+          );
+
+          if (
+            bundleStatus === 'AUTHENTIC_STALE' &&
+            policy.enforceStaleBundleExpiry &&
+            maxStaleSecs !== null &&
+            timeOfflineSecs > maxStaleSecs
+          ) {
+            bundleStatus = 'EXPIRED_BY_POLICY';
+          }
+
+          let syncStatus: RevocationSyncStatus;
+          if (latestVer === null) {
+            syncStatus = 'NOT_PUBLISHED';
+          } else if (d.trustBundleVersion === null || d.trustBundleVersion === 0) {
+            syncStatus = 'UNPROVISIONED';
+          } else if (d.trustBundleVersion < latestVer) {
+            syncStatus = 'LAGGING';
+          } else {
+            syncStatus = 'SYNCHRONIZED';
+          }
+
+          const alertReasons: string[] = [];
+          if (syncStatus === 'LAGGING') {
+            counts.revocationLagging += 1;
+            alertReasons.push(
+              `Trust bundle behind organization latest (device v${d.trustBundleVersion} < org v${latestVer})`,
+            );
+          }
+          if (timeOfflineSecs >= offlineAlertSecs) {
+            counts.offlineAlertDevices += 1;
+            alertReasons.push(
+              `Offline duration (${timeOfflineSecs}s) meets/exceeds alert threshold (${offlineAlertSecs}s)`,
+            );
+          }
+          if (d.clockRollbackDetectedAt) {
+            counts.clockRollbackAlerts += 1;
+            alertReasons.push('Host clock rollback detected');
+          }
+          if (
+            bundleStatus === 'EXPIRED_BY_POLICY' ||
+            bundleStatus === 'INVALID' ||
+            bundleStatus === 'REVOKED'
+          ) {
+            alertReasons.push(`Trust bundle state is ${bundleStatus}`);
+          }
+
+          switch (bundleStatus) {
+            case 'FRESH':
+              counts.fresh += 1;
+              break;
+            case 'AUTHENTIC_STALE':
+              counts.authenticStale += 1;
+              break;
+            case 'EXPIRED_BY_POLICY':
+              counts.expiredByPolicy += 1;
+              break;
+            case 'INVALID':
+              counts.invalid += 1;
+              break;
+            case 'REVOKED':
+              counts.revoked += 1;
+              break;
+            case 'UNAVAILABLE':
+              counts.unavailable += 1;
+              break;
+            case 'UNPROVISIONED':
+              counts.unprovisioned += 1;
+              break;
+          }
+
+          return {
+            deviceId: d.id,
+            hostname: d.hostname,
+            status: d.status,
+            trustBundleVersion: d.trustBundleVersion,
+            latestOrgBundleVersion: latestVer,
+            revocationSyncStatus: syncStatus,
+            trustBundleStatus: bundleStatus,
+            lastTrustSyncAt: d.trustBundleSyncedAt ? d.trustBundleSyncedAt.toISOString() : null,
+            lastPolicySequence: d.lastPolicySequence,
+            lastSeenAt: d.lastSeenAt.toISOString(),
+            timeOfflineSecs,
+            clockRollbackDetectedAt: d.clockRollbackDetectedAt
+              ? d.clockRollbackDetectedAt.toISOString()
+              : null,
+            lastReconnectedAt: d.lastReconnectedAt ? d.lastReconnectedAt.toISOString() : null,
+            alertTriggered: alertReasons.length > 0,
+            alertReasons,
+          };
+        });
+
+        return {
+          organizationId: orgId,
+          latestOrgBundleVersion: latestVer,
+          latestOrgBundleIssuedAt: latestBundle ? latestBundle.issuedAt.toISOString() : null,
+          policy,
+          counts,
+          devices: entries,
+        };
+      },
+    );
+
+    await reply.status(200).send({ success: true, data: summary });
+  }
+
+  private formatFreshnessPolicy(
+    organizationId: string,
+    row: {
+      maxTrustBundleStalenessHours: number | null;
+      offlineAlertThresholdHours: number;
+      checkinExpectedIntervalMins: number;
+      enforceStaleBundleExpiry: boolean;
+      escalationSeverity: string;
+      updatedAt: Date;
+    } | null,
+  ): OrganizationTrustFreshnessPolicy {
+    if (!row) {
+      return {
+        organizationId,
+        maxTrustBundleStalenessHours: 720,
+        offlineAlertThresholdHours: 72,
+        checkinExpectedIntervalMins: 60,
+        enforceStaleBundleExpiry: false,
+        escalationSeverity: 'WARNING',
+        updatedAt: null,
+      };
+    }
+    const sev =
+      row.escalationSeverity === 'INFO' || row.escalationSeverity === 'CRITICAL'
+        ? row.escalationSeverity
+        : 'WARNING';
+    return {
+      organizationId,
+      maxTrustBundleStalenessHours: row.maxTrustBundleStalenessHours,
+      offlineAlertThresholdHours: row.offlineAlertThresholdHours,
+      checkinExpectedIntervalMins: row.checkinExpectedIntervalMins,
+      enforceStaleBundleExpiry: row.enforceStaleBundleExpiry,
+      escalationSeverity: sev,
+      updatedAt: row.updatedAt.toISOString(),
+    };
   }
 }
