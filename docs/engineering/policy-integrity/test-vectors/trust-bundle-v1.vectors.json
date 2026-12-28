@@ -1,0 +1,122 @@
+{
+  "warning": "TEST_ONLY_RFC8032_VECTORS_NEVER_USE_IN_PRODUCTION",
+  "protocol": "VEYONIX-TRUST-BUNDLE-V1",
+  "formatVersion": 1,
+  "referenceNowUtc": "2026-12-28T15:30:00.000Z",
+  "audience": {
+    "organizationA": "0195f2c0-0000-7000-8000-000000000001",
+    "organizationB": "0195f2c0-0000-7000-8000-000000000002"
+  },
+  "publicKeys": {
+    "trust-root-test-v1": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "trust-root-test-v2": "b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc",
+    "trust-root-test-v3": "b0070b39a2a84a82ed51fd517f8f0239faf0d704076dcdeefe8f91f6210fc71a",
+    "policy-signing-test-v0": "8360d41e8e67705f297356e4ce96013083933662eff224d3738148b184e105ad",
+    "policy-signing-test-v1": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "policy-signing-test-v2": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+  },
+  "sequentialValidVectors": [
+    {
+      "name": "v1_initial_bundle",
+      "payloadSha256": "1755a1dc57e1c9563c4612133ac15f78a88b70926d0e1180e56e7b8ae397ee60",
+      "envelope": {
+        "formatVersion": 1,
+        "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+        "issuerKeyId": "trust-root-test-v1",
+        "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000101\",\"bundleVersion\":1,\"expiresAt\":\"2027-03-28T10:00:00.000Z\",\"issuedAt\":\"2026-12-28T10:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v1\",\"publicKeyHex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v1\",\"publicKeyHex\":\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+        "signature": "99db3c91842940582aacfe2081db75cd6ea4261671b29bd378c35efca9b6058933878a42b0a4246daac3b17518727f33ca867b6353aa61119cca226374621000"
+      }
+    },
+    {
+      "name": "v2_policy_key_rotation_and_revocation",
+      "payloadSha256": "f3c1532193a5d88e6d3272c495424edf331050624944fb967b3879f9ca835ff0",
+      "envelope": {
+        "formatVersion": 1,
+        "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+        "issuerKeyId": "trust-root-test-v1",
+        "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000102\",\"bundleVersion\":2,\"expiresAt\":\"2027-03-28T11:00:00.000Z\",\"issuedAt\":\"2026-12-28T11:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v1\",\"publicKeyHex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"status\":\"ACTIVE\"},{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"},{\"keyId\":\"policy-signing-test-v0\",\"publicKeyHex\":\"8360d41e8e67705f297356e4ce96013083933662eff224d3738148b184e105ad\",\"revocationReason\":\"Routine test revocation\",\"status\":\"REVOKED\"}],\"revokedPolicyKeyIds\":[\"policy-signing-test-v0\"],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v1\",\"publicKeyHex\":\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+        "signature": "f8ce4070ac7ed3b90b55f1285aba78b313a941295834a2514de88f1d4ab40a55c5d60d1c622fa06692a2f74b65a21c8fb071067fa3778b3865bb6bf21bd9c208"
+      }
+    },
+    {
+      "name": "v3_root_transition_overlap",
+      "payloadSha256": "41f2a74e5d9414e2e8db3b6e75223e41d1180e25e0db463478da7f299a9ecc88",
+      "envelope": {
+        "formatVersion": 1,
+        "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+        "issuerKeyId": "trust-root-test-v1",
+        "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000103\",\"bundleVersion\":3,\"expiresAt\":\"2027-03-28T12:00:00.000Z\",\"issuedAt\":\"2026-12-28T12:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[\"policy-signing-test-v0\",\"policy-signing-test-v1\"],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v1\",\"publicKeyHex\":\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\",\"status\":\"ACTIVE\"},{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+        "signature": "dcae4a98dd196fb61ac6ea979cd26928eb980037a2d03bc558e8dcce14dd86db02325ad1f109c8266c9db6f630a358b6c3ed6a178194570beb2ab6f18d06250e"
+      }
+    },
+    {
+      "name": "v4_root_transition_complete_revoke_root1",
+      "payloadSha256": "6642d2cd8b61ec68379d4f196bc01429dc2a0f391829e5895ff5b7509321a6f0",
+      "envelope": {
+        "formatVersion": 1,
+        "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+        "issuerKeyId": "trust-root-test-v2",
+        "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000104\",\"bundleVersion\":4,\"expiresAt\":\"2027-03-28T13:00:00.000Z\",\"issuedAt\":\"2026-12-28T13:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[\"policy-signing-test-v0\",\"policy-signing-test-v1\"],\"revokedRootKeyIds\":[\"trust-root-test-v1\"],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v1\",\"publicKeyHex\":\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\",\"revocationReason\":\"Rotated to root-v2\",\"status\":\"REVOKED\"},{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+        "signature": "26b44e2f7c70044db15246f949f93a4b15c9e3c32ad020cd5207e37a9e6f30333b7b5c997f775590cc8afbfc26593665f4492c3d1be3d5c8b3bbf40169af6406"
+      }
+    }
+  ],
+  "negativeVectors": {
+    "signedByPolicyKeyNotAnchor": {
+      "formatVersion": 1,
+      "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+      "issuerKeyId": "policy-signing-test-v1",
+      "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000105\",\"bundleVersion\":5,\"expiresAt\":\"2027-03-28T14:00:00.000Z\",\"issuedAt\":\"2026-12-28T14:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+      "signature": "c11ce8ecf4a4962c42113794fc56790b900c81e72d3ca0a95b7dfafbf044996a1cb84a911b518b645e8613d7518050f4dcda3aa371cb1ed7ecba34cfffd10807"
+    },
+    "signedByRevokedRoot1": {
+      "formatVersion": 1,
+      "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+      "issuerKeyId": "trust-root-test-v1",
+      "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000106\",\"bundleVersion\":5,\"expiresAt\":\"2027-03-28T14:00:00.000Z\",\"issuedAt\":\"2026-12-28T14:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v1\",\"publicKeyHex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v1\",\"publicKeyHex\":\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+      "signature": "4648c242495e8bd19928f856732a8c756bd8c5f6ceb744eab4b3f5750fb6af3255ca5299fa60a03b0f45e0bd009cf674a5c7e625319f24d817c931f08700fe0a"
+    },
+    "wrongOrganizationAudience": {
+      "formatVersion": 1,
+      "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+      "issuerKeyId": "trust-root-test-v2",
+      "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000107\",\"bundleVersion\":5,\"expiresAt\":\"2027-03-28T14:00:00.000Z\",\"issuedAt\":\"2026-12-28T14:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000002\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+      "signature": "c42ffdba1fa0ad60530c7bda4662f626aebb8128109f8e94210cbf7c92626ec5857b3efd058b6025b32f6360edde0f21496451a19ee8d95f6948b84750ddd80b"
+    },
+    "invalidTransitionZeroActiveRoots": {
+      "formatVersion": 1,
+      "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+      "issuerKeyId": "trust-root-test-v2",
+      "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000108\",\"bundleVersion\":5,\"expiresAt\":\"2027-03-28T14:00:00.000Z\",\"issuedAt\":\"2026-12-28T14:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[\"trust-root-test-v2\"],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"REVOKED\"}],\"scope\":\"ORGANIZATION\"}",
+      "signature": "b5c4ddf906cbc3d7d377d4dd8459dd1315d6771ccb9f50db0b7d1d206dc6cd61cecb191678f47f62d781ec5fd72d378217bda6185bcc739ceb3136dbf0648605"
+    },
+    "keyRoleSeparationViolation": {
+      "formatVersion": 1,
+      "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+      "issuerKeyId": "trust-root-test-v2",
+      "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000109\",\"bundleVersion\":5,\"expiresAt\":\"2027-03-28T14:00:00.000Z\",\"issuedAt\":\"2026-12-28T14:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-cloned-root\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[],\"revokedRootKeyIds\":[],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v2\",\"publicKeyHex\":\"b041905513de467aa0989fd9ec28e180161b013094ecff87c6ec883329e69afc\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+      "signature": "8a8da87b3472e10b1bc8e0bf69634d5ff4acf237164b87b171d5405c00466d104c6ebe79e0cce469a002ef5f03dc7d6190b2918cead7b7e743b5cef179b69601"
+    }
+  },
+  "compromisedRootRecovery": {
+    "provisioningArtifact": {
+      "formatVersion": 1,
+      "artifactType": "VEYONIX-TRUST-PROVISIONING-V1",
+      "provisioningId": "prov-recovery-test-002",
+      "provisioningVersion": 2,
+      "organizationId": "0195f2c0-0000-7000-8000-000000000001",
+      "trustAnchors": {
+        "trust-root-test-v3": "b0070b39a2a84a82ed51fd517f8f0239faf0d704076dcdeefe8f91f6210fc71a"
+      },
+      "initialTrustBundle": {
+        "formatVersion": 1,
+        "signingDomain": "VEYONIX-TRUST-BUNDLE-V1",
+        "issuerKeyId": "trust-root-test-v3",
+        "payload": "{\"bundleId\":\"0195f2c0-0000-7000-8000-000000000201\",\"bundleVersion\":1,\"expiresAt\":\"2027-03-28T15:00:00.000Z\",\"issuedAt\":\"2026-12-28T15:00:00.000Z\",\"organizationId\":\"0195f2c0-0000-7000-8000-000000000001\",\"policySigningKeys\":[{\"keyId\":\"policy-signing-test-v2\",\"publicKeyHex\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\",\"status\":\"ACTIVE\"}],\"revokedPolicyKeyIds\":[\"policy-signing-test-v0\",\"policy-signing-test-v1\"],\"revokedRootKeyIds\":[\"trust-root-test-v1\",\"trust-root-test-v2\"],\"rootAnchors\":[{\"keyId\":\"trust-root-test-v3\",\"publicKeyHex\":\"b0070b39a2a84a82ed51fd517f8f0239faf0d704076dcdeefe8f91f6210fc71a\",\"status\":\"ACTIVE\"}],\"scope\":\"ORGANIZATION\"}",
+        "signature": "557db439d3bd21ffc43dcdba4e721d5a9feeed77dc550d76d5e1aae829fd5285126b2738ede947e99f71be847634f39dc71d37aa57a55dde04954ba0f2d8090d"
+      },
+      "createdAt": "2026-12-28T15:00:00.000Z"
+    },
+    "recoveryBundlePayloadSha256": "e4cc7c75db949ac97c6e6bc99f9a5e93a2551e42ed9512d7efba81284565071e"
+  }
+}

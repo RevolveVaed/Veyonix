@@ -10,6 +10,10 @@ process.env['DATABASE_URL'] = safeTestDbUrl;
 process.env['POLICY_SIGNING_KEY_ID'] ??= 'policy-signing-test-v1';
 process.env['POLICY_SIGNING_PRIVATE_KEY_HEX'] ??=
   '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60';
+// Explicit TEST-ONLY Ed25519 trust-anchor root key (RFC 8032 test vector 3 — strictly separate from policy signing key)
+process.env['TRUST_ANCHOR_KEY_ID'] ??= 'trust-root-test-v1';
+process.env['TRUST_ANCHOR_PRIVATE_KEY_HEX'] ??=
+  'c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7';
 
 const managedPrisma = createPrismaClient({
   connectionString: safeTestDbUrl,
@@ -33,6 +37,7 @@ async function clearTestRedisKeys(): Promise<void> {
       'veyonix:permissions:*',
       'veyonix:revoked:device:*',
       'veyonix:policy:compiled:*',
+      'veyonix:trust:bundle:*',
       'session:*',
       'user:sessions:*',
       'permissions:*',
@@ -68,6 +73,9 @@ beforeAll(async () => {
     prisma.deviceCommand.deleteMany(),
     prisma.deviceGroupMembership.deleteMany(),
     prisma.compiledPolicy.deleteMany(),
+    prisma.policyRollback.deleteMany(),
+    prisma.signedTrustBundle.deleteMany(),
+    prisma.policyTrustKey.deleteMany(),
     prisma.policyAssignment.deleteMany(),
     prisma.policyVersion.deleteMany(),
     prisma.policy.deleteMany(),
