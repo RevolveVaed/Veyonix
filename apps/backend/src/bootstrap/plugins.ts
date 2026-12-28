@@ -53,6 +53,7 @@ export async function registerPlugins(app: FastifyInstance): Promise<void> {
       'Authorization',
       'X-API-Key',
       'X-Request-ID',
+      'X-Requested-With',
       'X-Metrics-Token',
     ],
   });

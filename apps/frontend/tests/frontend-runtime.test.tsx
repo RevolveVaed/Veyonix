@@ -33,10 +33,15 @@ Object.defineProperty(globalThis, 'localStorage', {
 
 import {
   ApiError,
+  SESSION_HINT_KEY,
   apiRequest,
   apiRequestBlob,
   clearAuthStorage,
   getAccessToken,
+  getStoredOrgId,
+  getStoredUser,
+  hasSessionHint,
+  restoreSessionFromCookie,
   setAccessToken,
   setStoredOrgId,
   setStoredUser,
@@ -79,13 +84,14 @@ async function runTests() {
   let passed = 0;
 
   async function test(name: string, fn: () => void | Promise<void>) {
+    clearAuthStorage();
     memStore.clear();
     await fn();
     passed += 1;
     console.log(`  ✓ ${name}`);
   }
 
-  console.log('Running Frontend Runtime Qualification Suite (Tier 0K — 18 tests)...');
+  console.log('Running Frontend Runtime Qualification Suite (Tier 0M.5 — 20 tests)...');
 
   await test('renders Login and Register public auth routes cleanly', () => {
     const loginHtml = renderToStaticMarkup(
@@ -693,6 +699,85 @@ async function runTests() {
     assert.match(html, /<title>Veyonix Control Center<\/title>/);
     assert.doesNotMatch(html, /Web Dashboard UI Design/);
     assert.doesNotMatch(html, /Project Alpha/i);
+  });
+
+  await test('stores access JWT, user PII, and orgId strictly in memory — zero tokens in localStorage and legacy keys purged (T0M5-F1)', () => {
+    // Seed legacy sensitive keys as if upgrading from an older frontend build
+    mockLocalStorage.setItem('veyonix_access_token', 'legacy-leaked-jwt');
+    mockLocalStorage.setItem('veyonix_user', '{"email":"old@example.com"}');
+    mockLocalStorage.setItem('veyonix_org_id', 'legacy-org');
+    mockLocalStorage.setItem('token', 'legacy-token');
+    mockLocalStorage.setItem('authToken', 'legacy-auth');
+
+    const secretJwt = 'eyJhbGciOiJIUzI1NiJ9.super-secret-payload.signature';
+    setAccessToken(secretJwt);
+    setStoredOrgId('org-mem-1');
+    setStoredUser({ id: 'u-mem', email: 'mem@veyonix.com' });
+
+    // Accessible in module memory
+    assert.equal(getAccessToken(), secretJwt);
+    assert.equal(getStoredOrgId(), 'org-mem-1');
+    assert.deepEqual(getStoredUser(), { id: 'u-mem', email: 'mem@veyonix.com' });
+    assert.equal(hasSessionHint(), true);
+
+    // ZERO tokens or user PII anywhere in localStorage; legacy keys purged
+    assert.equal(mockLocalStorage.getItem('veyonix_access_token'), null);
+    assert.equal(mockLocalStorage.getItem('veyonix_user'), null);
+    assert.equal(mockLocalStorage.getItem('veyonix_org_id'), null);
+    assert.equal(mockLocalStorage.getItem('token'), null);
+    assert.equal(mockLocalStorage.getItem('authToken'), null);
+    assert.equal(mockLocalStorage.getItem(SESSION_HINT_KEY), '1');
+    for (const [k, v] of memStore.entries()) {
+      assert.ok(!v.includes(secretJwt), `JWT leaked into localStorage key ${k}`);
+      assert.ok(!v.includes('mem@veyonix.com'), `User PII leaked into localStorage key ${k}`);
+    }
+
+    clearAuthStorage(false, true);
+    assert.equal(getAccessToken(), null);
+    assert.equal(getStoredUser(), null);
+    assert.equal(getStoredOrgId(), null);
+    assert.equal(hasSessionHint(), false);
+  });
+
+  await test('restoreSessionFromCookie rehydrates in-memory token with CSRF header and fails closed on 403/401 (T0M5-F1)', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      let seenCsrfHeader: string | undefined;
+      let seenCredentials: RequestCredentials | undefined;
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seenCsrfHeader = (init?.headers as Record<string, string> | undefined)?.[
+          'X-Requested-With'
+        ];
+        seenCredentials = init?.credentials;
+        return new Response(JSON.stringify({ data: { accessToken: 'rehydrated-mem-jwt' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const restored = await restoreSessionFromCookie();
+      assert.equal(restored, 'rehydrated-mem-jwt');
+      assert.equal(getAccessToken(), 'rehydrated-mem-jwt');
+      assert.equal(seenCsrfHeader, 'Veyonix');
+      assert.equal(seenCredentials, 'include');
+      assert.equal(mockLocalStorage.getItem('veyonix_access_token'), null);
+
+      // Simulate page reload (wipe memory, keep non-secret session hint), then server returns 403 CSRF/revoked
+      clearAuthStorage();
+      mockLocalStorage.setItem(SESSION_HINT_KEY, '1');
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: { code: 'CSRF_REJECTED', message: 'Blocked' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch;
+
+      const failed = await restoreSessionFromCookie();
+      assert.equal(failed, null);
+      assert.equal(getAccessToken(), null);
+      assert.equal(hasSessionHint(), false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   console.log(`FRONTEND_RUNTIME_TESTS_PASSED=${passed}`);

@@ -1,9 +1,15 @@
 /**
  * Veyonix Frontend — Centralized Typed API Client
  *
- * Uses `import.meta.env.VITE_API_URL` (defaults to same-origin `""`, routed
- * through the reverse proxy in production or Vite dev proxy in development).
- * Supports HttpOnly refresh-token cookies with single-flight silent 401 refresh.
+ * Security model (Tier 0M.5 — F1):
+ * - Short-lived access JWTs, user profile objects, and organization IDs are held
+ *   STRICTLY in JavaScript module memory (never written to `localStorage` or
+ *   `sessionStorage`), eliminating persistent token theft via browser storage.
+ * - Session continuity across page reloads uses the backend's `HttpOnly; SameSite=Strict;
+ *   Path=/api/v1/auth` refresh-token cookie via single-flight `POST /api/v1/auth/refresh`
+ *   with `X-Requested-With: Veyonix` and `Content-Type: application/json` CSRF defenses.
+ * - Only a non-secret boolean presence hint (`veyonix_session_active`) and non-secret
+ *   cross-tab sync signal (`veyonix_auth_event`) touch `localStorage`.
  */
 
 const metaEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
@@ -31,9 +37,24 @@ export class ApiError extends Error {
   }
 }
 
-const TOKEN_STORAGE_KEY = 'veyonix_access_token';
-const USER_STORAGE_KEY = 'veyonix_user';
-const ORG_STORAGE_KEY = 'veyonix_org_id';
+/** Non-secret hint indicating an HttpOnly refresh cookie may exist for F5 session restore. */
+export const SESSION_HINT_KEY = 'veyonix_session_active';
+/** Non-secret cross-tab auth lifecycle event key (never carries tokens or PII). */
+export const AUTH_SYNC_EVENT_KEY = 'veyonix_auth_event';
+
+const LEGACY_SENSITIVE_STORAGE_KEYS = [
+  'veyonix_access_token',
+  'veyonix_user',
+  'veyonix_org_id',
+  'token',
+  'authToken',
+  'orgId',
+  'user',
+] as const;
+
+let inMemoryAccessToken: string | null = null;
+let inMemoryUser: unknown | null = null;
+let inMemoryOrgId: string | null = null;
 
 const authExpiredListeners = new Set<() => void>();
 
@@ -50,46 +71,95 @@ function getStorage(): Storage | null {
     : null;
 }
 
+function purgeLegacySensitiveStorageKeys(storage: Storage | null): void {
+  if (!storage) return;
+  for (const key of LEGACY_SENSITIVE_STORAGE_KEYS) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Ignore storage access errors in restricted browser contexts
+    }
+  }
+}
+
+function emitCrossTabAuthEvent(type: 'login' | 'logout'): void {
+  const payload = JSON.stringify({ type, ts: Date.now() });
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.setItem(AUTH_SYNC_EVENT_KEY, payload);
+    } catch {
+      // Ignore quota/privacy-mode errors
+    }
+  }
+  if (typeof globalThis !== 'undefined' && 'BroadcastChannel' in globalThis) {
+    try {
+      const ch = new globalThis.BroadcastChannel('veyonix_auth');
+      ch.postMessage({ type });
+      ch.close();
+    } catch {
+      // Ignore BroadcastChannel unavailability
+    }
+  }
+}
+
+export function hasSessionHint(): boolean {
+  try {
+    return getStorage()?.getItem(SESSION_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function getAccessToken(): string | null {
-  return getStorage()?.getItem(TOKEN_STORAGE_KEY) ?? null;
+  return inMemoryAccessToken;
 }
 
 export function setAccessToken(token: string | null): void {
+  inMemoryAccessToken = token || null;
   const storage = getStorage();
-  if (!storage) return;
-  if (token) {
-    storage.setItem(TOKEN_STORAGE_KEY, token);
-  } else {
-    storage.removeItem(TOKEN_STORAGE_KEY);
+  purgeLegacySensitiveStorageKeys(storage);
+  if (storage) {
+    try {
+      if (inMemoryAccessToken) {
+        storage.setItem(SESSION_HINT_KEY, '1');
+      } else {
+        storage.removeItem(SESSION_HINT_KEY);
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
   }
 }
 
 export function getStoredOrgId(): string | null {
-  return getStorage()?.getItem(ORG_STORAGE_KEY) ?? null;
+  return inMemoryOrgId;
 }
 
 export function setStoredOrgId(orgId: string | null): void {
-  const storage = getStorage();
-  if (!storage) return;
-  if (orgId) {
-    storage.setItem(ORG_STORAGE_KEY, orgId);
-  } else {
-    storage.removeItem(ORG_STORAGE_KEY);
-  }
+  inMemoryOrgId = orgId || null;
+  purgeLegacySensitiveStorageKeys(getStorage());
 }
 
-export function clearAuthStorage(notifyExpired = false): void {
+export function clearAuthStorage(notifyExpired = false, broadcastLogout = false): void {
+  inMemoryAccessToken = null;
+  inMemoryUser = null;
+  inMemoryOrgId = null;
+
   const storage = getStorage();
+  purgeLegacySensitiveStorageKeys(storage);
   if (storage) {
-    storage.removeItem(TOKEN_STORAGE_KEY);
-    storage.removeItem(USER_STORAGE_KEY);
-    storage.removeItem(ORG_STORAGE_KEY);
-    // Clean up any legacy keys from older builds
-    storage.removeItem('token');
-    storage.removeItem('authToken');
-    storage.removeItem('orgId');
-    storage.removeItem('user');
+    try {
+      storage.removeItem(SESSION_HINT_KEY);
+    } catch {
+      // Ignore storage restrictions
+    }
   }
+
+  if (broadcastLogout) {
+    emitCrossTabAuthEvent('logout');
+  }
+
   if (notifyExpired) {
     for (const listener of authExpiredListeners) {
       try {
@@ -102,23 +172,16 @@ export function clearAuthStorage(notifyExpired = false): void {
 }
 
 export function getStoredUser<T = Record<string, unknown>>(): T | null {
-  const raw = getStorage()?.getItem(USER_STORAGE_KEY);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
+  return (inMemoryUser as T | null) ?? null;
 }
 
 export function setStoredUser(user: unknown | null): void {
-  const storage = getStorage();
-  if (!storage) return;
-  if (user) {
-    storage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
-  } else {
-    storage.removeItem(USER_STORAGE_KEY);
-  }
+  inMemoryUser = user ?? null;
+  purgeLegacySensitiveStorageKeys(getStorage());
+}
+
+export function notifyCrossTabLogin(): void {
+  emitCrossTabAuthEvent('login');
 }
 
 let refreshInFlight: Promise<string | null> | null = null;
@@ -131,14 +194,17 @@ async function attemptSilentRefresh(): Promise<string | null> {
       const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Veyonix',
+        },
         body: JSON.stringify({}),
       });
       if (!res.ok) {
         // T0K-FE-010: Only wipe local credentials on definitive auth rejection (401/403).
         // Transient 5xx / 429 failures must NOT force-logout the operator.
         if (res.status === 401 || res.status === 403) {
-          clearAuthStorage(true);
+          clearAuthStorage(true, true);
         }
         return null;
       }
@@ -152,7 +218,7 @@ async function attemptSilentRefresh(): Promise<string | null> {
       if (newToken) {
         setAccessToken(newToken);
       } else {
-        clearAuthStorage(true);
+        clearAuthStorage(true, true);
       }
       return newToken;
     } catch {
@@ -163,6 +229,15 @@ async function attemptSilentRefresh(): Promise<string | null> {
   })();
 
   return refreshInFlight;
+}
+
+/**
+ * Restores a short-lived in-memory access token after a page reload using the
+ * backend's `HttpOnly; SameSite=Strict` refresh cookie (Tier 0M.5 — F1).
+ */
+export async function restoreSessionFromCookie(): Promise<string | null> {
+  if (inMemoryAccessToken) return inMemoryAccessToken;
+  return attemptSilentRefresh();
 }
 
 export interface RequestOptions extends Omit<RequestInit, 'body'> {

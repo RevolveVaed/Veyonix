@@ -1,11 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import {
+  AUTH_SYNC_EVENT_KEY,
+  SESSION_HINT_KEY,
   apiRequest,
   clearAuthStorage,
   getAccessToken,
   getStoredOrgId,
   getStoredUser,
+  hasSessionHint,
+  notifyCrossTabLogin,
+  restoreSessionFromCookie,
   setAccessToken,
   setStoredOrgId,
   setStoredUser,
@@ -163,41 +168,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getAccessToken()));
   const [user, setUser] = useState<AuthUser | null>(() => getStoredUser<AuthUser>());
   const [organizationId, setOrganizationId] = useState<string | null>(() => getStoredOrgId());
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => typeof window !== 'undefined' && !getAccessToken() && hasSessionHint(),
+  );
   const bootstrapFetchedRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    const unsubscribe = subscribeAuthExpired(() => {
-      bootstrapFetchedRef.current = false;
-      setHasToken(false);
-      setUser(null);
-      setOrganizationId(null);
-    });
-
-    // T0K-FE-007: Synchronize auth/org state across browser tabs
-    const handleStorage = (event: StorageEvent) => {
-      if (
-        event.key === null ||
-        event.key === 'veyonix_access_token' ||
-        event.key === 'veyonix_user' ||
-        event.key === 'veyonix_org_id'
-      ) {
-        const nextToken = Boolean(getAccessToken());
-        setHasToken(nextToken);
-        setUser(nextToken ? getStoredUser<AuthUser>() : null);
-        setOrganizationId(nextToken ? getStoredOrgId() : null);
-      }
-    };
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('storage', handleStorage);
-    }
-    return () => {
-      unsubscribe();
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('storage', handleStorage);
-      }
-    };
-  }, []);
 
   const refreshProfile = useCallback(async (): Promise<AuthUser | null> => {
     const token = getAccessToken();
@@ -218,7 +192,101 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const clearLocalReactState = () => {
+      bootstrapFetchedRef.current = false;
+      setHasToken(false);
+      setUser(null);
+      setOrganizationId(null);
+    };
+
+    const unsubscribe = subscribeAuthExpired(clearLocalReactState);
+
+    const handleAuthSyncEvent = (eventType: string | undefined) => {
+      if (eventType === 'logout') {
+        clearAuthStorage(false, false);
+        clearLocalReactState();
+      } else if (eventType === 'login' && !getAccessToken()) {
+        setIsLoading(true);
+        void restoreSessionFromCookie()
+          .then(async (tok) => {
+            if (tok) {
+              setHasToken(true);
+              await refreshProfile();
+            }
+          })
+          .finally(() => setIsLoading(false));
+      }
+    };
+
+    // Tier 0M.5 (F1): Synchronize logout/login across tabs using non-secret lifecycle signals
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === null || (event.key === SESSION_HINT_KEY && event.newValue === null)) {
+        handleAuthSyncEvent('logout');
+        return;
+      }
+      if (event.key === AUTH_SYNC_EVENT_KEY && event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue) as { type?: string };
+          handleAuthSyncEvent(parsed.type);
+        } catch {
+          // Ignore malformed sync payload
+        }
+      }
+    };
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', handleStorage);
+    }
+    if (typeof globalThis !== 'undefined' && 'BroadcastChannel' in globalThis) {
+      try {
+        channel = new globalThis.BroadcastChannel('veyonix_auth');
+        channel.onmessage = (ev: MessageEvent<{ type?: string }>) => {
+          handleAuthSyncEvent(ev.data?.type);
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      unsubscribe();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('storage', handleStorage);
+      }
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+    };
+  }, [refreshProfile]);
+
+  useEffect(() => {
     if (bootstrapFetchedRef.current) return;
+
+    // Tier 0M.5 (F1): On page reload, rehydrate short-lived in-memory access token via
+    // HttpOnly SameSite=Strict refresh cookie before ProtectedRoute redirects.
+    if (!getAccessToken() && hasSessionHint()) {
+      bootstrapFetchedRef.current = true;
+      setIsLoading(true);
+      void restoreSessionFromCookie()
+        .then(async (token) => {
+          if (token) {
+            setHasToken(true);
+            await refreshProfile();
+          } else {
+            setHasToken(false);
+            setUser(null);
+            setOrganizationId(null);
+          }
+        })
+        .finally(() => setIsLoading(false));
+      return;
+    }
+
     if (getAccessToken() && (!user || !user.permissions)) {
       bootstrapFetchedRef.current = true;
       setIsLoading(true);
@@ -250,6 +318,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setOrganizationId(nextOrgId);
       setStoredOrgId(nextOrgId);
       bootstrapFetchedRef.current = true;
+      notifyCrossTabLogin();
       const hydrated = await refreshProfile();
       return hydrated ?? res.user;
     },
@@ -274,7 +343,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Clear local session regardless of server availability
     } finally {
       bootstrapFetchedRef.current = false;
-      clearAuthStorage();
+      clearAuthStorage(false, true);
       setHasToken(false);
       setUser(null);
       setOrganizationId(null);

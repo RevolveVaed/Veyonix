@@ -508,4 +508,82 @@ describe('Auth E2E', () => {
     // Suppress unused variable warning for initial cookie
     expect(cookieHeader).toContain('veyonix_refresh=');
   });
+
+  it('Tier 0M.5 (F1): rejects cross-site CSRF refresh requests (Sec-Fetch-Site: cross-site and untrusted Origin) with 403 while allowing CORS_ORIGINS', async () => {
+    const csrfUser = {
+      email: `csrf-${crypto.randomUUID()}@example.com`,
+      password: 'Password123!@#',
+      firstName: 'Csrf',
+      lastName: 'Guard',
+      organizationName: 'Auth CSRF Org',
+    };
+    const regRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      remoteAddress: '10.10.0.39',
+      payload: csrfUser,
+    });
+    expect(regRes.statusCode).toBe(201);
+    const csrfUserId = regRes.json().data.user.id as string;
+    await prisma.user.update({
+      where: { id: csrfUserId },
+      data: { isEmailVerified: true },
+    });
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      remoteAddress: '10.10.0.40',
+      payload: { email: csrfUser.email, password: csrfUser.password },
+    });
+    expect(loginRes.statusCode).toBe(200);
+    const setCookies = loginRes.headers['set-cookie'];
+    const refreshCookie = Array.isArray(setCookies)
+      ? (setCookies.find((c) => c.startsWith('veyonix_refresh=')) as string)
+      : (setCookies as string);
+    expect(refreshCookie).toContain('HttpOnly');
+    expect(refreshCookie).toMatch(/SameSite=Strict/i);
+
+    // 1. Cross-site Sec-Fetch-Site MUST be rejected with 403 CSRF_REJECTED without rotating/revoking cookie
+    const crossSiteRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/refresh',
+      remoteAddress: '10.10.0.41',
+      headers: {
+        cookie: refreshCookie,
+        'sec-fetch-site': 'cross-site',
+        origin: 'https://attacker.example',
+      },
+    });
+    expect(crossSiteRes.statusCode).toBe(403);
+    expect(crossSiteRes.json().error.code).toBe('CSRF_REJECTED');
+
+    // 2. Untrusted Origin on cookie-authenticated refresh MUST be rejected with 403 CSRF_REJECTED
+    const badOriginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/refresh',
+      remoteAddress: '10.10.0.42',
+      headers: {
+        cookie: refreshCookie,
+        origin: 'https://evil-tenant.example',
+      },
+    });
+    expect(badOriginRes.statusCode).toBe(403);
+    expect(badOriginRes.json().error.code).toBe('CSRF_REJECTED');
+
+    // 3. Legitimate allowlisted origin (default CORS_ORIGINS includes http://localhost:5173) succeeds
+    const validOriginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/refresh',
+      remoteAddress: '10.10.0.43',
+      headers: {
+        cookie: refreshCookie,
+        origin: 'http://localhost:5173',
+        'sec-fetch-site': 'same-origin',
+        'x-requested-with': 'Veyonix',
+      },
+    });
+    expect(validOriginRes.statusCode).toBe(200);
+    expect(validOriginRes.json().data.accessToken).toBeTruthy();
+  });
 });

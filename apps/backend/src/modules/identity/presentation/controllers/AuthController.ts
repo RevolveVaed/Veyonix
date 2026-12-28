@@ -115,7 +115,43 @@ export class AuthController {
   }
 
   async refresh(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+    const secFetchSite = request.headers['sec-fetch-site'];
+    if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
+      await reply.status(403).send({
+        success: false,
+        error: {
+          code: 'CSRF_REJECTED',
+          message: 'Cross-site token refresh is prohibited.',
+        },
+      });
+      return;
+    }
+
     const cookieToken = request.cookies?.[REFRESH_TOKEN_COOKIE];
+    const originHeader = request.headers['origin'];
+    if (cookieToken && typeof originHeader === 'string' && originHeader.length > 0) {
+      const forwardedHost = request.headers['x-forwarded-host'];
+      const hostHeader =
+        typeof forwardedHost === 'string' && forwardedHost.length > 0
+          ? forwardedHost.split(',')[0]?.trim()
+          : request.headers.host;
+      const sameHostMatch =
+        typeof hostHeader === 'string' &&
+        (originHeader === `https://${hostHeader}` || originHeader === `http://${hostHeader}`);
+      const allowlistedOrigin =
+        securityConfig.cors.origins.includes(originHeader) || env.NODE_ENV === 'development';
+      if (!sameHostMatch && !allowlistedOrigin) {
+        await reply.status(403).send({
+          success: false,
+          error: {
+            code: 'CSRF_REJECTED',
+            message: 'Untrusted Origin header on cookie-authenticated token refresh.',
+          },
+        });
+        return;
+      }
+    }
+
     const bodyResult = RefreshTokenSchema.safeParse(request.body);
     const rawToken = cookieToken ?? (bodyResult.success ? bodyResult.data.refreshToken : null);
 
