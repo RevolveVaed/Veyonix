@@ -132,5 +132,154 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(verifyScript).toContain('PRODUCTION_AUTHENTICODE_SIGNED');
     expect(verifyScript).toContain('signtool.exe');
     expect(verifyScript).toContain('TimeStamperCertificate');
+    // T0M11-REV-004: Fail-closed signtool missing, installed-binary args, and Ed25519 manifest signature
+    expect(verifyScript).toContain('VERIFICATION_FAILED_SIGNTOOL_MISSING');
+    expect(verifyScript).toContain('SIGNTOOL_MISSING');
+    expect(verifyScript).toContain('TrustedReleaseKeysPath');
+    expect(verifyScript).toContain('veyonix-release-signer');
+    expect(verifyScript).toContain('VEYONIX-UPDATE-MANIFEST-V1');
+    expect(verifyScript).toContain(
+      '-InstalledBinaryPath requires -ExecutablePath so both binaries can be independently hashed',
+    );
+    expect(verifyScript).toContain('status              = "NOT_REQUESTED"');
+  });
+
+  it('verifies T0M11-REV-002 workflow templates isolate PR permissions, restrict attestation to main push, and pin every action to a 40-char SHA', () => {
+    const supplyChainPath = path.join(REPO_ROOT, 'infra/ci-templates/supply-chain-attestation.yml');
+    const winQualPath = path.join(
+      REPO_ROOT,
+      'infra/ci-templates/windows-runtime-qualification.yml',
+    );
+    const supplyYml = fs.readFileSync(supplyChainPath, 'utf8');
+    const winYml = fs.readFileSync(winQualPath, 'utf8');
+
+    for (const [name, content] of [
+      ['supply-chain-attestation.yml', supplyYml],
+      ['windows-runtime-qualification.yml', winYml],
+    ] as const) {
+      // Top-level permissions MUST deny all by default (`permissions: {}`)
+      expect(content, `${name} must declare top-level permissions: {}`).toMatch(
+        /^permissions:\s*\{\s*\}\s*$/m,
+      );
+
+      // Every single `uses:` directive MUST be pinned to a full 40-char lowercase hex commit SHA
+      const usesMatches = Array.from(content.matchAll(/^\s*uses:\s*([^\s#]+)/gm));
+      expect(usesMatches.length, `${name} must use external actions`).toBeGreaterThan(0);
+      for (const match of usesMatches) {
+        const ref = match[1]!;
+        expect(
+          ref,
+          `${name} action '${ref}' MUST be pinned to an immutable 40-char commit SHA`,
+        ).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+      }
+
+      // No secrets referenced in PR-accessible templates
+      expect(content, `${name} must not expose secrets.*`).not.toMatch(/\$\{\{\s*secrets\./);
+    }
+
+    // Strip YAML comments so permission checks inspect ONLY active workflow directives
+    const activeSupplyYml = supplyYml
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+
+    // Supply-chain template MUST split Job A (read-only PR) from Job B (main-push-only attestation)
+    const jobASplit = activeSupplyYml.split(/^\s{2}attest-main-artifacts:/m);
+    expect(jobASplit).toHaveLength(2);
+    const jobABlock = jobASplit[0]!;
+    const jobBBlock = jobASplit[1]!;
+
+    // Job A MUST NOT have id-token or attestations write permissions
+    expect(jobABlock).toContain('verify-sbom-and-provenance:');
+    expect(jobABlock).toContain('contents: read');
+    expect(jobABlock).not.toContain('id-token: write');
+    expect(jobABlock).not.toContain('attestations: write');
+    expect(jobABlock).not.toContain('attest-build-provenance');
+    expect(jobABlock).not.toContain('attest-sbom');
+
+    // Job B MUST run ONLY on push to refs/heads/main, verify GITHUB_SHA & provenance, and never download PR artifacts
+    expect(jobBBlock).toContain(
+      "if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+    );
+    expect(jobBBlock).toContain('id-token: write');
+    expect(jobBBlock).toContain('attestations: write');
+    expect(jobBBlock).toContain('ref: ${{ github.sha }}');
+    expect(jobBBlock).toContain('git rev-parse HEAD');
+    expect(jobBBlock).toContain('verify-release-provenance.mjs');
+    expect(jobBBlock).not.toContain('download-artifact');
+
+    // Windows qualification template MUST NOT enable -AllowPreClean in active workflow steps
+    const activeWinYml = winYml
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    expect(activeWinYml).not.toContain('-AllowPreClean');
+  });
+
+  it('verifies T0M11-REV-003 & T0M11-REV-005 Windows qualification harness uses installed binary, fails closed on missing binary, and guards pre-clean & Q02', () => {
+    const qualScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1'),
+      'utf8',
+    );
+    const daclScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Test-NtfsDacls.ps1'),
+      'utf8',
+    );
+    const lifeScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1'),
+      'utf8',
+    );
+    const readme = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/README.md'),
+      'utf8',
+    );
+    const buildScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'apps/agent/installer/windows/build-and-sign-msi.ps1'),
+      'utf8',
+    );
+    const verifyScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/release/Verify-AuthenticodeAndRelease.ps1'),
+      'utf8',
+    );
+
+    // REV-003 Issue A & B: ZERO mock "a"*64 keys and ZERO cargo test / repo checkout dependency in Q12-Q21
+    expect(lifeScript).not.toContain('"a" * 64');
+    expect(lifeScript).not.toContain('cargo test');
+    expect(lifeScript).toContain('qualify-ephemeral-fixture');
+    expect(lifeScript).toContain('--confirm-isolated-qualification');
+    expect(lifeScript).toContain('verify-trust-bundle');
+    expect(lifeScript).toContain('verify-policy');
+    expect(lifeScript).toContain('allow_test_keys = false');
+    expect(lifeScript).toContain('provisioning-rfc8032-blocked.json');
+
+    // REV-003 Issue C: Q09 MUST fail closed on missing AgentBinary and test both file symlink & NTFS junction
+    expect(daclScript).not.toContain('static fixture check');
+    expect(daclScript).toContain('refusing static-only fallback');
+    expect(daclScript).toContain('mklink /J');
+
+    // REV-005 Issue A & B: explicit -AllowPreClean opt-in, Veyonix UpgradeCode validation, exact Q02 downgrade log check
+    expect(qualScript).toContain('[switch]$AllowPreClean');
+    expect(qualScript).toContain('BLOCKED_EXISTING_INSTALLATION');
+    expect(qualScript).toContain('{9A6D4E2B-7F18-4C3B-B091-8D2E5E4F1201}');
+    expect(qualScript).toContain('MSI_IDENTITY_MISMATCH');
+    expect(qualScript).toContain('DowngradeMsiPath');
+    expect(qualScript).toContain('WIX_DOWNGRADE_DETECTED');
+    expect(qualScript).toContain('generic 1603 rejected');
+    expect(readme).toContain('-AllowPreClean');
+    expect(readme).toContain('ZERO Rust toolchain');
+
+    // PowerShell StrictMode safety: NO unwrapped `($x | Where-Object ...).Count` pipelines across all 5 scripts
+    for (const [label, src] of [
+      ['Invoke-VeyonixWindowsQualification.ps1', qualScript],
+      ['Test-NtfsDacls.ps1', daclScript],
+      ['Test-TrustAndPolicyLifecycle.ps1', lifeScript],
+      ['build-and-sign-msi.ps1', buildScript],
+      ['Verify-AuthenticodeAndRelease.ps1', verifyScript],
+    ] as const) {
+      expect(
+        src,
+        `${label} contains unwrapped Where-Object .Count pipeline unsafe under Set-StrictMode -Version Latest`,
+      ).not.toMatch(/[^@]\([^()\n]*Where-Object[^()\n]*\)\.Count/);
+    }
   });
 });

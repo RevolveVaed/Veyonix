@@ -230,4 +230,57 @@ describe('VEYONIX-T0M.10 — DEF-027 Production Signing-Key Custody Providers', 
       SigningProviderUnavailableError,
     );
   });
+
+  it('accurately classifies UNINITIALIZED, HEALTHY, UNAVAILABLE, recovering, and REVOKED states (T0M11-REV-006)', async () => {
+    const hsm = createSoftwareHsmDouble();
+    const provider = new ExternalKmsEd25519Provider({
+      kind: 'PKCS11_HSM',
+      role: 'POLICY_SIGNING',
+      hardwareBacked: true,
+      keyId: 'policy-hsm-lifecycle-2026',
+      externalKeyRef: 'pkcs11:token=veyonix-prod;object=policy-lifecycle',
+      transport: hsm.transport,
+    });
+
+    // 1. Before initialize() -> MUST report UNINITIALIZED (NEVER falsely REVOKED)
+    const uninitHealth = await provider.healthCheck();
+    expect(uninitHealth.status).toBe('UNINITIALIZED');
+    expect(uninitHealth.available).toBe(false);
+    await expect(provider.signRawMessage(Buffer.from('pre-init'))).rejects.toBeInstanceOf(
+      SigningProviderUnavailableError,
+    );
+
+    // 2. After initialize() -> HEALTHY
+    await provider.initialize();
+    const healthy = await provider.healthCheck();
+    expect(healthy.status).toBe('HEALTHY');
+    expect(healthy.available).toBe(true);
+
+    // 3. During transport outage -> UNAVAILABLE (fail-closed, zero fallback)
+    hsm.setOffline(true);
+    const unavailable = await provider.healthCheck();
+    expect(unavailable.status).toBe('UNAVAILABLE');
+    expect(unavailable.available).toBe(false);
+    await expect(provider.signRawMessage(Buffer.from('outage'))).rejects.toBeInstanceOf(
+      SigningProviderUnavailableError,
+    );
+
+    // 4. After transport recovery -> returns cleanly to HEALTHY and signs validly
+    hsm.setOffline(false);
+    const recovered = await provider.healthCheck();
+    expect(recovered.status).toBe('HEALTHY');
+    expect(recovered.available).toBe(true);
+    const sigAfterRecovery = await provider.signRawMessage(Buffer.from('recovered-msg'));
+    expect(sigAfterRecovery.signatureHex).toHaveLength(128);
+
+    // 5. After explicit revocation -> REVOKED (and signing rejected fail-closed)
+    provider.revokeKeyId('policy-hsm-lifecycle-2026');
+    const revoked = await provider.healthCheck();
+    expect(revoked.status).toBe('REVOKED');
+    expect(revoked.available).toBe(false);
+    expect(revoked.revokedKeyIds).toContain('policy-hsm-lifecycle-2026');
+    await expect(provider.signRawMessage(Buffer.from('post-revoke'))).rejects.toBeInstanceOf(
+      SigningProviderUnavailableError,
+    );
+  });
 });

@@ -33,7 +33,8 @@ export type SigningProviderKind =
 
 export type SigningKeyRole = 'POLICY_SIGNING' | 'TRUST_ANCHOR';
 
-export type SigningProviderStatus = 'HEALTHY' | 'UNAVAILABLE' | 'REVOKED' | 'OFFLINE_ONLY';
+export type SigningProviderStatus =
+  'HEALTHY' | 'UNINITIALIZED' | 'UNAVAILABLE' | 'REVOKED' | 'OFFLINE_ONLY';
 
 /** AWS KMS `ECC_NIST_EDWARDS25519` + `ED25519_SHA_512` (`MessageType: RAW`) hard payload ceiling. */
 export const AWS_KMS_ED25519_RAW_MAX_BYTES = 4096;
@@ -350,6 +351,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
   private activeExternalKeyRef: string | null;
   private cachedPublicKeyHex: string | null = null;
   private cachedFingerprint: string | null = null;
+  private activeKeyRevoked = false;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
   private readonly disallowedPeerFingerprint: string | null;
@@ -440,6 +442,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     }
     this.activeKeyId = trimmed;
     this.activeExternalKeyRef = nextExternalKeyRef.trim();
+    this.activeKeyRevoked = false;
     this.cachedPublicKeyHex = null;
     this.cachedFingerprint = null;
     await this.initialize();
@@ -475,6 +478,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     if (!normalized) return;
     this.revokedKeyIds.add(normalized);
     if (this.activeKeyId === normalized) {
+      this.activeKeyRevoked = true;
       this.activeKeyId = null;
       this.activeExternalKeyRef = null;
       this.cachedPublicKeyHex = null;
@@ -484,7 +488,10 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
 
   public async healthCheck(): Promise<SigningProviderHealth> {
     const checkedAt = new Date().toISOString();
-    if (!this.activeKeyId || this.revokedKeyIds.has(this.activeKeyId)) {
+    if (
+      this.activeKeyRevoked ||
+      (this.activeKeyId !== null && this.revokedKeyIds.has(this.activeKeyId))
+    ) {
       return {
         providerKind: this.kind,
         role: this.role,
@@ -497,7 +504,25 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
         keyFingerprint: null,
         maxRawPayloadBytes: this.maxRawPayloadBytes,
         revokedKeyIds: this.getRevokedKeyIds(),
-        detail: 'Active external key is revoked or cleared.',
+        detail: 'Active external signing key has been revoked.',
+        checkedAt,
+      };
+    }
+
+    if (!this.activeKeyId || !this.activeExternalKeyRef || this.cachedPublicKeyHex === null) {
+      return {
+        providerKind: this.kind,
+        role: this.role,
+        algorithm: 'Ed25519',
+        hardwareBacked: this.hardwareBacked,
+        available: false,
+        status: 'UNINITIALIZED',
+        keyId: this.activeKeyId,
+        publicKeyHex: null,
+        keyFingerprint: null,
+        maxRawPayloadBytes: this.maxRawPayloadBytes,
+        revokedKeyIds: this.getRevokedKeyIds(),
+        detail: `External ${this.kind} provider has not been initialized yet (call initialize() before signing).`,
         checkedAt,
       };
     }
