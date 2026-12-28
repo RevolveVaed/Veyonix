@@ -1,0 +1,62 @@
+{
+  "name": "veyonix",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@9.15.9",
+  "description": "Veyonix — AI-powered digital wellbeing and internet governance platform",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "format": "turbo run format",
+    "typecheck": "turbo run typecheck",
+    "clean": "turbo run clean",
+    "backend:dev": "turbo run dev --filter=@veyonix/backend",
+    "frontend:dev": "turbo run dev --filter=@veyonix/frontend",
+    "backend:build": "turbo run build --filter=@veyonix/backend",
+    "db:generate": "pnpm --filter=@veyonix/backend prisma:generate",
+    "db:migrate": "pnpm --filter=@veyonix/backend prisma migrate dev",
+    "db:studio": "pnpm --filter=@veyonix/backend prisma studio",
+    "db:reset": "pnpm --filter=@veyonix/backend prisma migrate reset",
+    "prepare": "node scripts/prepare-husky.cjs"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^19.0.0",
+    "@commitlint/config-conventional": "^19.0.0",
+    "husky": "^9.0.0",
+    "lint-staged": "^15.0.0",
+    "turbo": "^2.0.0",
+    "prettier": "^3.2.0"
+  },
+  "lint-staged": {
+    "**/*.{ts,tsx,js,jsx}": [
+      "prettier --write",
+      "eslint --fix"
+    ],
+    "**/*.{json,md,yaml,yml}": [
+      "prettier --write"
+    ]
+  },
+  "pnpm": {
+    "overrides": {
+      "ws@^8.0.0": "^8.23.2",
+      "@fastify/busboy@^3.0.0": "^3.2.7",
+      "fast-uri@^3.0.0": "^3.1.9",
+      "fast-copy@^3.0.0": "^3.1.0",
+      "cross-spawn@^7.0.0": "^7.1.1",
+      "semver@^7.0.0": "^7.8.6",
+      "semver@^6.0.0": "^6.3.2",
+      "brace-expansion@^1.0.0": "^1.1.21",
+      "brace-expansion@^2.0.0": "^2.1.7",
+      "js-yaml@^4.0.0": "^4.3.2",
+      "source-map-js@^1.0.0": "^1.2.2",
+      "effect@^3.0.0": "^3.22.1",
+      "mysql2@^3.0.0": "^3.25.0"
+    }
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "missionId": "VEYONIX-T0J-PREPUSH-RELEASE-HARDENING",
+  "missionTitle": "Pre-Push Release Engineering Hardening, CI Coverage Completion & Secure Update Signing",
+  "timestampUtc": "2026-12-25T07:16:00Z",
+  "verdictOption": "A",
+  "verdict": "PRE-PUSH HARDENING COMPLETE — OWNER INTEGRATION AUTHORIZATION REQUIRED",
+  "releaseClassification": "NOT FOR PRODUCTION DEPLOYMENT",
+  "repository": {
+    "path": "/home/vaed/Desktop/Veyonix/Veyonix-",
+    "branch": "feat/hardening-and-roadmap",
+    "head": "e91e83d29817c97ae0b0fdda84ad2ddc89578efb",
+    "protectedRefs": {
+      "main": "43d011b14243550f08dff9e78a3cd767947a2465",
+      "phase-2a/fastify-5-migration": "11627238d982dc357b678ce7c121c86aecbf35b9",
+      "origin/main": "fa434793480eb170bbbea6a47cd06384fac55416"
+    },
+    "initialGitState": {
+      "staged": 0,
+      "existingIntentionalEntries": 16,
+      "tier0HFiles": 2,
+      "tier0IFiles": 14
+    },
+    "currentGitState": {
+      "staged": 0,
+      "gitMutationsPerformed": false,
+      "remoteOperationsPerformed": false,
+      "diffCheck": "CLEAN",
+      "existingTier0HAnd0IPreserved": true,
+      "tier0JModifiedTrackedFiles": 11,
+      "tier0JAddedEngineeringFiles": 3,
+      "tier0JReportFiles": 15
+    }
+  },
+  "completedFindings": [
+    "T0I-CI-001",
+    "T0I-CI-002 (Frontend Runtime CI)",
+    "T0I-CI-002 (Windows WiX v4.0.6 MSI CI)",
+    "T0I-DOCKER-001 (Migration Startup Orchestration)",
+    "T0I-DOCKER-001 (pgAdmin Credential Hardening)",
+    "T0I-SIGN-001 (Ed25519 Release-Manifest Signing & Verification)"
+  ],
+  "remediations": [
+    "Added feat/hardening-and-roadmap to on.push.branches in .github/workflows/ci.yml while keeping pull_request [main, develop], workflow_dispatch, permissions: contents: read, and zero pull_request_target.",
+    "Added direct tsx ^4.11.0 devDependency (single tsx@4.23.0 lockfile resolution) and test:runtime script to apps/frontend/package.json and wired pnpm --filter=@veyonix/frontend test:runtime into CI build job.",
+    "Refactored build-and-sign-msi.ps1 with fail-closed mutually exclusive -BuildUnsigned vs -RequireSigning modes and added pinned WiX v4.0.6 + WixToolset.Util.wixext/4.0.6 MSI compilation, Windows Installer COM table inspection, signer CLI roundtrip, and 7-day UNSIGNED_TEST_ARTIFACT upload to windows-latest CI.",
+    "Placed migrate in profiles [app, migrate] (restart: no) and enforced depends_on: migrate: condition: service_completed_successfully on api and worker; added live Compose failure-gating and idempotent startup verification to CI docker job.",
+    "Removed PGADMIN_DEFAULT_PASSWORD:-admin fallback completely; isolated optional local GUIs into docker-compose.tools.yml with loopback 127.0.0.1 bindings and fail-closed :? mandatory env guards.",
+    "Implemented ReleaseSigningKey (separated from DeviceIdentity, zeroized, redacted Debug, RFC 8032 verified), versioned SignedManifestEnvelope (VEYONIX-UPDATE-MANIFEST-V1 length-prefixed framing), strict duplicate-JSON-key scanner, canonical serializer/verifier, ReleaseTrustStore with key revocation and zero TOFU, fail-closed verify_and_apply_signed_envelope_update, and standalone veyonix-release-signer CLI."
+  ],
+  "filesModified": [
+    ".github/workflows/ci.yml",
+    "apps/agent/crates/crypto/src/identity.rs",
+    "apps/agent/crates/crypto/src/lib.rs",
+    "apps/agent/crates/veyonix-agent/Cargo.toml",
+    "apps/agent/crates/veyonix-agent/src/main.rs",
+    "apps/agent/crates/veyonix-agent/src/updater.rs",
+    "apps/agent/installer/windows/build-and-sign-msi.ps1",
+    "apps/backend/.env.example",
+    "apps/frontend/package.json",
+    "docker-compose.yml",
+    "pnpm-lock.yaml"
+  ],
+  "filesAdded": [
+    "apps/agent/crates/veyonix-agent/src/lib.rs",
+    "apps/agent/crates/veyonix-agent/src/bin/veyonix-release-signer.rs",
+    "docker-compose.tools.yml",
+    "docs/engineering/tier-0j-prepush-release-hardening/01_T0J_EXECUTIVE_RELEASE_HARDENING_REPORT.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/02_GITHUB_ACTIONS_TRIGGER_AND_COVERAGE.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/03_FRONTEND_RUNTIME_CI_INTEGRATION.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/04_WINDOWS_WIX_MSI_CI_QUALIFICATION.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/05_DOCKER_MIGRATION_ORCHESTRATION.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/06_PGADMIN_CREDENTIAL_HARDENING.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/07_ED25519_RELEASE_MANIFEST_SIGNING_ARCHITECTURE.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/08_AGENT_UPDATE_SIGNATURE_VERIFICATION.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/09_RELEASE_SIGNING_KEY_CUSTODY_AND_ROTATION.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/10_CI_MATRIX_AND_LOCAL_REGRESSION_RESULTS.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/11_REMOTE_PUSH_AND_DRAFT_PR_READINESS.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/12_T0I_FINDING_REMEDIATION_REGISTER.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/13_EXTERNAL_GATE_STATUS.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/14_FINAL_T0J_SIGNOFF.md",
+    "docs/engineering/tier-0j-prepush-release-hardening/checkpoint.json"
+  ],
+  "verification": {
+    "testsPassed": 316,
+    "testsFailed": 0,
+    "testsIgnored": 1,
+    "testsBlockedExternal": 9,
+    "breakdown": {
+      "backendUnit": 85,
+      "backendIntegration": 23,
+      "backendE2E": 78,
+      "frontendRuntime": 12,
+      "rustWorkspacePassed": 118,
+      "rustWorkspaceIgnoredDocExample": 1
+    },
+    "exitCodes": {
+      "jsStaticBuildFrontendUnitTask4852": 0,
+      "disposablePg18Redis8MigrationsIntE2eTask4853": 0,
+      "rustTestsClippySignerSmokeAndStaticChecksStep4856": 0
+    },
+    "ciWorkflowState": "HARDENED_STATICALLY_VALIDATED_REMOTE_PENDING",
+    "windowsBuildState": "WIX_4_0_6_CI_INTEGRATED_NATIVE_EXECUTION_BLOCKED_LOCALLY",
+    "dockerState": "COMPOSE_MIGRATION_GATING_AND_TOOLS_OVERLAY_VALIDATED_STATICALLY_ENGINE_BLOCKED_LOCALLY",
+    "manifestSigningState": "ED25519_V1_ENVELOPE_VERIFIER_AND_CLI_VERIFIED_WITH_EPHEMERAL_KEYS_PROD_CUSTODY_PENDING"
+  },
+  "externalGates": {
+    "total": 9,
+    "passed": 0,
+    "blocked": 7,
+    "notRun": 2,
+    "gates": [
+      {
+        "id": "EXT-01",
+        "status": "BLOCKED",
+        "reason": "No local Docker Engine; live Compose verification queued in CI docker job"
+      },
+      {
+        "id": "EXT-02",
+        "status": "BLOCKED",
+        "reason": "Local host has PG 18.6 / Redis 8.0.6 only; PG 17 + Redis 7 queued in CI matrix"
+      },
+      {
+        "id": "EXT-03",
+        "status": "BLOCKED",
+        "reason": "Awaiting owner authorization to commit Tier 0J and push feat/hardening-and-roadmap"
+      },
+      {
+        "id": "EXT-04",
+        "status": "BLOCKED",
+        "reason": "Linux host; Windows MSVC + WiX 4.0.6 MSI queued in CI and full VM install/SCM/DPAPI/Defender drill pending"
+      },
+      {
+        "id": "EXT-05",
+        "status": "BLOCKED",
+        "reason": "Institutional EV/OV Authenticode cert/HSM and offline production Ed25519 key custody pending"
+      },
+      {
+        "id": "EXT-06",
+        "status": "BLOCKED",
+        "reason": "External SMTP TLS / Resend sandbox credentials not configured"
+      },
+      {
+        "id": "EXT-07",
+        "status": "NOT RUN",
+        "reason": "Staging-class 5m/15m soak host unavailable"
+      },
+      {
+        "id": "EXT-08",
+        "status": "NOT RUN",
+        "reason": "Off-host PG 17 WAL/PITR storage and secondary host unavailable"
+      },
+      {
+        "id": "EXT-09",
+        "status": "BLOCKED",
+        "reason": "Written institutional Legal Counsel and DPO approval pending"
+      }
+    ]
+  },
+  "requiredCredentials": [
+    "GitHub write access for owner-authorized push of feat/hardening-and-roadmap",
+    "Institutional EV/OV Authenticode HSM/certificate + offline production Ed25519 release-signing key",
+    "External SMTP TLS or Resend sandbox credentials",
+    "Off-host encrypted backup storage credentials for PG 17 PITR"
+  ],
+  "requiredInfrastructure": [
+    "GitHub Actions remote runners (unblocked upon owner push)",
+    "Disposable Windows 10/11 x64 VM with VS 2022 Build Tools, WiX 4.0.6, active Defender",
+    "Staging host for 5m/15m telemetry/WS soak and off-host PG 17 PITR"
+  ],
+  "ownerAuthorizationRequired": [
+    "Explicit owner authorization to stage and commit the 14 Tier 0J engineering files (plus optional docs commit) on feat/hardening-and-roadmap",
+    "Explicit owner authorization to run git push -u origin feat/hardening-and-roadmap",
+    "Explicit owner action to open a Draft Pull Request targeting main (without merging)"
+  ],
+  "nextActions": [
+    "Owner reviews Tier 0J diff and authorizes local integration commit",
+    "Owner authorizes git push -u origin feat/hardening-and-roadmap to immediately trigger hardened 7-job CI",
+    "Inspect GitHub Actions results across PG 17/18, Redis 7/8, frontend test:runtime, Windows WiX 4.0.6 MSI, and Docker Compose migration-failure gating",
+    "Open Draft PR feat/hardening-and-roadmap -> main (do not merge)"
+  ]
+}

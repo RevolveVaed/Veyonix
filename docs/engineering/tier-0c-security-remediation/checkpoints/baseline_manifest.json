@@ -1,0 +1,39 @@
+{
+  "missionId": "VEYONIX-T0C-SECURITY-REMEDIATION",
+  "phase": "PHASE_0_BASELINE",
+  "startedAtUtc": "2026-12-21T09:11:36Z",
+  "repository": "/home/vaed/Desktop/Veyonix/Veyonix-",
+  "branch": "feat/hardening-and-roadmap",
+  "head": "b7adc887ecc87611b4efaf32596fd13c556bfd57",
+  "protectedBranches": {
+    "main": "43d011b14243550f08dff9e78a3cd767947a2465",
+    "phase-2a/fastify-5-migration": "11627238d982dc357b678ce7c121c86aecbf35b9",
+    "origin/main": "fa434793480eb170bbbea6a47cd06384fac55416"
+  },
+  "baselineWorkingTree": {
+    "trackedModifiedCount": 135,
+    "insertions": 8184,
+    "deletions": 2066,
+    "untrackedCount": 54,
+    "stagedCount": 0,
+    "stashCount": 0,
+    "diffCheckClean": true
+  },
+  "priorLocallyFixedDefects": ["DEF-006", "DEF-013"],
+  "priorReports": "docs/engineering/tier-0b-release-gate/ (10 reports)",
+  "baselineDependencyAudit": {
+    "total": 32,
+    "critical": 1,
+    "high": 21,
+    "moderate": 10,
+    "low": 0
+  },
+  "baselineTestCounts": {
+    "backendUnit": 55,
+    "backendIntegration": 21,
+    "backendE2e": 70,
+    "backendTotal": 146,
+    "rustUnit": 88,
+    "rustIgnored": 1
+  }
+}

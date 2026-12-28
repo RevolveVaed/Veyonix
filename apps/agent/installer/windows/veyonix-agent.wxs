@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Veyonix Windows Endpoint Agent — Reproducible WiX v4 x64 MSI Installer (Tier 0F — Workstream D2)
+
+  Security & Distribution Invariants:
+  - Fixed UpgradeCode + MajorUpgrade (AllowDowngrades="no") prevents downgrade attacks.
+  - Registers `VeyonixAgent` Windows Service running under `NT AUTHORITY\SYSTEM` (`LocalSystem`)
+    with automatic SCM failure recovery (restart on 1st/2nd/subsequent failures).
+  - Hardens `%ProgramData%\Veyonix` permissions (SYSTEM + Administrators ONLY; no Users write/read).
+  - NEVER weakens Windows Defender, Windows Firewall, or adds AV exclusions.
+  - Preserves existing `agent.toml` and DPAPI-protected identity across upgrades; removes binaries
+    and service cleanly on uninstall.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package
+    Name="Veyonix Endpoint Agent"
+    Manufacturer="Veyonix Engineering"
+    Version="$(var.AgentVersion)"
+    UpgradeCode="9A6D4E2B-7F18-4C3B-B091-8D2E5E4F1201"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="Veyonix Zero-Trust Endpoint Management Agent (x64)"
+      Manufacturer="Veyonix Engineering" />
+
+    <MajorUpgrade
+      AllowDowngrades="no"
+      AllowSameVersionUpgrades="no"
+      Schedule="afterInstallInitialize"
+      DowngradeErrorMessage="A newer or equal version of Veyonix Endpoint Agent is already installed. Downgrades are prohibited." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Veyonix">
+        <Directory Id="AGENTDIR" Name="Agent" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="VEYONIXDATA" Name="Veyonix">
+        <Directory Id="VEYONIXLOGS" Name="logs" />
+        <Directory Id="VEYONIXUPDATES" Name="updates" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="AgentComponents">
+      <Component Id="AgentBinaryAndService" Directory="AGENTDIR" Bitness="always64" Guid="B8C11F34-5D42-4A77-9043-12A84C2B7701">
+        <File
+          Id="VeyonixAgentExe"
+          Name="veyonix-agent.exe"
+          Source="$(var.AgentBinaryPath)"
+          KeyPath="yes" />
+
+        <ServiceInstall
+          Id="VeyonixAgentService"
+          Name="VeyonixAgent"
+          DisplayName="Veyonix Endpoint Agent"
+          Description="Veyonix zero-trust policy enforcement and endpoint management service."
+          Type="ownProcess"
+          Start="auto"
+          Account="LocalSystem"
+          ErrorControl="normal"
+          Arguments="run --service --config &quot;[VEYONIXDATA]agent.toml&quot;"
+          Vital="yes">
+          <util:ServiceConfig
+            FirstFailureActionType="restart"
+            SecondFailureActionType="restart"
+            ThirdFailureActionType="restart"
+            RestartServiceDelayInSeconds="15"
+            ResetPeriodInDays="1" />
+        </ServiceInstall>
+
+        <ServiceControl
+          Id="VeyonixAgentServiceControl"
+          Name="VeyonixAgent"
+          Start="install"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
+      </Component>
+
+      <!-- Preserve operator configuration across upgrades -->
+      <Component Id="DefaultConfigFile" Directory="VEYONIXDATA" Bitness="always64" NeverOverwrite="yes" Permanent="no" Guid="C4A22E19-8311-4E56-A512-90B772F4D002">
+        <File
+          Id="AgentDefaultToml"
+          Name="agent.toml"
+          Source="$(var.AgentConfigPath)"
+          KeyPath="yes" />
+      </Component>
+
+      <!-- Restrict ProgramData\Veyonix ACLs strictly to LocalSystem + Administrators -->
+      <Component Id="RestrictedDataDirectory" Directory="VEYONIXDATA" Bitness="always64" Guid="D9177B08-19A4-488D-89CE-4B15C289E003">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <RemoveFolder Id="RemoveVeyonixData" On="uninstall" />
+      </Component>
+
+      <Component Id="RestrictedLogsDirectory" Directory="VEYONIXLOGS" Bitness="always64" Guid="E1045A92-2A77-46CC-B21D-77E0A99B4004">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <RemoveFolder Id="RemoveVeyonixLogs" On="uninstall" />
+      </Component>
+
+      <Component Id="RestrictedUpdatesDirectory" Directory="VEYONIXUPDATES" Bitness="always64" Guid="F3299C71-4012-4F55-91EE-82C11E33A005">
+        <CreateFolder>
+          <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <RemoveFolder Id="RemoveVeyonixUpdates" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Veyonix Endpoint Agent" Level="1">
+      <ComponentGroupRef Id="AgentComponents" />
+    </Feature>
+  </Package>
+</Wix>

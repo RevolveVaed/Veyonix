@@ -1,0 +1,40 @@
+# 11 — Test, Build, Migration & Dependency Qualification Matrix
+
+**Workstream:** H — Comprehensive Automated Verification  
+**Environment Verified:** Linux x86_64 host, Node.js `22.24.0`, pnpm `9.15.9`, TypeScript `5.9.3`, Fastify `5.12.8`, Prisma `7.10.1`, disposable SCRAM-SHA-256 **PostgreSQL `18.6`**, authenticated **Redis `8.0.6`** (`infra/docker/redis/redis.conf`), Rust stable + `x86_64-pc-windows-gnu`.  
+**Explicit Environment Caveat:** Exact **PostgreSQL 17**, **Redis 7**, **Docker Engine**, and **native Windows MSVC / Windows 10/11 VM** are NOT installed on this workstation and remain explicitly marked **`BLOCKED` / UNVERIFIED** (see [Report 12](file:///home/vaed/Desktop/Veyonix/Veyonix-/docs/engineering/tier-0f-productization/12_EXTERNAL_GATE_AND_DEPLOYMENT_BLOCKER_REGISTER.md)).
+
+---
+
+## 1. Automated Test Qualification Summary (`295` Passed, `0` Failed, `1` Ignored)
+
+| Suite                    | Command Executed                                                                   |       Files |    Passed |  Failed | Ignored | Notes                                                                                                                 |
+| ------------------------ | ---------------------------------------------------------------------------------- | ----------: | --------: | ------: | ------: | --------------------------------------------------------------------------------------------------------------------- |
+| **Backend Unit**         | `pnpm --filter=@veyonix/backend test`                                              |        `12` |  **`81`** |     `0` |     `0` | Includes `Tier0FProductization.test.ts` (5 tests: `TelemetrySanitizer`, `C2CapabilityRegistry`)                       |
+| **Backend Integration**  | `RLS_ENFORCE_RUNTIME_ROLE=true pnpm --filter=@veyonix/backend test:integration`    |         `3` |  **`23`** |     `0` |     `0` | Live SCRAM-SHA-256 PG 18.6, `veyonix_runtime` + `veyonix_maintenance`, `PostgresRlsIsolation` (12)                    |
+| **Backend E2E**          | `RLS_ENFORCE_RUNTIME_ROLE=true pnpm --filter=@veyonix/backend test:e2e`            |         `8` |  **`75`** |     `0` |     `0` | Includes `Tier0FProductization.e2e.test.ts` (3 adversarial suites) + all 7 regression E2E suites                      |
+| **Frontend Runtime**     | `apps/backend/node_modules/.bin/tsx apps/frontend/tests/frontend-runtime.test.tsx` |         `1` |  **`12`** |     `0` |     `0` | Verifies all 6 formerly mocked pages + `/student` auth guard + `AuthContext.hasPermission` scope/DENY                 |
+| **Rust Agent Workspace** | `cargo test --workspace --locked`                                                  | `18 crates` | **`104`** |     `0` |     `1` | Includes 9 `updater.rs` tests + 14-command `reported_capabilities()` parity test; 1 ignored = Windows-only live DPAPI |
+| **TOTAL**                | —                                                                                  |           — | **`295`** | **`0`** | **`1`** | **`+24` net new tests vs Tier 0E (`271`)**                                                                            |
+
+---
+
+## 2. Static Checks, Builds, Cross-Compilation & Schema Qualification
+
+| Gate                                    | Exact Command                                                                                   | Result     | Key Evidence                                                                                                                   |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Backend Formatting**                  | `pnpm --filter=@veyonix/backend format:check`                                                   | **`PASS`** | `All matched files use Prettier code style!`                                                                                   |
+| **Backend ESLint**                      | `pnpm --filter=@veyonix/backend lint`                                                           | **`PASS`** | `0` errors, `0` warnings                                                                                                       |
+| **Rust Formatting**                     | `cargo fmt --all -- --check`                                                                    | **`PASS`** | Clean diff                                                                                                                     |
+| **Workspace Typecheck**                 | `shared-types` + `shared-config` + `backend` + `frontend` `tsc --noEmit`                        | **`PASS`** | Exit `0` across all packages                                                                                                   |
+| **Backend ESM Build**                   | `pnpm --filter=@veyonix/backend build` + alias & import verification                            | **`PASS`** | `dist/server.js`, `dist/worker.js`, `0` unresolved `@` aliases, `ESM_PRISMA_IMPORT=OK`                                         |
+| **Frontend Vite Build**                 | `pnpm --filter=@veyonix/frontend build`                                                         | **`PASS`** | `built in 1.53s`; initial `index-CYTLbM3B.js` = `200.40 kB` (`65.90 kB` gzip)                                                  |
+| **Mock / Alert Scan**                   | `grep` across `apps/frontend/src/pages/`                                                        | **`PASS`** | `FRONTEND_MOCK_OR_ALERT_HITS=0`                                                                                                |
+| **Prisma Schema Validate**              | `prisma validate`                                                                               | **`PASS`** | Exit `0`                                                                                                                       |
+| **Empty DB Migrations (`1..11`)**       | `prisma migrate deploy` on fresh SCRAM-SHA-256 PG 18.6                                          | **`PASS`** | All `11` migrations applied; `veyonix_verify_telemetry_partitions() = 0`                                                       |
+| **Incremental Upgrade (`1..10 -> 11`)** | Deploy `1..10`, insert pre-11 Tenant/Org rows, deploy `11`, run `seed.ts` twice                 | **`PASS`** | `UPGRADE_PRE11_ORG_PRESERVED=1`, `MIGRATIONS_APPLIED=11`, `EXPOSED_PARTITIONS=0`, `NEW_SEEDED_ROLES=5`, double-seed idempotent |
+| **Rust Linux Clippy**                   | `cargo clippy --workspace --all-targets --locked -- -D warnings`                                | **`PASS`** | `0` warnings                                                                                                                   |
+| **Rust Windows GNU Clippy**             | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings` | **`PASS`** | `0` warnings                                                                                                                   |
+| **Windows PE32+ Cross-Build**           | `cargo build --bin veyonix-agent --target x86_64-pc-windows-gnu --locked`                       | **`PASS`** | `PE32+ executable for MS Windows 5.02 (console), x86-64, 21 sections`                                                          |
+| **WiX v4 MSI XML Validation**           | XML well-formedness check on `veyonix-agent.wxs`                                                | **`PASS`** | `WIX_XML_VALID=OK` (live `.msi` build requires Windows WiX v4 CLI)                                                             |
+| **Prod Dependency Audit**               | `pnpm audit --prod --audit-level=high`                                                          | **`PASS`** | `0` critical, `0` high, `3` moderate                                                                                           |

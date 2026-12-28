@@ -1,0 +1,42 @@
+# 01 — Tier 0J Executive Release Hardening Report
+
+**Mission ID:** `VEYONIX-T0J-PREPUSH-RELEASE-HARDENING`  
+**Repository:** `/home/vaed/Desktop/Veyonix/Veyonix-`  
+**Branch:** `feat/hardening-and-roadmap`  
+**HEAD (Unchanged):** `e91e83d29817c97ae0b0fdda84ad2ddc89578efb` (`e91e83d`)  
+**Completion Timestamp (UTC):** `2026-12-25T07:16:00Z`  
+**Release Classification:** **`NOT FOR PRODUCTION DEPLOYMENT`**
+
+---
+
+## 1. Official Section 16 Final Verdict
+
+> ### **FINAL VERDICT (OPTION A): `PRE-PUSH HARDENING COMPLETE — OWNER INTEGRATION AUTHORIZATION REQUIRED`**
+>
+> All four Tier 0I release-engineering findings (`T0I-CI-001`, `T0I-CI-002`, `T0I-DOCKER-001`, `T0I-SIGN-001`) plus the pgAdmin default-password elimination have been implemented cleanly and verified locally with **`316` automated tests passing, `0` failed, `1` ignored** (`+9` new cryptographic & CLI signing regression tests), `pnpm install --frozen-lockfile` passing, `cargo clippy --locked -- -D warnings` clean on both Linux and `x86_64-pc-windows-gnu`, `git diff --check` clean, and zero Git mutations.
+>
+> **Honest Scope Boundary:** All nine external qualification gates (`EXT-01..EXT-09`: `7 BLOCKED`, `2 NOT RUN`) remain honestly unclosed until owner-authorized commit/push triggers GitHub Actions CI and dedicated Windows/staging/signing/governance infrastructure executes them. Local static checks and ephemeral-key signing tests do NOT claim Docker, PostgreSQL 17, Redis 7, native Windows MSI, or production signing qualification.
+
+---
+
+## 2. Executive Summary of Remediations Completed
+
+| Finding / Workstream                              | Priority  | Implemented Solution                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Verification Evidence                                                                                                                           |
+| ------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`T0I-CI-001` (Workstream A)**                   | **P0**    | Added explicit `feat/hardening-and-roadmap` push trigger to `.github/workflows/ci.yml` alongside `push: [main, develop]`, `pull_request: [main, develop]`, and `workflow_dispatch:`; preserved `permissions: contents: read`, zero `pull_request_target`, and full matrices. Verified GitHub Actions workflow discovery semantics via official GitHub docs.                                                                                                                                                                        | YAML + `bash -n` static validation PASS (`step-4856`); remote execution awaits owner push (`EXT-03`)                                            |
+| **`T0I-CI-002` Frontend (Workstream B)**          | **P1**    | Declared `tsx: ^4.11.0` directly in `apps/frontend/package.json` (resolving single `tsx@4.23.0` in `pnpm-lock.yaml`, zero duplicates), added `test:runtime`, and wired `pnpm --filter=@veyonix/frontend test:runtime` into `.github/workflows/ci.yml` `build` job.                                                                                                                                                                                                                                                                 | `pnpm install --frozen-lockfile` + `test:runtime` **`12/12` PASS** (`task-4852`)                                                                |
+| **`T0I-CI-002` Windows MSI (Workstream C)**       | **P1**    | Refactored `apps/agent/installer/windows/build-and-sign-msi.ps1` with mutually exclusive fail-closed `-BuildUnsigned` vs `-RequireSigning` modes and explicit `UNSIGNED_TEST_ARTIFACT` metadata; added pinned WiX v4.0.6 (`WixToolset.Util.wixext/4.0.6`), real `.msi` build, Windows Installer COM table inspection (`File` + `ServiceInstall`), `veyonix-release-signer` CLI roundtrip, and 7-day temporary artifact upload to `rust-agent (windows-latest)` in `.github/workflows/ci.yml`.                                      | Static XML/PS1/YAML validation PASS (`step-4856`); live Windows MSI build awaits CI (`EXT-04`)                                                  |
+| **`T0I-DOCKER-001` Migrations (Workstream D)**    | **P1**    | Placed `migrate` in `profiles: [app, migrate]` (`restart: 'no'`) and enforced `depends_on: migrate: condition: service_completed_successfully` on both `api` and `worker`; added live Compose migration-failure gating & idempotent rerun test to `.github/workflows/ci.yml` `docker` job.                                                                                                                                                                                                                                         | YAML static assertions PASS (`step-4856`); live Docker Compose execution awaits Docker/CI (`EXT-01`)                                            |
+| **`T0I-DOCKER-001` pgAdmin (Workstream E)**       | **P1**    | Removed weak `${PGADMIN_DEFAULT_PASSWORD:-admin}` fallback completely; isolated optional local dev GUIs (`pgadmin`, `redis-insight`) into `docker-compose.tools.yml` bound to `127.0.0.1` with fail-closed `${PGADMIN_DEFAULT_EMAIL:?...}` and `${PGADMIN_DEFAULT_PASSWORD:?...}` so core `docker-compose.yml` needs zero pgAdmin credentials.                                                                                                                                                                                     | Static validation PASS (`step-4856`); CI `docker` job verifies fail-closed config                                                               |
+| **`T0I-SIGN-001` Ed25519 Signing (Workstream F)** | **P0/P1** | Implemented dedicated `ReleaseSigningKey` in `veyonix-crypto` (strictly separated from `DeviceIdentity`, redacted `Debug`, zeroized material, RFC 8032 verified), versioned `SignedManifestEnvelope` (`VEYONIX-UPDATE-MANIFEST-V1` length-prefixed domain separation), strict duplicate-JSON-key scanner, canonical serializer/verifier, `ReleaseTrustStore` with key revocation & zero TOFU, fail-closed `verify_and_apply_signed_envelope_update`, and standalone `veyonix-release-signer` CLI (`sign`, `verify`, `keygen-dev`). | **`118` Rust tests passed (`+9` new), `0` failed, `1` ignored**; Linux + Windows GNU strict Clippy PASS; live CLI smoke test PASS (`step-4856`) |
+
+---
+
+## 3. Tier 0J Files Modified & Added (Uncommitted — Awaiting Owner Integration Authorization)
+
+- **Modified tracked files (`11`):**
+  `.github/workflows/ci.yml`, `apps/agent/crates/crypto/src/identity.rs`, `apps/agent/crates/crypto/src/lib.rs`, `apps/agent/crates/veyonix-agent/Cargo.toml`, `apps/agent/crates/veyonix-agent/src/main.rs`, `apps/agent/crates/veyonix-agent/src/updater.rs`, `apps/agent/installer/windows/build-and-sign-msi.ps1`, `apps/backend/.env.example`, `apps/frontend/package.json`, `docker-compose.yml`, `pnpm-lock.yaml`.
+- **New source/infra files (`3`):**
+  `apps/agent/crates/veyonix-agent/src/lib.rs`, `apps/agent/crates/veyonix-agent/src/bin/veyonix-release-signer.rs`, `docker-compose.tools.yml`.
+- **New Tier 0J engineering reports (`15`):** `docs/engineering/tier-0j-prepush-release-hardening/` (`01..14` + `checkpoint.json`).
+- **Preserved untouched:** All six local commits (`aeff162..e91e83d`), protected refs (`main`, `phase-2a/fastify-5-migration`, `origin/main`), `LICENSE`, and all historical Tier 0B–0I evidence (`2` Tier 0H + `14` Tier 0I files).
