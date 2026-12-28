@@ -18,8 +18,8 @@ use veyonix_policy::{
     recover_trust_anchor_out_of_band, verify_signed_policy_envelope_json,
     verify_signed_trust_bundle_json, PolicyAudience, PolicyError, PolicyReplayState,
     ProvisioningOutcome, SignedPolicyEnvelope, SignedTrustBundleEnvelope, TrustAnchorState,
-    TrustBundleAudience, TrustVerificationClock, TrustVerificationOptions, VerificationMode,
-    POLICY_ENVELOPE_DOMAIN_V1_STR, POLICY_ENVELOPE_FORMAT_V1,
+    TrustBundleAudience, TrustFreshnessState, TrustVerificationClock, TrustVerificationOptions,
+    VerificationMode, POLICY_ENVELOPE_DOMAIN_V1_STR, POLICY_ENVELOPE_FORMAT_V1,
 };
 
 #[derive(Deserialize)]
@@ -134,6 +134,8 @@ fn verifies_shared_cross_language_trust_bundle_vectors_and_all_negative_cases() 
     let opts = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(ref_now),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     let audience = TrustBundleAudience {
         expected_organization_id: &vectors.audience.organization_a,
@@ -313,6 +315,8 @@ fn verifies_shared_cross_language_trust_bundle_vectors_and_all_negative_cases() 
     let rolled_back_clock = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap()),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     assert!(matches!(
         verify_signed_trust_bundle_json(
@@ -335,6 +339,8 @@ fn verifies_policy_key_rotation_and_revocation_enforced_end_to_end_on_policy_env
     let opts = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(ref_now),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     let org_id = &vectors.audience.organization_a;
     let dev_id = "dev-rotation-01";
@@ -503,6 +509,8 @@ fn enforces_offline_clock_semantics_skew_expiry_missing_time_and_stale_grace() {
     let within_skew = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2026, 12, 28, 9, 56, 0).unwrap()),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     let ok = verify_signed_trust_bundle_json(
         &v1_raw,
@@ -517,6 +525,8 @@ fn enforces_offline_clock_semantics_skew_expiry_missing_time_and_stale_grace() {
     let too_early = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2026, 12, 28, 9, 50, 0).unwrap()),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     assert!(matches!(
         verify_signed_trust_bundle_json(
@@ -533,6 +543,8 @@ fn enforces_offline_clock_semantics_skew_expiry_missing_time_and_stale_grace() {
     let expired_opts = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap()),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     assert!(matches!(
         verify_signed_trust_bundle_json(
@@ -561,6 +573,8 @@ fn enforces_offline_clock_semantics_skew_expiry_missing_time_and_stale_grace() {
     let missing_clock = TrustVerificationOptions {
         clock: TrustVerificationClock::Unavailable,
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
     let offline_no_clock = verify_signed_trust_bundle_json(
         &v1_raw,
@@ -583,6 +597,8 @@ fn enforces_first_boot_provisioning_and_out_of_band_compromised_root_recovery() 
     let opts = TrustVerificationOptions {
         clock: TrustVerificationClock::Fixed(ref_now),
         clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
     };
 
     // 1. First boot with empty trust state fails closed on trust-bundle verification
@@ -736,4 +752,184 @@ fn enforces_first_boot_provisioning_and_out_of_band_compromised_root_recovery() 
     // Ensure raw signing transcript helper matches expected length-prefixed layout
     let msg = build_trust_bundle_signing_message(1, "r1", b"{}").unwrap();
     assert_eq!(&msg[..23], b"VEYONIX-TRUST-BUNDLE-V1");
+}
+
+#[test]
+fn rejects_rfc8032_and_dev_test_trust_anchors_in_production_mode() {
+    let vectors = load_shared_trust_vectors();
+    let org_id = &vectors.audience.organization_a;
+    let ref_now = DateTime::parse_from_rfc3339(&vectors.reference_now_utc)
+        .unwrap()
+        .with_timezone(&Utc);
+    let prod_opts = TrustVerificationOptions {
+        clock: TrustVerificationClock::Fixed(ref_now),
+        ..TrustVerificationOptions::default()
+    };
+    assert!(!prod_opts.allow_test_keys);
+
+    let prod_named_rfc8032 = json!({
+        "formatVersion": 1,
+        "artifactType": "VEYONIX-TRUST-PROVISIONING-V1",
+        "provisioningId": "prov-prod-rfc8032-accident",
+        "provisioningVersion": 1,
+        "organizationId": org_id,
+        "trustAnchors": {
+            "prod-root-2026": vectors.public_keys["trust-root-test-v1"]
+        },
+        "createdAt": "2026-12-28T10:00:00.000Z"
+    })
+    .to_string();
+    assert!(matches!(
+        apply_first_boot_provisioning(&prod_named_rfc8032, Some(org_id), None, prod_opts),
+        Err(PolicyError::InvalidProvisioningArtifact(_))
+    ));
+
+    let mut anchors = HashMap::new();
+    anchors.insert(
+        "trust-root-test-v1".to_string(),
+        vectors.public_keys["trust-root-test-v1"].clone(),
+    );
+    let state0 = TrustAnchorState::from_anchors(anchors, HashSet::new());
+    let v1_raw = serde_json::to_string(&vectors.sequential_valid_vectors[0].envelope).unwrap();
+    assert!(matches!(
+        verify_signed_trust_bundle_json(
+            &v1_raw,
+            &state0,
+            &TrustBundleAudience {
+                expected_organization_id: org_id
+            },
+            VerificationMode::LiveSync,
+            prod_opts,
+        ),
+        Err(PolicyError::InvalidEnvelope(_))
+    ));
+}
+
+#[test]
+fn enforces_prolonged_offline_freshness_states_and_multi_rotation_reconnection_recovery() {
+    let vectors = load_shared_trust_vectors();
+    let org_id = &vectors.audience.organization_a;
+    let audience = TrustBundleAudience {
+        expected_organization_id: org_id,
+    };
+    let ref_now = DateTime::parse_from_rfc3339(&vectors.reference_now_utc)
+        .unwrap()
+        .with_timezone(&Utc);
+    let base_opts = TrustVerificationOptions {
+        clock: TrustVerificationClock::Fixed(ref_now),
+        clock_skew_tolerance_secs: 300,
+        allow_test_keys: true,
+        ..TrustVerificationOptions::default()
+    };
+
+    let empty = TrustAnchorState::default();
+    assert_eq!(
+        empty
+            .evaluate_freshness(Some(ref_now), 300, None, false)
+            .freshness_state,
+        TrustFreshnessState::Unprovisioned
+    );
+
+    let mut anchors = HashMap::new();
+    anchors.insert(
+        "trust-root-test-v1".to_string(),
+        vectors.public_keys["trust-root-test-v1"].clone(),
+    );
+    let state0 = TrustAnchorState::from_anchors(anchors, HashSet::new());
+    assert_eq!(
+        state0
+            .evaluate_freshness(Some(ref_now), 300, None, false)
+            .freshness_state,
+        TrustFreshnessState::Unavailable
+    );
+
+    let v1_raw = serde_json::to_string(&vectors.sequential_valid_vectors[0].envelope).unwrap();
+    let ver1 = verify_signed_trust_bundle_json(
+        &v1_raw,
+        &state0,
+        &audience,
+        VerificationMode::LiveSync,
+        base_opts,
+    )
+    .expect("v1 sync succeeds");
+    assert_eq!(
+        ver1.next_trust_state
+            .evaluate_freshness(Some(ref_now), 300, Some(86_400 * 30), false)
+            .freshness_state,
+        TrustFreshnessState::Fresh
+    );
+    assert!(ver1.next_trust_state.last_synced_at.is_some());
+
+    // Prolonged offline past expiresAt -> AuthenticStale by default (no arbitrary breakage)
+    let prolonged_offline = Utc.with_ymd_and_hms(2027, 6, 1, 0, 0, 0).unwrap();
+    let stale_summary = ver1.next_trust_state.evaluate_freshness(
+        Some(prolonged_offline),
+        300,
+        Some(86_400 * 30),
+        false,
+    );
+    assert_eq!(
+        stale_summary.freshness_state,
+        TrustFreshnessState::AuthenticStale
+    );
+    assert!(stale_summary.stale_for_secs > 86_400 * 30);
+
+    // Explicit org policy opt-in enforce_expiry = true -> ExpiredByPolicy
+    let enforced_summary = ver1.next_trust_state.evaluate_freshness(
+        Some(prolonged_offline),
+        300,
+        Some(86_400 * 30),
+        true,
+    );
+    assert_eq!(
+        enforced_summary.freshness_state,
+        TrustFreshnessState::ExpiredByPolicy
+    );
+    assert!(matches!(
+        verify_signed_trust_bundle_json(
+            &v1_raw,
+            &ver1.next_trust_state,
+            &audience,
+            VerificationMode::OfflineBootRestore,
+            TrustVerificationOptions {
+                clock: TrustVerificationClock::Fixed(prolonged_offline),
+                clock_skew_tolerance_secs: 300,
+                allow_test_keys: true,
+                max_offline_staleness_secs: Some(86_400 * 30),
+                enforce_configured_expiry: true,
+            }
+        ),
+        Err(PolicyError::BundleExpired(_))
+    ));
+
+    // Reconnection after skipping v2 -> converges cleanly through v3 (policy-v1 revoked, root-v2 added) and v4 (root-v1 revoked)
+    let v3_raw = serde_json::to_string(&vectors.sequential_valid_vectors[2].envelope).unwrap();
+    let ver3 = verify_signed_trust_bundle_json(
+        &v3_raw,
+        &ver1.next_trust_state,
+        &audience,
+        VerificationMode::LiveSync,
+        base_opts,
+    )
+    .expect("reconnected device must converge cleanly across skipped v2 to v3");
+    assert_eq!(ver3.payload.bundle_version, 3);
+    assert!(ver3
+        .derived_policy_trust_store
+        .revoked_key_ids
+        .contains("policy-signing-test-v1"));
+
+    let v4_raw = serde_json::to_string(&vectors.sequential_valid_vectors[3].envelope).unwrap();
+    let ver4 = verify_signed_trust_bundle_json(
+        &v4_raw,
+        &ver3.next_trust_state,
+        &audience,
+        VerificationMode::LiveSync,
+        base_opts,
+    )
+    .expect("device must converge to v4 signed by new root-v2");
+    assert_eq!(ver4.payload.bundle_version, 4);
+    assert!(ver4
+        .next_trust_state
+        .revoked_root_key_ids
+        .contains("trust-root-test-v1"));
 }

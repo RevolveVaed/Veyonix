@@ -16,7 +16,9 @@ use veyonix_config::AgentConfig;
 use veyonix_crypto::DeviceIdentity;
 use veyonix_enforcement::{EnforcementEngine, PolicyRule};
 use veyonix_heartbeat::sender::{HeartbeatError, HeartbeatSender};
-use veyonix_network::{validate_path_segment_id, ApiClient, NetworkError};
+use veyonix_network::{
+    models::HeartbeatTrustPosture, validate_path_segment_id, ApiClient, NetworkError,
+};
 use veyonix_policy::{
     apply_first_boot_provisioning, recover_trust_anchor_out_of_band,
     verify_signed_policy_envelope_json, verify_signed_trust_bundle_json, PolicyAudience,
@@ -458,7 +460,47 @@ impl AgentOrchestrator {
                         let guard = self.policy_store.read().await;
                         guard.current_hash().map(|h| h.to_string())
                     };
-                    match heartbeat_sender.send_ping("ONLINE", local_hash.as_deref()).await {
+                    let trust_posture = {
+                        let ts_guard = trust_state.lock().await;
+                        let posture = ts_guard.evaluate_freshness(
+                            Some(Utc::now()),
+                            self.config.policy.clock_skew_tolerance_secs,
+                            self.config
+                                .policy
+                                .offline_grace_max_days
+                                .map(|d| u64::from(d) * 86_400),
+                            false,
+                        );
+                        let policy_seq = self
+                            .storage
+                            .get_json::<PolicyReplayState>(
+                                namespaces::POLICIES,
+                                POLICY_REPLAY_STATE_KEY,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|r| r.last_accepted_sequence);
+                        HeartbeatTrustPosture {
+                            bundle_version: (posture.bundle_version > 0)
+                                .then_some(posture.bundle_version),
+                            last_trust_sync_at: posture.last_synced_at,
+                            trust_bundle_status: posture.freshness_state.as_str().to_string(),
+                            policy_sequence: policy_seq,
+                            offline_duration_secs: (posture.stale_for_secs > 0)
+                                .then_some(posture.stale_for_secs),
+                            clock_rollback_detected: posture.clock_rollback_suspected,
+                            reconnected_after_offline: posture.stale_for_secs > 0,
+                            revoked_key_count: posture.revoked_key_count,
+                        }
+                    };
+                    match heartbeat_sender
+                        .send_ping_with_trust_posture(
+                            "ONLINE",
+                            local_hash.as_deref(),
+                            Some(trust_posture),
+                        )
+                        .await
+                    {
                         Ok(hb) => {
                             if let Some(ref server_hash) = hb.latest_policy_hash {
                                 if local_hash.as_deref() != Some(server_hash.as_str()) {
@@ -779,29 +821,27 @@ pub fn provision_trust_into_storage(
     expected_organization_id: Option<&str>,
     clock_skew_tolerance_secs: u64,
 ) -> Result<ProvisioningOutcome> {
-    provision_trust_into_storage_with_clock(
+    provision_trust_into_storage_with_options(
         storage,
         raw_artifact_json,
         expected_organization_id,
-        clock_skew_tolerance_secs,
-        TrustVerificationClock::SystemUtc,
+        TrustVerificationOptions {
+            clock: TrustVerificationClock::SystemUtc,
+            clock_skew_tolerance_secs,
+            ..TrustVerificationOptions::default()
+        },
     )
 }
 
-pub fn provision_trust_into_storage_with_clock(
+pub fn provision_trust_into_storage_with_options(
     storage: &StorageEngine,
     raw_artifact_json: &str,
     expected_organization_id: Option<&str>,
-    clock_skew_tolerance_secs: u64,
-    clock: TrustVerificationClock,
+    options: TrustVerificationOptions,
 ) -> Result<ProvisioningOutcome> {
     let existing = storage
         .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
         .context("failed to read existing trust anchor state")?;
-    let options = TrustVerificationOptions {
-        clock,
-        clock_skew_tolerance_secs,
-    };
     let (next_state, outcome) = apply_first_boot_provisioning(
         raw_artifact_json,
         expected_organization_id,
@@ -839,33 +879,31 @@ pub fn recover_trust_into_storage(
     confirm_root_reset: bool,
     clock_skew_tolerance_secs: u64,
 ) -> Result<ProvisioningOutcome> {
-    recover_trust_into_storage_with_clock(
+    recover_trust_into_storage_with_options(
         storage,
         raw_artifact_json,
         expected_organization_id,
         reason,
         confirm_root_reset,
-        clock_skew_tolerance_secs,
-        TrustVerificationClock::SystemUtc,
+        TrustVerificationOptions {
+            clock: TrustVerificationClock::SystemUtc,
+            clock_skew_tolerance_secs,
+            ..TrustVerificationOptions::default()
+        },
     )
 }
 
-pub fn recover_trust_into_storage_with_clock(
+pub fn recover_trust_into_storage_with_options(
     storage: &StorageEngine,
     raw_artifact_json: &str,
     expected_organization_id: Option<&str>,
     reason: &str,
     confirm_root_reset: bool,
-    clock_skew_tolerance_secs: u64,
-    clock: TrustVerificationClock,
+    options: TrustVerificationOptions,
 ) -> Result<ProvisioningOutcome> {
     let existing = storage
         .get_json::<TrustAnchorState>(namespaces::TRUST, TRUST_ANCHOR_STATE_KEY)
         .context("failed to read existing trust anchor state")?;
-    let options = TrustVerificationOptions {
-        clock,
-        clock_skew_tolerance_secs,
-    };
     let (next_state, outcome) = recover_trust_anchor_out_of_band(
         raw_artifact_json,
         expected_organization_id,
@@ -907,6 +945,12 @@ fn load_or_bootstrap_trust_state(
     let options = TrustVerificationOptions {
         clock,
         clock_skew_tolerance_secs: config.policy.clock_skew_tolerance_secs,
+        allow_test_keys: config.policy.allow_test_keys,
+        max_offline_staleness_secs: config
+            .policy
+            .offline_grace_max_days
+            .map(|d| u64::from(d) * 86_400),
+        enforce_configured_expiry: false,
     };
 
     let mut state =
@@ -1086,6 +1130,12 @@ async fn sync_trust_bundle_and_refresh_store(
     let options = TrustVerificationOptions {
         clock,
         clock_skew_tolerance_secs: config.policy.clock_skew_tolerance_secs,
+        allow_test_keys: config.policy.allow_test_keys,
+        max_offline_staleness_secs: config
+            .policy
+            .offline_grace_max_days
+            .map(|d| u64::from(d) * 86_400),
+        enforce_configured_expiry: false,
     };
 
     let verified = {
@@ -2375,26 +2425,43 @@ mod tests {
             .unwrap()
             .parse()
             .expect("parse referenceNowUtc");
-        let ref_clock = TrustVerificationClock::Fixed(ref_now);
+        let test_opts = TrustVerificationOptions {
+            clock: TrustVerificationClock::Fixed(ref_now),
+            clock_skew_tolerance_secs: 300,
+            allow_test_keys: true,
+            ..TrustVerificationOptions::default()
+        };
 
-        // First boot provisioning succeeds & persists
-        let out1 = provision_trust_into_storage_with_clock(
+        // Production default (allow_test_keys=false) MUST reject RFC 8032 test anchors fail-closed (T0M10-AUD-001)
+        assert!(provision_trust_into_storage_with_options(
             &storage,
             &initial_artifact,
             Some(org_a),
-            300,
-            ref_clock,
+            TrustVerificationOptions {
+                clock: TrustVerificationClock::Fixed(ref_now),
+                clock_skew_tolerance_secs: 300,
+                allow_test_keys: false,
+                ..TrustVerificationOptions::default()
+            },
+        )
+        .is_err());
+
+        // First boot provisioning succeeds & persists when test vectors are explicitly enabled
+        let out1 = provision_trust_into_storage_with_options(
+            &storage,
+            &initial_artifact,
+            Some(org_a),
+            test_opts,
         )
         .unwrap();
         assert!(matches!(out1, ProvisioningOutcome::Provisioned { .. }));
 
         // Repeated identical provisioning is idempotent
-        let out2 = provision_trust_into_storage_with_clock(
+        let out2 = provision_trust_into_storage_with_options(
             &storage,
             &initial_artifact,
             Some(org_a),
-            300,
-            ref_clock,
+            test_opts,
         )
         .unwrap();
         assert!(matches!(
@@ -2405,24 +2472,22 @@ mod tests {
         // Silent overwrite with different root MUST fail closed
         let recovery_artifact =
             vectors["compromisedRootRecovery"]["provisioningArtifact"].to_string();
-        assert!(provision_trust_into_storage_with_clock(
+        assert!(provision_trust_into_storage_with_options(
             &storage,
             &recovery_artifact,
             Some(org_a),
-            300,
-            ref_clock,
+            test_opts,
         )
         .is_err());
 
         // Explicit out-of-band recovery replaces anchor, increments provisioning_version, and records security event
-        let rec = recover_trust_into_storage_with_clock(
+        let rec = recover_trust_into_storage_with_options(
             &storage,
             &recovery_artifact,
             Some(org_a),
             "INC-T0M9-ROOT-RESET",
             true,
-            300,
-            ref_clock,
+            test_opts,
         )
         .expect("explicit recovery must succeed");
         assert!(matches!(
@@ -2449,7 +2514,8 @@ mod tests {
 
         let dir = TestTempDir::new("t0m9-offline-trust-boot");
         let storage = StorageEngine::open(&dir.0, [0x62u8; 32]).expect("open storage");
-        let cfg = veyonix_config::load(None).expect("load default config");
+        let mut cfg = veyonix_config::load(None).expect("load default config");
+        cfg.policy.allow_test_keys = true;
 
         let vectors_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../docs/engineering/policy-integrity/test-vectors/trust-bundle-v1.vectors.json");
@@ -2478,13 +2544,16 @@ mod tests {
             .unwrap()
             .parse()
             .expect("parse referenceNowUtc");
-        let ref_clock = TrustVerificationClock::Fixed(ref_now);
-        provision_trust_into_storage_with_clock(
+        provision_trust_into_storage_with_options(
             &storage,
             &prov_artifact,
             Some(org_a),
-            300,
-            ref_clock,
+            TrustVerificationOptions {
+                clock: TrustVerificationClock::Fixed(ref_now),
+                clock_skew_tolerance_secs: 300,
+                allow_test_keys: true,
+                ..TrustVerificationOptions::default()
+            },
         )
         .unwrap();
 
@@ -2535,7 +2604,8 @@ mod tests {
 
         let dir = TestTempDir::new("t0m9-live-trust-sync");
         let storage = StorageEngine::open(&dir.0, [0x63u8; 32]).expect("open storage");
-        let cfg = veyonix_config::load(None).expect("load default config");
+        let mut cfg = veyonix_config::load(None).expect("load default config");
+        cfg.policy.allow_test_keys = true;
 
         let vectors_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../docs/engineering/policy-integrity/test-vectors/trust-bundle-v1.vectors.json");

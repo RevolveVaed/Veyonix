@@ -148,6 +148,9 @@ pub struct PolicyConfig {
     /// Optional advisory threshold (days) for stale offline trust warnings (never disables LKG).
     #[serde(default)]
     pub offline_grace_max_days: Option<u32>,
+    /// Explicitly allow RFC 8032 / dev/test key IDs (MUST remain false in production — T0M10-AUD-001).
+    #[serde(default)]
+    pub allow_test_keys: bool,
 }
 
 /// Telemetry / metrics collection settings.
@@ -260,7 +263,30 @@ fn is_valid_hex_64(hex: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Validates cryptographic key entries and strict Trust Anchor vs Policy Signing Key separation (DEF-023).
+/// Well-known RFC 8032 Section 7.1 test vector Ed25519 public keys (NEVER valid in production).
+pub const RFC8032_TEST_PUBLIC_KEYS: &[&str] = &[
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", // RFC 8032 vector 1
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", // RFC 8032 vector 2
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", // RFC 8032 vector 3
+];
+
+pub fn is_test_or_dev_key_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("test-")
+        || lower.contains("-test-")
+        || lower.ends_with("-test")
+        || lower.starts_with("dev-")
+        || lower.contains("-dev-")
+        || lower.ends_with("-dev")
+}
+
+pub fn is_rfc8032_test_public_key(pub_hex: &str) -> bool {
+    let lower = pub_hex.trim().to_ascii_lowercase();
+    RFC8032_TEST_PUBLIC_KEYS.contains(&lower.as_str())
+}
+
+/// Validates cryptographic key entries, strict Trust Anchor vs Policy Signing Key separation (DEF-023),
+/// and fail-closed rejection of RFC 8032 / dev/test keys in production mode (T0M10-AUD-001).
 pub fn validate_trust_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
     let mut anchor_pubs = HashSet::new();
     for (kid, pub_hex) in &policy.trust_anchors {
@@ -272,6 +298,13 @@ pub fn validate_trust_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
         if !is_valid_hex_64(pub_hex) {
             return Err(ConfigError::InvalidTrustConfig(format!(
                 "trust_anchors['{kid}'] must be 64 hexadecimal characters"
+            )));
+        }
+        if !policy.allow_test_keys
+            && (is_test_or_dev_key_id(kid) || is_rfc8032_test_public_key(pub_hex))
+        {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "refusing to accept development or RFC 8032 test key '{kid}' as a production trust anchor"
             )));
         }
         anchor_pubs.insert(pub_hex.trim().to_ascii_lowercase());
@@ -286,6 +319,13 @@ pub fn validate_trust_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
         if !is_valid_hex_64(pub_hex) {
             return Err(ConfigError::InvalidTrustConfig(format!(
                 "trusted_keys['{kid}'] must be 64 hexadecimal characters"
+            )));
+        }
+        if !policy.allow_test_keys
+            && (is_test_or_dev_key_id(kid) || is_rfc8032_test_public_key(pub_hex))
+        {
+            return Err(ConfigError::InvalidTrustConfig(format!(
+                "refusing to accept development or RFC 8032 test key '{kid}' as a production policy signing key"
             )));
         }
         if policy.trust_anchors.contains_key(kid)
@@ -316,15 +356,43 @@ pub fn validate_trust_config(policy: &PolicyConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Validates that a configuration or trust-provisioning file is NOT a symbolic link and
-/// conforms to restrictive host permissions (SYSTEM+Administrators DACL on Windows; mode 0600 on Unix).
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Validates that a configuration or trust-provisioning file (and its immediate parent directory)
+/// is NOT a symbolic link or Windows NTFS reparse point/junction and conforms to restrictive host
+/// permissions (SYSTEM+Administrators DACL on Windows; mode 0600 on Unix) (DEF-023 / T0M10-AUD-002).
 pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(parent_meta) = std::fs::symlink_metadata(parent) {
+                if is_reparse_or_symlink(&parent_meta) {
+                    return Err(ConfigError::InsecureConfigFile(format!(
+                        "refusing to load configuration or trust file through symlink/reparse parent directory: {}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+    }
+
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         ConfigError::InsecureConfigFile(format!("cannot inspect {}: {e}", path.display()))
     })?;
-    if meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&meta) {
         return Err(ConfigError::InsecureConfigFile(format!(
-            "refusing to load configuration or trust file from symbolic link: {}",
+            "refusing to load configuration or trust file from symbolic link or reparse point: {}",
             path.display()
         )));
     }
@@ -488,6 +556,36 @@ mod tests {
         cfg.policy
             .trusted_keys
             .insert("policy-1".to_string(), "b".repeat(64));
+        assert!(validate_trust_config(&cfg.policy).is_ok());
+    }
+
+    #[test]
+    fn rejects_rfc8032_and_dev_test_keys_unless_explicitly_allowed() {
+        let mut cfg = load(None).expect("default config should load");
+        assert!(!cfg.policy.allow_test_keys);
+
+        // RFC 8032 vector 3 public key MUST be rejected in production mode even with an innocent keyId
+        cfg.policy.trust_anchors.insert(
+            "prod-root-v1".to_string(),
+            RFC8032_TEST_PUBLIC_KEYS[2].to_string(),
+        );
+        assert!(matches!(
+            validate_trust_config(&cfg.policy),
+            Err(ConfigError::InvalidTrustConfig(_))
+        ));
+
+        // Test/dev keyId MUST be rejected in production mode even with non-RFC8032 key material
+        cfg.policy.trust_anchors.clear();
+        cfg.policy
+            .trust_anchors
+            .insert("trust-root-test-v1".to_string(), "c".repeat(64));
+        assert!(matches!(
+            validate_trust_config(&cfg.policy),
+            Err(ConfigError::InvalidTrustConfig(_))
+        ));
+
+        // Explicit opt-in allow_test_keys = true permits test fixtures in isolated test harnesses
+        cfg.policy.allow_test_keys = true;
         assert!(validate_trust_config(&cfg.policy).is_ok());
     }
 
