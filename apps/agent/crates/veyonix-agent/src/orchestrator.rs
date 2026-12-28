@@ -17,7 +17,11 @@ use veyonix_crypto::DeviceIdentity;
 use veyonix_enforcement::{EnforcementEngine, PolicyRule};
 use veyonix_heartbeat::sender::{HeartbeatError, HeartbeatSender};
 use veyonix_network::{validate_path_segment_id, ApiClient, NetworkError};
-use veyonix_policy::{PolicyFetchResult, PolicyStore, PolicySyncOutcome, PolicySyncer};
+use veyonix_policy::{
+    verify_signed_policy_envelope_json, PolicyAudience, PolicyError, PolicyFetchResult,
+    PolicyReplayState, PolicySecurityEvent, PolicyStore, PolicySyncOutcome, PolicySyncer,
+    PolicyTrustStore, VerificationMode,
+};
 use veyonix_storage::{namespaces, StorageEngine};
 use veyonix_telemetry::{SystemCollector, TelemetryFlusher, TelemetryQueue};
 use veyonix_websocket::{
@@ -29,7 +33,11 @@ const DEFAULT_TOKEN_REFRESH_SECS: u64 = 2700;
 const MIN_TOKEN_REFRESH_SECS: u64 = 30;
 const RESTART_AGENT_ERROR_MARKER: &str = "RESTART_AGENT_REQUESTED";
 const PROCESSED_COMMANDS_STORAGE_KEY: &str = "processed_commands";
-const CACHED_POLICY_STORAGE_KEY: &str = "latest_policy";
+const LEGACY_UNSIGNED_POLICY_STORAGE_KEY: &str = "latest_policy";
+const CACHED_POLICY_ENVELOPE_KEY: &str = "latest_policy_envelope";
+const POLICY_REPLAY_STATE_KEY: &str = "policy_replay_state";
+const POLICY_SECURITY_EVENTS_KEY: &str = "policy_security_events";
+const MAX_POLICY_SECURITY_EVENTS: usize = 64;
 const ALLOWED_UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary"];
 const INITIAL_BOOT_RETRY_SECS: u64 = 2;
 const MAX_BOOT_RETRY_SECS: u64 = 60;
@@ -143,16 +151,23 @@ impl AgentOrchestrator {
     }
 
     pub async fn run(self, mut shutdown_rx: broadcast::Receiver<()>) -> Result<()> {
-        // 0. Offline Policy Boot Resilience (T0K-RUST-013):
-        // If this device was previously enrolled and cached a policy on disk, restore
-        // and apply it IMMEDIATELY before attempting network authentication so offline
-        // endpoints remain enforced across reboots.
-        let cached_policy_hash = if let Ok(Some(existing_creds)) = self
+        // 0. Authenticated Offline Policy Boot Resilience (T0K-RUST-013 / VEYONIX-T0M.8):
+        // Build the dedicated policy-signing trust store (separate from release-signing keys).
+        // If this device was previously enrolled and cached a signed policy envelope on disk,
+        // cryptographically verify and apply it IMMEDIATELY before attempting network auth so
+        // offline endpoints remain enforced across reboots while rejecting tampered caches.
+        let policy_trust_store = PolicyTrustStore::from_config(
+            &self.config.policy.trusted_keys,
+            &self.config.policy.revoked_key_ids,
+        );
+        let cached_boot_state = if let Ok(Some(existing_creds)) = self
             .storage
             .get_json::<DeviceCredentials>(namespaces::IDENTITY, "credentials_ed25519")
         {
             load_cached_policy_at_boot(
+                &existing_creds.organization_id,
                 &existing_creds.device_id,
+                &policy_trust_store,
                 &self.storage,
                 &self.policy_store,
                 &self.engine,
@@ -181,12 +196,15 @@ impl AgentOrchestrator {
         let token_lock = self.api_client.token_handle();
         let mut syncer_inner = PolicySyncer::new_with_tls(
             &creds.device_id,
+            &creds.organization_id,
             &self.config.server.base_url,
             token_lock.clone(),
             self.config.server.tls_verify,
+            policy_trust_store,
         );
-        if let Some(hash) = cached_policy_hash {
+        if let Some((hash, replay_state)) = cached_boot_state {
             syncer_inner.set_current_hash(hash);
+            syncer_inner.set_replay_state(replay_state);
         }
         let policy_syncer = Arc::new(Mutex::new(syncer_inner));
         let telemetry_queue = Arc::new(TelemetryQueue::new_bounded(
@@ -203,7 +221,7 @@ impl AgentOrchestrator {
 
         // 2. Initial Policy Sync and Application
         info!("Performing initial policy synchronization...");
-        sync_and_apply_policy(
+        let _ = sync_and_apply_policy(
             &creds.device_id,
             &self.storage,
             &self.policy_store,
@@ -276,7 +294,7 @@ impl AgentOrchestrator {
 
                     match msg.msg_type {
                         MsgType::PolicyInvalidated => {
-                            sync_and_apply_policy(
+                            let _ = sync_and_apply_policy(
                                 &creds_pump.device_id,
                                 &storage_pump,
                                 &policy_store_pump,
@@ -400,7 +418,7 @@ impl AgentOrchestrator {
                                         server_hash = %server_hash,
                                         "Heartbeat detected newer policy hash — syncing"
                                     );
-                                    sync_and_apply_policy(
+                                    let _ = sync_and_apply_policy(
                                         &creds.device_id,
                                         &self.storage,
                                         &self.policy_store,
@@ -447,7 +465,7 @@ impl AgentOrchestrator {
                     }
                 }
                 _ = policy_sync_ticker.tick() => {
-                    sync_and_apply_policy(
+                    let _ = sync_and_apply_policy(
                         &creds.device_id,
                         &self.storage,
                         &self.policy_store,
@@ -646,44 +664,134 @@ fn compute_refresh_delay_secs(expires_at_iso: &str) -> u64 {
     DEFAULT_TOKEN_REFRESH_SECS
 }
 
-/// Restores and applies the last known encrypted policy from disk before network
-/// connectivity is available so offline endpoints remain enforced across reboots (T0K-RUST-013).
+#[derive(Debug, Clone)]
+struct PolicySyncResultSummary {
+    updated: bool,
+    policy_hash: Option<String>,
+    policy_version: Option<u64>,
+    sequence: Option<u64>,
+    authorized_rollback: bool,
+}
+
+/// Records a redacted policy security event into structured logs and a bounded
+/// encrypted local audit ring buffer (never contains signatures, keys, or tokens).
+fn record_policy_security_event(storage: &StorageEngine, event: &PolicySecurityEvent) {
+    warn!(
+        event_code = %event.event_code,
+        phase = %event.phase,
+        preserved_policy_hash = ?event.preserved_policy_hash,
+        detail = %event.detail,
+        "Recorded redacted policy security event"
+    );
+
+    let mut events = storage
+        .get_json::<VecDeque<PolicySecurityEvent>>(namespaces::META, POLICY_SECURITY_EVENTS_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if events.len() >= MAX_POLICY_SECURITY_EVENTS {
+        events.pop_front();
+    }
+    events.push_back(event.clone());
+    if let Err(e) = storage.set_json(namespaces::META, POLICY_SECURITY_EVENTS_KEY, &events) {
+        warn!(error = %e, "Failed to persist policy security event");
+    }
+}
+
+/// Cryptographically authenticates and restores the last-known-good signed policy envelope
+/// from disk before network connectivity is available (T0K-RUST-013 / VEYONIX-T0M.8).
+///
+/// Rejects tampered envelopes, revoked keys, audience mismatches, downgraded cached envelopes,
+/// and legacy unsigned cache blobs fail-closed without mutating `PolicyStore` or `EnforcementEngine`.
 async fn load_cached_policy_at_boot(
+    organization_id: &str,
     device_id: &str,
+    trust_store: &PolicyTrustStore,
     storage: &StorageEngine,
     policy_store: &RwLock<PolicyStore>,
     engine: &EnforcementEngine,
-) -> Option<String> {
-    let cached = match storage
-        .get_json::<serde_json::Value>(namespaces::POLICIES, CACHED_POLICY_STORAGE_KEY)
-    {
-        Ok(Some(v)) => v,
-        Ok(None) => return None,
-        Err(e) => {
-            warn!(error = %e, "Failed to read cached boot policy from encrypted storage");
+) -> Option<(String, PolicyReplayState)> {
+    let raw_envelope =
+        match storage.get_json::<String>(namespaces::POLICIES, CACHED_POLICY_ENVELOPE_KEY) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                // Detect and fail-closed on legacy pre-T0M.8 unauthenticated cached policy
+                if matches!(
+                    storage.get_json::<serde_json::Value>(
+                        namespaces::POLICIES,
+                        LEGACY_UNSIGNED_POLICY_STORAGE_KEY
+                    ),
+                    Ok(Some(_))
+                ) {
+                    let err = PolicyError::InvalidEnvelope(
+                        "legacy unsigned cached policy rejected at offline boot".to_string(),
+                    );
+                    let ev = PolicySecurityEvent::from_error("offline_boot_restore", &err, None);
+                    record_policy_security_event(storage, &ev);
+                }
+                return None;
+            }
+            Err(e) => {
+                let err = PolicyError::InvalidEnvelope(format!(
+                    "failed to read cached signed policy envelope: {e}"
+                ));
+                let ev = PolicySecurityEvent::from_error("offline_boot_restore", &err, None);
+                record_policy_security_event(storage, &ev);
+                return None;
+            }
+        };
+
+    let persisted_replay_state = storage
+        .get_json::<PolicyReplayState>(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY)
+        .ok()
+        .flatten();
+
+    let audience = PolicyAudience {
+        expected_organization_id: organization_id,
+        expected_device_id: device_id,
+    };
+
+    let verified = match verify_signed_policy_envelope_json(
+        &raw_envelope,
+        trust_store,
+        &audience,
+        persisted_replay_state.as_ref(),
+        VerificationMode::OfflineBootRestore,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            let ev = PolicySecurityEvent::from_error("offline_boot_restore", &err, None);
+            record_policy_security_event(storage, &ev);
             return None;
         }
     };
 
     let loaded = {
         let mut store_guard = policy_store.write().await;
-        match store_guard.load_from_json(cached) {
+        match store_guard.load_verified_envelope(&verified, raw_envelope) {
             Ok((policy, hash)) => {
                 let rules = map_policy_to_rules(&policy);
                 let version = policy.version;
-                Some((rules, version, hash))
+                let replay_state = verified.next_replay_state();
+                Some((rules, version, hash, replay_state))
             }
-            Err(e) => {
-                warn!(error = %e, "Cached boot policy failed validation — ignoring");
+            Err(err) => {
+                let ev = PolicySecurityEvent::from_error("offline_boot_restore", &err, None);
+                record_policy_security_event(storage, &ev);
                 None
             }
         }
     };
 
-    if let Some((rules, version, hash)) = loaded {
-        info!(hash = %hash, version, "Applying cached boot policy before network sync");
+    if let Some((rules, version, hash, replay_state)) = loaded {
+        info!(
+            hash = %hash,
+            version,
+            sequence = replay_state.last_accepted_sequence,
+            "Applying cryptographically verified cached boot policy before network sync"
+        );
         engine.apply_policy(&rules, device_id, version).await;
-        return Some(hash);
+        return Some((hash, replay_state));
     }
     None
 }
@@ -694,62 +802,136 @@ async fn sync_and_apply_policy(
     policy_store: &RwLock<PolicyStore>,
     engine: &EnforcementEngine,
     syncer: &Mutex<PolicySyncer>,
-) {
+) -> Result<PolicySyncResultSummary, PolicyError> {
     // T0K-RUST-005: Perform network HTTP fetch WITHOUT holding `policy_store.write()` so
     // heartbeats and concurrent status readers never stall on slow networks.
-    let applied_plan: Option<(Vec<PolicyRule>, u64, String, serde_json::Value)> = {
+    let fetch_result = {
+        let syncer_guard = syncer.lock().await;
+        syncer_guard.fetch_latest().await
+    };
+
+    let raw_envelope_json = match fetch_result {
+        Ok(PolicyFetchResult::UpToDate) => {
+            info!("Policy is up-to-date");
+            let guard = policy_store.read().await;
+            return Ok(PolicySyncResultSummary {
+                updated: false,
+                policy_hash: guard.current_hash().map(|s| s.to_string()),
+                policy_version: guard.current().map(|p| p.version),
+                sequence: guard.replay_state().map(|r| r.last_accepted_sequence),
+                authorized_rollback: false,
+            });
+        }
+        Ok(PolicyFetchResult::Error(err)) | Err(err) => {
+            let preserved_hash = policy_store
+                .read()
+                .await
+                .current_hash()
+                .map(|s| s.to_string());
+            let ev =
+                PolicySecurityEvent::from_error("live_sync_fetch", &err, preserved_hash.as_deref());
+            record_policy_security_event(storage, &ev);
+            return Err(err);
+        }
+        Ok(PolicyFetchResult::Fetched { raw_envelope_json }) => raw_envelope_json,
+    };
+
+    let applied_plan = {
         let mut syncer_guard = syncer.lock().await;
-        match syncer_guard.fetch_latest().await {
-            Ok(PolicyFetchResult::UpToDate) => {
-                info!("Policy is up-to-date");
-                None
+        let mut store_guard = policy_store.write().await;
+        match syncer_guard.apply_fetched(raw_envelope_json, &mut store_guard) {
+            Ok(PolicySyncOutcome::Updated {
+                new_hash,
+                policy_version,
+                sequence,
+                raw_envelope_json,
+                replay_state,
+                is_authorized_rollback,
+                ..
+            }) => {
+                info!(
+                    hash = %new_hash,
+                    policy_version,
+                    sequence,
+                    authorized_rollback = is_authorized_rollback,
+                    "New signed policy verified and synchronized"
+                );
+                let rules = store_guard
+                    .current()
+                    .map(map_policy_to_rules)
+                    .unwrap_or_default();
+                Ok(Some((
+                    rules,
+                    policy_version,
+                    sequence,
+                    new_hash,
+                    raw_envelope_json,
+                    replay_state,
+                    is_authorized_rollback,
+                )))
             }
-            Ok(PolicyFetchResult::Error(e)) => {
-                warn!(error = ?e, "Policy sync reported error — retaining cached enforcement");
-                None
+            Ok(PolicySyncOutcome::UpToDate) => {
+                info!("Policy is up-to-date (idempotent envelope)");
+                Ok(None)
             }
-            Err(e) => {
-                warn!(error = %e, "Policy sync failed — retaining cached enforcement");
-                None
-            }
-            Ok(PolicyFetchResult::Fetched(normalized)) => {
-                let mut store_guard = policy_store.write().await;
-                match syncer_guard.apply_fetched(normalized.clone(), &mut store_guard) {
-                    Ok(PolicySyncOutcome::Updated { new_hash }) => {
-                        info!(hash = %new_hash, "New compiled policy synchronized");
-                        store_guard.current().map(|policy| {
-                            (
-                                map_policy_to_rules(policy),
-                                policy.version,
-                                new_hash,
-                                normalized,
-                            )
-                        })
-                    }
-                    Ok(PolicySyncOutcome::UpToDate) => {
-                        info!("Policy is up-to-date");
-                        None
-                    }
-                    Ok(PolicySyncOutcome::Error(e)) => {
-                        warn!(error = ?e, "Policy apply reported error — retaining cached enforcement");
-                        None
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Policy store update failed — retaining cached enforcement");
-                        None
-                    }
-                }
+            Ok(PolicySyncOutcome::Error(err)) | Err(err) => {
+                let preserved_hash = store_guard.current_hash().map(|s| s.to_string());
+                let ev = PolicySecurityEvent::from_error(
+                    "live_sync_verify",
+                    &err,
+                    preserved_hash.as_deref(),
+                );
+                record_policy_security_event(storage, &ev);
+                Err(err)
             }
         }
     };
 
-    if let Some((rules, version, _new_hash, normalized)) = applied_plan {
-        if let Err(e) =
-            storage.set_json(namespaces::POLICIES, CACHED_POLICY_STORAGE_KEY, &normalized)
-        {
-            warn!(error = %e, "Failed to persist synced policy to encrypted boot cache");
+    match applied_plan {
+        Err(err) => Err(err),
+        Ok(None) => {
+            let guard = policy_store.read().await;
+            Ok(PolicySyncResultSummary {
+                updated: false,
+                policy_hash: guard.current_hash().map(|s| s.to_string()),
+                policy_version: guard.current().map(|p| p.version),
+                sequence: guard.replay_state().map(|r| r.last_accepted_sequence),
+                authorized_rollback: false,
+            })
         }
-        engine.apply_policy(&rules, device_id, version).await;
+        Ok(Some((
+            rules,
+            policy_version,
+            sequence,
+            new_hash,
+            raw_envelope_json,
+            replay_state,
+            authorized_rollback,
+        ))) => {
+            // Persist ONLY verified signed envelope + monotonic replay state atomically before applying
+            if let Err(e) = storage.set_json(
+                namespaces::POLICIES,
+                CACHED_POLICY_ENVELOPE_KEY,
+                &raw_envelope_json,
+            ) {
+                warn!(error = %e, "Failed to persist verified signed policy envelope to boot cache");
+            }
+            if let Err(e) =
+                storage.set_json(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY, &replay_state)
+            {
+                warn!(error = %e, "Failed to persist policy replay state to boot cache");
+            }
+            let _ = storage.flush();
+            engine.apply_policy(&rules, device_id, policy_version).await;
+
+            Ok(PolicySyncResultSummary {
+                updated: true,
+                policy_hash: Some(new_hash),
+                policy_version: Some(policy_version),
+                sequence: Some(sequence),
+                authorized_rollback,
+            })
+        }
     }
 }
 
@@ -860,18 +1042,38 @@ async fn execute_dispatched_command(
     } else {
         match Command::from_backend_dispatch(&dispatched.command_type, &dispatched.payload) {
             Ok(Command::RefreshPolicy) => {
-                sync_and_apply_policy(device_id, storage, policy_store, engine, syncer).await;
-                let hash = policy_store
-                    .read()
-                    .await
-                    .current_hash()
-                    .map(|s| s.to_string());
-                (
-                    "SUCCEEDED",
-                    Some(serde_json::json!({ "policyHash": hash })),
-                    None,
-                    None,
-                )
+                match sync_and_apply_policy(device_id, storage, policy_store, engine, syncer).await
+                {
+                    Ok(summary) => (
+                        "SUCCEEDED",
+                        Some(serde_json::json!({
+                            "policyHash": summary.policy_hash,
+                            "updated": summary.updated,
+                            "policyVersion": summary.policy_version,
+                            "sequence": summary.sequence,
+                            "authorizedRollback": summary.authorized_rollback,
+                        })),
+                        None,
+                        None,
+                    ),
+                    Err(err) => {
+                        let preserved_hash = policy_store
+                            .read()
+                            .await
+                            .current_hash()
+                            .map(|s| s.to_string());
+                        (
+                            "FAILED",
+                            Some(serde_json::json!({
+                                "policyHash": preserved_hash,
+                                "securityEventCode": err.security_event_code(),
+                                "preservedLastKnownGood": preserved_hash.is_some(),
+                            })),
+                            Some(err.security_event_code().to_string()),
+                            Some(err.to_string()),
+                        )
+                    }
+                }
             }
             Ok(Command::SyncTelemetry) => match flusher.flush().await {
                 Ok(flushed_count) => (
@@ -1336,14 +1538,82 @@ mod tests {
         assert!(reloaded.mark_if_new("cmd-restart-2"));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_test_policy_envelope(
+        seed_hex: &str,
+        key_id: &str,
+        org_id: &str,
+        device_id: &str,
+        envelope_id: &str,
+        policy_version: u64,
+        sequence: u64,
+        configuration: serde_json::Value,
+    ) -> (String, String, PolicyReplayState) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use veyonix_policy::{
+            build_policy_signing_message, canonical_json_string, compute_policy_configuration_hash,
+            PolicyEnvelopePayload, PolicyScope, SignedPolicyEnvelope,
+            POLICY_ENVELOPE_DOMAIN_V1_STR, POLICY_ENVELOPE_FORMAT_V1,
+        };
+
+        let seed = hex::decode(seed_hex).expect("valid seed hex");
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid ed25519 seed");
+        let pub_hex = hex::encode(kp.public_key().as_ref());
+        let policy_hash = compute_policy_configuration_hash(&configuration).expect("hash config");
+
+        let payload_obj = PolicyEnvelopePayload {
+            envelope_id: envelope_id.to_string(),
+            policy_id: "0195f2c0-0000-7000-8000-000000002001".to_string(),
+            policy_version,
+            sequence,
+            organization_id: org_id.to_string(),
+            scope: PolicyScope::Device,
+            device_id: Some(device_id.to_string()),
+            policy_hash: policy_hash.clone(),
+            configuration,
+            compiled_at: "2026-12-28T10:00:00.000Z".to_string(),
+            issued_at: "2026-12-28T10:00:01.000Z".to_string(),
+            rollback: None,
+        };
+        let payload_val = serde_json::to_value(&payload_obj).expect("payload value");
+        let payload_str = canonical_json_string(&payload_val).expect("canonical payload");
+        let signing_msg =
+            build_policy_signing_message(POLICY_ENVELOPE_FORMAT_V1, key_id, payload_str.as_bytes())
+                .expect("signing msg");
+        let sig_hex = hex::encode(kp.sign(&signing_msg).as_ref());
+
+        let env = SignedPolicyEnvelope {
+            format_version: POLICY_ENVELOPE_FORMAT_V1,
+            signing_domain: POLICY_ENVELOPE_DOMAIN_V1_STR.to_string(),
+            key_id: key_id.to_string(),
+            payload: payload_str,
+            signature: sig_hex,
+        };
+        let env_json = serde_json::to_string(&env).expect("serialize envelope");
+        let replay_state = PolicyReplayState {
+            last_accepted_sequence: sequence,
+            last_accepted_policy_version: policy_version,
+            last_envelope_id: envelope_id.to_string(),
+            last_policy_hash: policy_hash,
+        };
+        (env_json, pub_hex, replay_state)
+    }
+
     #[tokio::test]
-    async fn boot_restores_cached_policy_offline() {
-        let dir = TestTempDir::new("cached-policy");
+    async fn boot_restores_verified_signed_cached_policy_offline() {
+        let dir = TestTempDir::new("cached-policy-verified");
         let storage = StorageEngine::open(&dir.0, [0x77u8; 32]).expect("open storage");
 
-        let cached_policy = serde_json::json!({
-            "version": 4,
-            "configuration": {
+        let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let (env_json, pub_hex, replay_state) = sign_test_policy_envelope(
+            seed_hex,
+            "policy-signing-test-v1",
+            "org-offline-1",
+            "dev-offline-1",
+            "env-boot-1",
+            4,
+            4,
+            serde_json::json!({
                 "focus_mode": {
                     "start_time": "00:00",
                     "end_time": "23:59",
@@ -1351,27 +1621,218 @@ mod tests {
                     "blocked_domains": [],
                     "blocked_executables": []
                 }
-            }
-        });
+            }),
+        );
+
+        let mut trust_store = PolicyTrustStore::default();
+        trust_store
+            .pin_key("policy-signing-test-v1", pub_hex)
+            .expect("pin test key");
+
         storage
-            .set_json(
-                namespaces::POLICIES,
-                CACHED_POLICY_STORAGE_KEY,
-                &cached_policy,
-            )
-            .expect("seed cache");
+            .set_json(namespaces::POLICIES, CACHED_POLICY_ENVELOPE_KEY, &env_json)
+            .expect("seed verified envelope");
+        storage
+            .set_json(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY, &replay_state)
+            .expect("seed replay state");
 
         let store = RwLock::new(PolicyStore::new());
         let mut engine = EnforcementEngine::new();
         engine.register(Arc::new(veyonix_enforcement_focus::FocusModeEnforcer::new()));
 
-        let restored_hash =
-            load_cached_policy_at_boot("dev-offline-1", &storage, &store, &engine).await;
-        assert!(
-            restored_hash.is_some(),
-            "cached policy hash must be restored"
+        let restored = load_cached_policy_at_boot(
+            "org-offline-1",
+            "dev-offline-1",
+            &trust_store,
+            &storage,
+            &store,
+            &engine,
+        )
+        .await;
+        let (restored_hash, restored_replay) =
+            restored.expect("verified cached boot policy must be restored");
+        assert_eq!(
+            store.read().await.current_hash(),
+            Some(restored_hash.as_str())
         );
-        assert_eq!(store.read().await.current_hash(), restored_hash.as_deref());
+        assert_eq!(restored_replay.last_accepted_sequence, 4);
+        assert_eq!(restored_replay.last_accepted_policy_version, 4);
+    }
+
+    #[tokio::test]
+    async fn boot_rejects_tampered_cached_envelope_and_records_redacted_event() {
+        let dir = TestTempDir::new("cached-policy-tampered");
+        let storage = StorageEngine::open(&dir.0, [0x78u8; 32]).expect("open storage");
+
+        let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let (env_json, pub_hex, replay_state) = sign_test_policy_envelope(
+            seed_hex,
+            "policy-signing-test-v1",
+            "org-offline-1",
+            "dev-offline-1",
+            "env-boot-2",
+            4,
+            4,
+            serde_json::json!({ "focus_mode": { "allow_weekends": true } }),
+        );
+        // Tamper with the persisted envelope payload after signing
+        let tampered = env_json.replace("true", "false");
+
+        let mut trust_store = PolicyTrustStore::default();
+        trust_store
+            .pin_key("policy-signing-test-v1", pub_hex)
+            .expect("pin test key");
+
+        storage
+            .set_json(namespaces::POLICIES, CACHED_POLICY_ENVELOPE_KEY, &tampered)
+            .expect("seed tampered envelope");
+        storage
+            .set_json(namespaces::POLICIES, POLICY_REPLAY_STATE_KEY, &replay_state)
+            .expect("seed replay state");
+
+        let store = RwLock::new(PolicyStore::new());
+        let engine = EnforcementEngine::new();
+
+        let restored = load_cached_policy_at_boot(
+            "org-offline-1",
+            "dev-offline-1",
+            &trust_store,
+            &storage,
+            &store,
+            &engine,
+        )
+        .await;
+        assert!(
+            restored.is_none(),
+            "tampered cached envelope must be rejected at boot"
+        );
+        assert!(store.read().await.current().is_none());
+
+        let events = storage
+            .get_json::<VecDeque<PolicySecurityEvent>>(namespaces::META, POLICY_SECURITY_EVENTS_KEY)
+            .expect("read events")
+            .expect("security event recorded");
+        assert_eq!(
+            events.back().unwrap().event_code,
+            "POLICY_INVALID_SIGNATURE"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_rejects_legacy_unsigned_cached_policy() {
+        let dir = TestTempDir::new("cached-policy-legacy-unsigned");
+        let storage = StorageEngine::open(&dir.0, [0x79u8; 32]).expect("open storage");
+
+        storage
+            .set_json(
+                namespaces::POLICIES,
+                LEGACY_UNSIGNED_POLICY_STORAGE_KEY,
+                &serde_json::json!({ "version": 4, "configuration": {} }),
+            )
+            .expect("seed legacy unsigned policy");
+
+        let trust_store = PolicyTrustStore::default();
+        let store = RwLock::new(PolicyStore::new());
+        let engine = EnforcementEngine::new();
+
+        let restored =
+            load_cached_policy_at_boot("org-1", "dev-1", &trust_store, &storage, &store, &engine)
+                .await;
+        assert!(restored.is_none(), "legacy unsigned policy must never load");
+        assert!(store.read().await.current().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_sync_preserves_last_known_good_policy_and_disk_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = TestTempDir::new("sync-preserve-lkg");
+        let storage = StorageEngine::open(&dir.0, [0x7au8; 32]).expect("open storage");
+
+        let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let (valid_env_json, pub_hex, _) = sign_test_policy_envelope(
+            seed_hex,
+            "policy-signing-test-v1",
+            "org-sync-1",
+            "dev-sync-1",
+            "env-sync-1",
+            2,
+            2,
+            serde_json::json!({
+                "focus_mode": {
+                    "start_time": "00:00",
+                    "end_time": "23:59",
+                    "allow_weekends": true,
+                    "blocked_domains": ["blocked.example"],
+                    "blocked_executables": []
+                }
+            }),
+        );
+        let tampered_env_json = valid_env_json.replace("blocked.example", "allowed.example");
+
+        // Spin up local HTTP mock returning valid signed envelope on 1st request and tampered on 2nd
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let resp1 = format!(r#"{{"success":true,"data":{{"envelope":{valid_env_json}}}}}"#);
+        let resp2 = format!(r#"{{"success":true,"data":{{"envelope":{tampered_env_json}}}}}"#);
+
+        let server_task = tokio::spawn(async move {
+            for body in [resp1, resp2] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let mut trust_store = PolicyTrustStore::default();
+        trust_store
+            .pin_key("policy-signing-test-v1", pub_hex)
+            .expect("pin key");
+        let token = Arc::new(RwLock::new(Some("test-device-jwt".to_string())));
+        let syncer = Mutex::new(PolicySyncer::new_with_tls(
+            "dev-sync-1",
+            "org-sync-1",
+            format!("http://{addr}"),
+            token,
+            false,
+            trust_store,
+        ));
+        let store = RwLock::new(PolicyStore::new());
+        let mut engine = EnforcementEngine::new();
+        engine.register(Arc::new(veyonix_enforcement_focus::FocusModeEnforcer::new()));
+
+        // 1st sync: valid signed envelope succeeds and persists to disk
+        let first = sync_and_apply_policy("dev-sync-1", &storage, &store, &engine, &syncer)
+            .await
+            .expect("valid signed policy sync must succeed");
+        assert!(first.updated);
+        let lkg_hash = first.policy_hash.clone().expect("lkg hash");
+        let persisted_before = storage
+            .get_json::<String>(namespaces::POLICIES, CACHED_POLICY_ENVELOPE_KEY)
+            .expect("read disk cache")
+            .expect("cached envelope persisted");
+
+        // 2nd sync: tampered envelope fails verification — LKG MUST remain completely intact
+        let second_err = sync_and_apply_policy("dev-sync-1", &storage, &store, &engine, &syncer)
+            .await
+            .expect_err("tampered envelope must fail verification");
+        assert!(matches!(second_err, PolicyError::InvalidSignature));
+        assert_eq!(store.read().await.current_hash(), Some(lkg_hash.as_str()));
+        assert_eq!(syncer.lock().await.current_hash(), Some(lkg_hash.as_str()));
+        let persisted_after = storage
+            .get_json::<String>(namespaces::POLICIES, CACHED_POLICY_ENVELOPE_KEY)
+            .expect("read disk cache after")
+            .expect("cached envelope still persisted");
+        assert_eq!(persisted_before, persisted_after);
+
+        let _ = server_task.await;
     }
 
     #[test]

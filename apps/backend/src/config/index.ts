@@ -185,6 +185,19 @@ export const envSchema = z
     SMTP_USER: z.string().optional(),
     SMTP_PASS: z.string().optional(),
 
+    // Policy Signing (VEYONIX-T0M.8 — separate trust domain from device auth & release signing)
+    POLICY_SIGNING_KEY_ID: z
+      .string()
+      .regex(/^[A-Za-z0-9._-]{1,128}$/, 'POLICY_SIGNING_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
+      .optional(),
+    POLICY_SIGNING_PRIVATE_KEY_HEX: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, 'POLICY_SIGNING_PRIVATE_KEY_HEX must be 64 hex characters')
+      .optional(),
+    POLICY_SIGNING_PRIVATE_KEY_PEM: z.string().min(32).optional(),
+    POLICY_SIGNING_PRIVATE_KEY_FILE: z.string().min(1).optional(),
+    POLICY_SIGNING_REVOKED_KEY_IDS: z.string().optional(),
+
     // Agent
     AGENT_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().default(30000),
     AGENT_OFFLINE_THRESHOLD_MS: z.coerce.number().int().default(120000),
@@ -274,8 +287,75 @@ export const envSchema = z
       });
     }
 
+    // Policy Signing Configuration Validation (T0M.8 — fail-closed on partial/invalid or prod test keys)
+    const policyKeySources = [
+      parsed.POLICY_SIGNING_PRIVATE_KEY_HEX,
+      parsed.POLICY_SIGNING_PRIVATE_KEY_PEM,
+      parsed.POLICY_SIGNING_PRIVATE_KEY_FILE,
+    ].filter((v) => Boolean(v && v.trim().length > 0));
+
+    if (policyKeySources.length > 1) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POLICY_SIGNING_KEY_ID'],
+        message: 'Configure at most one policy signing key source (HEX, PEM, or FILE) at a time.',
+      });
+    }
+    if (Boolean(parsed.POLICY_SIGNING_KEY_ID) !== (policyKeySources.length === 1)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POLICY_SIGNING_KEY_ID'],
+        message:
+          'POLICY_SIGNING_KEY_ID and exactly one policy signing key source must be configured together.',
+      });
+    }
+    if (parsed.POLICY_SIGNING_KEY_ID && parsed.POLICY_SIGNING_REVOKED_KEY_IDS) {
+      const revokedSet = new Set(
+        parsed.POLICY_SIGNING_REVOKED_KEY_IDS.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      if (revokedSet.has(parsed.POLICY_SIGNING_KEY_ID)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['POLICY_SIGNING_KEY_ID'],
+          message: `Active POLICY_SIGNING_KEY_ID '${parsed.POLICY_SIGNING_KEY_ID}' is listed in POLICY_SIGNING_REVOKED_KEY_IDS.`,
+        });
+      }
+    }
+
     if (!isProdLike) {
       return;
+    }
+
+    if (parsed.POLICY_SIGNING_KEY_ID) {
+      const lowerKeyId = parsed.POLICY_SIGNING_KEY_ID.toLowerCase();
+      if (
+        lowerKeyId.startsWith('test-') ||
+        lowerKeyId.includes('-test-') ||
+        lowerKeyId.endsWith('-test')
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['POLICY_SIGNING_KEY_ID'],
+          message: `Refusing to start in ${parsed.NODE_ENV} with test-only POLICY_SIGNING_KEY_ID '${parsed.POLICY_SIGNING_KEY_ID}'.`,
+        });
+      }
+    }
+    const rfc8032TestSeeds = new Set([
+      '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
+      '4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
+      'c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
+    ]);
+    if (
+      parsed.POLICY_SIGNING_PRIVATE_KEY_HEX &&
+      rfc8032TestSeeds.has(parsed.POLICY_SIGNING_PRIVATE_KEY_HEX.toLowerCase())
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POLICY_SIGNING_PRIVATE_KEY_HEX'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with an RFC 8032 test seed in POLICY_SIGNING_PRIVATE_KEY_HEX.`,
+      });
     }
 
     const forbiddenDevCredentials = [

@@ -1,5 +1,6 @@
 use crate::{
     compiler::compile,
+    envelope::{PolicyReplayState, VerifiedPolicyEnvelope},
     error::PolicyError,
     models::{EffectivePolicy, StoredVersion},
     validator::validate,
@@ -19,6 +20,8 @@ const MAX_VERSIONS: usize = 3;
 pub struct PolicyStore {
     versions: Vec<StoredVersion>,
     current: Option<EffectivePolicy>,
+    replay_state: Option<PolicyReplayState>,
+    last_verified_envelope_json: Option<String>,
 }
 
 impl Default for PolicyStore {
@@ -33,7 +36,58 @@ impl PolicyStore {
         Self {
             versions: Vec::with_capacity(MAX_VERSIONS),
             current: None,
+            replay_state: None,
+            last_verified_envelope_json: None,
         }
+    }
+
+    /// Primary authenticated ingress (VEYONIX-T0M.8): loads a policy ONLY from an
+    /// already cryptographically verified [`VerifiedPolicyEnvelope`].
+    ///
+    /// Atomically verifies payload hash parity with compiled configuration and
+    /// updates replay tracking ONLY AFTER schema validation and compilation succeed.
+    pub fn load_verified_envelope(
+        &mut self,
+        verified: &VerifiedPolicyEnvelope,
+        raw_envelope_json: String,
+    ) -> Result<(EffectivePolicy, String), PolicyError> {
+        let normalized = serde_json::json!({
+            "version": verified.payload.policy_version,
+            "configuration": verified.payload.configuration,
+        });
+
+        // Validate schema and compile before mutating any state so failures are atomic.
+        validate(&normalized)?;
+        let candidate = StoredVersion {
+            version: verified.payload.policy_version,
+            configuration: verified.payload.configuration.clone(),
+            stored_at: Utc::now().to_rfc3339(),
+        };
+        let compiled = compile(std::slice::from_ref(&candidate));
+        if !compiled
+            .hash
+            .eq_ignore_ascii_case(verified.payload.policy_hash.trim())
+        {
+            return Err(PolicyError::PayloadHashMismatch {
+                expected: verified.payload.policy_hash.to_ascii_lowercase(),
+                actual: compiled.hash,
+            });
+        }
+
+        let (policy, hash) = self.load_from_json(normalized)?;
+        self.replay_state = Some(verified.next_replay_state());
+        self.last_verified_envelope_json = Some(raw_envelope_json);
+        Ok((policy, hash))
+    }
+
+    /// Returns the monotonic replay state of the currently applied verified policy, if any.
+    pub fn replay_state(&self) -> Option<&PolicyReplayState> {
+        self.replay_state.as_ref()
+    }
+
+    /// Returns the raw JSON of the most recently verified policy envelope, if any.
+    pub fn last_verified_envelope_json(&self) -> Option<&str> {
+        self.last_verified_envelope_json.as_deref()
     }
 
     /// Ingests a raw policy JSON payload.

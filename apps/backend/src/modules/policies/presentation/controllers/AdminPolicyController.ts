@@ -31,6 +31,7 @@ import {
 } from '../../../organizations/domain/errors/OrganizationDomainError';
 import type { IAuditLogger } from '../../../identity/domain/services/IAuditLogger';
 import type { HierarchicalAuthorizationService } from '../../../identity/application/services/HierarchicalAuthorizationService';
+import { canonicalJsonStringify } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
 
 const MAX_SYNC_RECOMPILE_DEVICES = 100;
 
@@ -81,16 +82,7 @@ function mapPrismaTargetType(targetType: PolicyTargetType): TargetType {
 }
 
 function stableJsonStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableJsonStringify(item)).join(',')}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJsonStringify(v)}`).join(',')}}`;
+  return canonicalJsonStringify(value);
 }
 
 interface RecompileBatchResult {

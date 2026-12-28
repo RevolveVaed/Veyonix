@@ -6,6 +6,10 @@ import { assertSafeTestDatabaseUrl, setE2eAdminPrisma } from '../helpers/test-db
 const safeTestDbUrl = assertSafeTestDatabaseUrl();
 // Ensure app config binds to the verified *_test database before createApp() runs
 process.env['DATABASE_URL'] = safeTestDbUrl;
+// Explicit TEST-ONLY Ed25519 policy signing key (RFC 8032 test vector 1 — rejected in prod/staging)
+process.env['POLICY_SIGNING_KEY_ID'] ??= 'policy-signing-test-v1';
+process.env['POLICY_SIGNING_PRIVATE_KEY_HEX'] ??=
+  '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60';
 
 const managedPrisma = createPrismaClient({
   connectionString: safeTestDbUrl,

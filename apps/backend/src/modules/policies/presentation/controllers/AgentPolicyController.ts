@@ -1,13 +1,20 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { CompiledPolicy, PrismaClient } from '@/generated/prisma/client';
 import { withDeviceContext } from '@/bootstrap/prisma';
+import { AppError } from '@shared/errors/AppError';
 import type { RedisPolicyCache } from '../../infrastructure/redis/RedisPolicyCache';
 import type { PrismaCompiledPolicyRepository } from '../../infrastructure/prisma/PrismaCompiledPolicyRepository';
+import {
+  PolicySigningUnavailableError,
+  type PolicySigningService,
+} from '../../infrastructure/crypto/PolicySigningService';
+import { computePolicyConfigurationHash } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
 
 export interface AgentPolicyControllerDeps {
   prisma: PrismaClient;
   redisPolicyCache: RedisPolicyCache;
   compiledPolicyRepository: PrismaCompiledPolicyRepository;
+  policySigningService: PolicySigningService;
 }
 
 export class AgentPolicyController {
@@ -25,9 +32,14 @@ export class AgentPolicyController {
       return;
     }
 
+    // Fail closed immediately if policy signing is unavailable — never emit unsigned policy
+    if (!this.deps.policySigningService.isAvailable()) {
+      throw new PolicySigningUnavailableError();
+    }
+
     let policy: CompiledPolicy | null = null;
     try {
-      policy = await this.deps.redisPolicyCache.getCompiledPolicy(deviceId);
+      policy = await this.deps.redisPolicyCache.getCompiledPolicy(deviceId, device.organizationId);
     } catch {
       // Cache read failure degrades safely to PostgreSQL source of truth
       policy = null;
@@ -63,7 +75,17 @@ export class AgentPolicyController {
       return;
     }
 
-    const etag = `"${policy.policyHash}"`;
+    if (policy.organizationId && policy.organizationId !== device.organizationId) {
+      throw new AppError({
+        code: 'CROSS_TENANT_POLICY_MISMATCH',
+        message: 'Compiled policy does not belong to the authenticated device organization.',
+        statusCode: 403,
+      });
+    }
+
+    const configuration = (policy.configuration ?? {}) as Record<string, unknown>;
+    const canonicalHash = computePolicyConfigurationHash(configuration);
+    const etag = `"${canonicalHash}"`;
     const ifNoneMatch = request.headers['if-none-match'];
     const normalizedClientHash =
       typeof ifNoneMatch === 'string'
@@ -72,10 +94,25 @@ export class AgentPolicyController {
 
     void reply.header('ETag', etag);
 
-    if (normalizedClientHash && normalizedClientHash === policy.policyHash) {
+    if (normalizedClientHash && normalizedClientHash === canonicalHash) {
       await reply.status(304).send();
       return;
     }
+
+    const compiledAtIso =
+      policy.compiledAt instanceof Date
+        ? policy.compiledAt.toISOString()
+        : new Date(policy.compiledAt).toISOString();
+
+    const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
+      policyId: policy.id,
+      policyVersion: policy.version,
+      sequence: policy.version,
+      organizationId: device.organizationId,
+      deviceId,
+      configuration,
+      compiledAt: compiledAtIso,
+    });
 
     await reply.status(200).send({
       success: true,
@@ -83,10 +120,10 @@ export class AgentPolicyController {
         id: policy.id,
         deviceId: policy.deviceId,
         version: policy.version,
-        policyHash: policy.policyHash,
-        configuration: policy.configuration,
-        compiledAt:
-          policy.compiledAt instanceof Date ? policy.compiledAt.toISOString() : policy.compiledAt,
+        policyHash,
+        configuration,
+        compiledAt: compiledAtIso,
+        envelope,
       },
     });
   }

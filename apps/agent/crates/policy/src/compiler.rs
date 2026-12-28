@@ -70,7 +70,8 @@ pub fn compile(versions: &[StoredVersion]) -> EffectivePolicy {
     }
 
     let merged_value = Value::Object(merged);
-    let canonical = serialize_sorted(&merged_value);
+    let canonical = crate::envelope::canonical_json_string(&merged_value)
+        .unwrap_or_else(|_| serialize_sorted(&merged_value));
     let digest = Sha256::digest(canonical.as_bytes());
     let hash = hex::encode(digest);
 
