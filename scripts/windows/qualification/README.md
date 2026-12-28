@@ -1,38 +1,54 @@
-# Veyonix Windows 10/11 Runtime Qualification Harness (`DEF-026`)
+# Veyonix Windows Runtime Qualification Harness (`Q01`–`Q22`)
 
-> **Release Classification:** `NOT FOR PRODUCTION DEPLOYMENT`
-> **OS Distinction:** Hosted `windows-latest` GitHub Actions runners execute on **Windows Server**. A green Windows Server qualification run does **NOT** satisfy the mandatory native **Windows 10 / Windows 11 client** qualification gate.
+Reusable elevated PowerShell qualification suite for Veyonix Endpoint Agent (**DEF-026 / T0M.11**).
 
-## Supported Windows Client Targets (Verified December 2026)
+## Standalone Clean-VM Guarantee (T0M11-REV-003)
 
-| OS Target                                          | Release / Build | Microsoft Servicing Status (as of Dec 2026)                      | Qualification Role              |
-| -------------------------------------------------- | --------------- | ---------------------------------------------------------------- | ------------------------------- |
-| **Windows 11 26H2** (Pro / Enterprise / Education) | `10.0.26300`    | Current GA (supported through Oct 2028 / Oct 2029)               | Primary client target           |
-| **Windows 11 25H2** (Pro / Enterprise / Education) | `10.0.26200`    | Supported (through Oct 2027 / Oct 2028)                          | Secondary client target         |
-| **Windows 11 24H2** (Enterprise / Education)       | `10.0.26100`    | Enterprise/Education supported through Oct 2027                  | Institutional LTS target        |
-| **Windows 10 22H2** (Enterprise / Education ESU)   | `10.0.19045`    | Mainstream EOS Oct 14, 2025; ESU supported through Oct 2027/2028 | Legacy ESU compatibility target |
+- **ZERO Rust toolchain, Cargo, Git, or repository source checkout required** on the Windows 10/11 qualification VM.
+- Copy only `scripts/windows/qualification/` and the target `.msi` artifact onto a clean Windows 10/11 VM.
+- All checks (`Q01`–`Q22`) execute directly against the installed `C:\Program Files\Veyonix\Agent\veyonix-agent.exe` binary and its DPAPI+AES-GCM storage.
+- Ephemeral non-RFC8032 Ed25519 fixtures are generated in memory via `veyonix-agent.exe qualify-ephemeral-fixture --confirm-isolated-qualification`; **zero private keys are written to disk or reports**, and production `allow_test_keys = false` remains strictly enforced.
 
-## Prerequisites on Clean VM
+## Supported Target OS Matrix
 
-1. Clean Windows 10 22H2 (ESU) or Windows 11 24H2/25H2/26H2 VM with snapshot taken prior to test.
-2. Elevated Administrator PowerShell 5.1+ or PowerShell 7+.
-3. Verified MSI artifact downloaded from CI or release build (`veyonix-agent-0.1.0-x64.msi`) with SHA-256 verified against `BUILD-METADATA.json` / `SHA256SUMS.json`.
-4. Never copy production private keys onto the qualification VM.
+| OS Target                                       | Expected `ProductType` | Qualification Category                       |
+| ----------------------------------------------- | ---------------------- | -------------------------------------------- |
+| Windows 10 22H2 (Enterprise / Education ESU)    | `1` (Client)           | `WINDOWS_10_CLIENT`                          |
+| Windows 11 24H2 / 25H2 / 26H2 (Pro / Ent / Edu) | `1` (Client)           | `WINDOWS_11_CLIENT`                          |
+| GitHub Hosted `windows-latest` (Windows Server) | `2` or `3` (Server)    | `WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION` |
 
-## Execution
+## Standard Clean-VM Execution (Elevated PowerShell)
 
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+# Default safe command (blocks automatically if VeyonixAgent is already installed)
 .\scripts\windows\qualification\Invoke-VeyonixWindowsQualification.ps1 `
-  -MsiPath "C:\Temp\veyonix-agent-0.1.0-x64.msi" `
-  -OutputReportPath "C:\Temp\win11-26h2-qualification-report.json" `
-  -LogDir "C:\Temp\win11-26h2-logs"
+  -MsiPath .\veyonix-agent-0.1.0-x64.msi `
+  -OutputReportPath .\win11-26h2-qualification-report.json `
+  -LogDir .\win11-26h2-logs
+
+# Optional: test explicit downgrade rejection with a lower-version MSI
+.\scripts\windows\qualification\Invoke-VeyonixWindowsQualification.ps1 `
+  -MsiPath .\veyonix-agent-0.2.0-x64.msi `
+  -DowngradeMsiPath .\veyonix-agent-0.1.0-x64.msi `
+  -OutputReportPath .\win11-downgrade-qualification-report.json `
+  -LogDir .\win11-downgrade-logs
 ```
 
-## Verification Checklist Covered Automatically (`Q01`–`Q22`)
+> **WARNING — DESTRUCTIVE PRE-CLEAN OPT-IN (`-AllowPreClean`):**
+> By default, if ANY pre-existing `VeyonixAgent` service, Uninstall registry entry, or binary is detected, the harness **STOPS SAFELY** without stopping services or uninstalling anything.
+> Passing **`-AllowPreClean`** will **UNINSTALL an existing Veyonix Endpoint Agent installation** before running Q01–Q22. Use `-AllowPreClean` **ONLY** on disposable qualification virtual machines — **NEVER** on production or operator workstations.
 
-- **Q01–Q04:** Clean MSI install, upgrade/same-version downgrade guard, repair (`/fa`), and clean uninstall (`/x`).
-- **Q05–Q09:** Install directory permissions, `%ProgramData%\Veyonix\trust` DACL, `agent.toml` DACL, `icacls` + SDDL validation (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`), and symlink/reparse-point rejection.
-- **Q10–Q11:** Service identity (`LocalSystem`) and Windows SCM start/stop/restart lifecycle.
-- **Q12–Q21:** Valid trust startup, missing trust fail-closed startup, first-boot provisioning + silent-overwrite block, trust-bundle rotation, key revocation, signed policy delivery, explicit rollback, offline LKG boot, reconnection sync, and invalid trust-bundle rejection.
-- **Q22:** Clean uninstall & leftover binary/service inspection.
+## Authenticode & Ed25519 Release-Manifest Verification
+
+```powershell
+.\scripts\windows\release\Verify-AuthenticodeAndRelease.ps1 `
+  -MsiPath .\veyonix-agent-0.1.0-x64.msi `
+  -ExecutablePath .\veyonix-agent.exe `
+  -InstalledBinaryPath "C:\Program Files\Veyonix\Agent\veyonix-agent.exe" `
+  -ManifestPath .\release-manifest-0.1.0.signed.json `
+  -TrustedReleaseKeysPath .\release-trust-store.json `
+  -ReleaseSignerPath .\veyonix-release-signer.exe `
+  -OutputReportPath .\authenticode-verification-report.json
+```
+
+> **Note:** Production mode fails closed if `signtool.exe` is missing, if a self-signed certificate or missing RFC 3161 timestamp is detected, if `-InstalledBinaryPath` is passed without `-ExecutablePath`, or if `veyonix-release-signer verify` rejects the Ed25519 release-manifest signature.

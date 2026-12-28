@@ -4,13 +4,15 @@
   rejection for Veyonix Agent installation, ProgramData trust directory, and agent.toml.
 
 .DESCRIPTION
-  Mission: VEYONIX-T0M.10 (DEF-026 / DEF-023)
+  Mission: VEYONIX-T0M.10 (DEF-026 / DEF-023) & VEYONIX-T0M.11 (T0M11-REV-003)
   Checks:
   - Installation directory (%ProgramFiles%\Veyonix\Agent) is writable ONLY by SYSTEM/Administrators/TrustedInstaller.
   - %ProgramData%\Veyonix, %ProgramData%\Veyonix\trust, and %ProgramData%\Veyonix\agent.toml have
     protected DACLs (inheritance blocked) granting access ONLY to NT AUTHORITY\SYSTEM and BUILTIN\Administrators.
   - Zero ACEs granted to BUILTIN\Users, Everyone (WD), Authenticated Users (AU), or Anonymous.
-  - Target paths and parent directories are NOT symbolic links or NTFS reparse points (junctions).
+  - Target paths and ancestor directories are NOT symbolic links or NTFS reparse points (junctions).
+  - Q09 fails CLOSED if the installed AgentBinary is missing, invalid, or accepts a symlinked or
+    NTFS-junctioned config file (never marks missing binary as passed).
   - Emits structured machine-readable JSON results (zero secrets).
 #>
 [CmdletBinding()]
@@ -50,11 +52,29 @@ function Test-IsReparsePoint([string]$Path) {
   return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
+function Test-AnyAncestorReparsePoint([string]$Path) {
+  $current = Split-Path -Path $Path -Parent
+  while (-not [string]::IsNullOrWhiteSpace($current)) {
+    $root = [System.IO.Path]::GetPathRoot($current)
+    if ($current.TrimEnd('\') -eq $root.TrimEnd('\')) {
+      break
+    }
+    if (Test-IsReparsePoint -Path $current) {
+      return $current
+    }
+    $next = Split-Path -Path $current -Parent
+    if ($next -eq $current) { break }
+    $current = $next
+  }
+  return $null
+}
+
 function Test-StrictSyBaDacl([string]$Path, [string]$CheckId, [string]$Label) {
   $result = [ordered]@{
     checkId    = $CheckId
     label      = $Label
     path       = $Path
+    status     = "FAIL"
     passed     = $false
     sddl       = $null
     icaclsOut  = $null
@@ -63,7 +83,14 @@ function Test-StrictSyBaDacl([string]$Path, [string]$CheckId, [string]$Label) {
   }
 
   if (-not (Test-Path -LiteralPath $Path)) {
-    $result.detail = "Target path does not exist: $Path"
+    $result.detail = "FAIL: Target path does not exist: $Path"
+    return [pscustomobject]$result
+  }
+
+  $ancReparse = Test-AnyAncestorReparsePoint -Path $Path
+  if ($null -ne $ancReparse) {
+    $result.reparse = $true
+    $result.detail = "FAIL: Ancestor directory is an NTFS symlink/reparse point: $ancReparse"
     return [pscustomobject]$result
   }
 
@@ -83,14 +110,14 @@ function Test-StrictSyBaDacl([string]$Path, [string]$CheckId, [string]$Label) {
     return [pscustomobject]$result
   }
 
-  $violations = @()
+  $violations = [System.Collections.Generic.List[string]]::new()
   foreach ($rule in $acl.Access) {
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
       continue
     }
     $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
     if ($AllowedRestrictedSids -notcontains $sid) {
-      $violations += "Unexpected allow ACE for $($rule.IdentityReference) ($sid): $($rule.FileSystemRights)"
+      $violations.Add("Unexpected allow ACE for $($rule.IdentityReference) ($sid): $($rule.FileSystemRights)") | Out-Null
     }
   }
 
@@ -99,6 +126,7 @@ function Test-StrictSyBaDacl([string]$Path, [string]$CheckId, [string]$Label) {
     return [pscustomobject]$result
   }
 
+  $result.status = "PASS"
   $result.passed = $true
   $result.detail = "PASS: Protected DACL restricted strictly to SYSTEM and Administrators; verified via icacls and Get-Acl."
   return [pscustomobject]$result
@@ -109,6 +137,7 @@ function Test-InstallDirNonUserWritable([string]$Path) {
     checkId   = "Q05"
     label     = "Installation directory permissions (non-user-writable)"
     path      = $Path
+    status    = "FAIL"
     passed    = $false
     sddl      = $null
     icaclsOut = $null
@@ -116,7 +145,7 @@ function Test-InstallDirNonUserWritable([string]$Path) {
   }
 
   if (-not (Test-Path -LiteralPath $Path)) {
-    $result.detail = "Install directory missing: $Path"
+    $result.detail = "FAIL: Install directory missing: $Path"
     return [pscustomobject]$result
   }
 
@@ -132,14 +161,14 @@ function Test-InstallDirNonUserWritable([string]$Path) {
     -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership `
     -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
 
-  $violations = @()
+  $violations = [System.Collections.Generic.List[string]]::new()
   foreach ($rule in $acl.Access) {
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
       continue
     }
     $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
     if (($ForbiddenWriteSids -contains $sid) -and (($rule.FileSystemRights -band $writeMask) -ne 0)) {
-      $violations += "Unprivileged principal $($rule.IdentityReference) ($sid) has write rights: $($rule.FileSystemRights)"
+      $violations.Add("Unprivileged principal $($rule.IdentityReference) ($sid) has write rights: $($rule.FileSystemRights)") | Out-Null
     }
   }
 
@@ -148,55 +177,83 @@ function Test-InstallDirNonUserWritable([string]$Path) {
     return [pscustomobject]$result
   }
 
+  $result.status = "PASS"
   $result.passed = $true
   $result.detail = "PASS: Installation directory denies write/modify access to unprivileged users."
   return [pscustomobject]$result
 }
 
-$checks = @()
-$checks += Test-InstallDirNonUserWritable -Path $InstallDir
-$checks += Test-StrictSyBaDacl -Path $ProgramDataDir -CheckId "Q08" -Label "ProgramData root NTFS DACL (icacls + SDDL)"
-$checks += Test-StrictSyBaDacl -Path (Join-Path $ProgramDataDir "trust") -CheckId "Q06" -Label "ProgramData trust directory NTFS DACL"
-$checks += Test-StrictSyBaDacl -Path (Join-Path $ProgramDataDir "agent.toml") -CheckId "Q07" -Label "agent.toml file NTFS DACL"
+$checks = [System.Collections.Generic.List[object]]::new()
+$checks.Add((Test-InstallDirNonUserWritable -Path $InstallDir)) | Out-Null
+$checks.Add((Test-StrictSyBaDacl -Path $ProgramDataDir -CheckId "Q08" -Label "ProgramData root NTFS DACL (icacls + SDDL)")) | Out-Null
+$checks.Add((Test-StrictSyBaDacl -Path (Join-Path $ProgramDataDir "trust") -CheckId "Q06" -Label "ProgramData trust directory NTFS DACL")) | Out-Null
+$checks.Add((Test-StrictSyBaDacl -Path (Join-Path $ProgramDataDir "agent.toml") -CheckId "Q07" -Label "agent.toml file NTFS DACL")) | Out-Null
 
 if ($TestReparsePointRejection) {
   $tmpRoot = Join-Path $env:TEMP ("veyonix-qual-reparse-" + [guid]::NewGuid().ToString("N"))
   $reparseResult = [ordered]@{
     checkId = "Q09"
-    label   = "Symlink and NTFS junction/reparse-point rejection"
+    label   = "Symlink and NTFS junction/reparse-point rejection (live installed binary)"
     path    = $tmpRoot
+    status  = "FAIL"
     passed  = $false
     detail  = ""
   }
   try {
-    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
-    $realCfg = Join-Path $tmpRoot "real-agent.toml"
-    $linkCfg = Join-Path $tmpRoot "symlink-agent.toml"
-    Set-Content -Path $realCfg -Value "[policy]`nenforce_config_permissions = true`n" -Encoding UTF8
-    cmd /c "mklink `"$linkCfg`" `"$realCfg`"" | Out-Null
-    if (-not (Test-IsReparsePoint -Path $linkCfg)) {
-      throw "Failed to create NTFS symlink test fixture at $linkCfg"
-    }
-    if (Test-Path -LiteralPath $AgentBinary) {
-      $out = & $AgentBinary --config $linkCfg diagnostics 2>&1 | Out-String
-      if ($LASTEXITCODE -ne 0) {
-        $reparseResult.passed = $true
-        $reparseResult.detail = "PASS: veyonix-agent rejected symlinked config with non-zero exit ($LASTEXITCODE)."
-      } else {
-        $reparseResult.detail = "FAIL: veyonix-agent unexpectedly accepted symlinked config ($out)."
-      }
+    # T0M11-REV-003 Issue C: Fail CLOSED if AgentBinary is missing or not a regular file
+    if ([string]::IsNullOrWhiteSpace($AgentBinary) -or -not (Test-Path -LiteralPath $AgentBinary -PathType Leaf)) {
+      $reparseResult.detail = "FAIL: Installed agent binary not found at '$AgentBinary'; refusing static-only fallback."
+    } elseif (Test-IsReparsePoint -Path $AgentBinary) {
+      $reparseResult.detail = "FAIL: Agent binary path is itself a symlink/reparse point: '$AgentBinary'."
     } else {
-      $reparseResult.passed = $true
-      $reparseResult.detail = "PASS (static fixture check): ReparsePoint attribute detected on symlink; binary not present for live CLI invocation."
+      $realDir = Join-Path $tmpRoot "real-dir"
+      $juncDir = Join-Path $tmpRoot "junction-parent"
+      New-Item -ItemType Directory -Force -Path $realDir | Out-Null
+      $realCfg = Join-Path $realDir "real-agent.toml"
+      $linkCfg = Join-Path $realDir "symlink-agent.toml"
+      Set-Content -Path $realCfg -Value "[policy]`nenforce_config_permissions = false`nallow_test_keys = false`n" -Encoding UTF8
+
+      # Sanity baseline: real non-reparse config MUST succeed on installed binary
+      $baseOut = & $AgentBinary diagnostics --config $realCfg 2>&1 | Out-String
+      $baseExit = $LASTEXITCODE
+
+      # 1. File symlink test (`mklink`)
+      cmd /c "mklink `"$linkCfg`" `"$realCfg`"" | Out-Null
+      if (-not (Test-IsReparsePoint -Path $linkCfg)) {
+        throw "Failed to create NTFS file symlink test fixture at $linkCfg"
+      }
+      $symOut = & $AgentBinary diagnostics --config $linkCfg 2>&1 | Out-String
+      $symExit = $LASTEXITCODE
+
+      # 2. Ancestor directory NTFS junction test (`mklink /J`)
+      cmd /c "mklink /J `"$juncDir`" `"$realDir`"" | Out-Null
+      if (-not (Test-IsReparsePoint -Path $juncDir)) {
+        throw "Failed to create NTFS directory junction fixture at $juncDir"
+      }
+      $viaJuncCfg = Join-Path $juncDir "real-agent.toml"
+      $juncOut = & $AgentBinary diagnostics --config $viaJuncCfg 2>&1 | Out-String
+      $juncExit = $LASTEXITCODE
+
+      if ($baseExit -eq 0 -and $symExit -ne 0 -and $juncExit -ne 0) {
+        $reparseResult.status = "PASS"
+        $reparseResult.passed = $true
+        $reparseResult.detail = "PASS: Installed veyonix-agent accepted valid config (exit=0) and rejected both file symlink (exit=$symExit) and ancestor NTFS junction (exit=$juncExit)."
+      } else {
+        $reparseResult.detail = "FAIL: Unexpected exit codes (baseline=$baseExit expected 0; fileSymlink=$symExit expected non-zero; parentJunction=$juncExit expected non-zero)."
+      }
     }
   } catch {
     $reparseResult.detail = "FAIL: Reparse-point check error: $($_.Exception.Message)"
   } finally {
+    $juncDirCleanup = Join-Path $tmpRoot "junction-parent"
+    if (Test-Path -LiteralPath $juncDirCleanup) {
+      cmd /c "rmdir `"$juncDirCleanup`"" | Out-Null
+    }
     if (Test-Path -LiteralPath $tmpRoot) {
       Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
-  $checks += [pscustomobject]$reparseResult
+  $checks.Add([pscustomobject]$reparseResult) | Out-Null
 }
 
 $checks | ConvertTo-Json -Depth 6

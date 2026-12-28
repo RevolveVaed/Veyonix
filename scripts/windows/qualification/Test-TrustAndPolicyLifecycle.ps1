@@ -1,38 +1,38 @@
-<#
+﻿<#
 .SYNOPSIS
-  Exercises Veyonix Windows agent trust provisioning, rotation, revocation, signed policy
-  delivery, explicit rollback, offline boot LKG restoration, reconnection sync, and
-  invalid trust-bundle rejection in an isolated temporary runtime workspace.
+  Exercises Veyonix installed Windows agent binary (`veyonix-agent.exe`) across trust
+  provisioning, rotation, revocation, signed policy delivery, explicit rollback, offline
+  boot LKG restoration, reconnection sync, and invalid trust-bundle rejection in an isolated
+  temporary runtime workspace — with ZERO Rust toolchain, Cargo, or Git repository required.
 
 .DESCRIPTION
-  Mission: VEYONIX-T0M.10 (DEF-026)
-  Covers qualification checks Q12 through Q21:
-  - Q12: Agent startup with valid trust material
-  - Q13: Agent startup with missing trust material (fail-closed)
-  - Q14: First-boot trust provisioning (VEYONIX-TRUST-PROVISIONING-V1) + silent-overwrite block
-  - Q15: Trust-bundle rotation (v1 -> v2 -> v3 -> v4)
-  - Q16: Key revocation processing
-  - Q17: Signed policy delivery (VEYONIX-POLICY-ENVELOPE-V1)
-  - Q18: Explicit administrative rollback
-  - Q19: Offline startup using last-known-good state
-  - Q20: Reconnection and trust synchronization
-  - Q21: Invalid trust-bundle rejection (tampered signature / rollback / wrong org)
+  Mission: VEYONIX-T0M.10 (DEF-026) & VEYONIX-T0M.11 (T0M11-REV-003)
+  Covers qualification checks Q12 through Q21 exclusively against the installed production binary:
+  - Q12: Agent startup/diagnostics with valid provisioned trust material
+  - Q13: Agent startup/diagnostics with missing trust material (fail-closed) + RFC 8032 key rejection
+  - Q14: First-boot trust provisioning (valid ephemeral non-RFC8032 Ed25519 key) + silent-overwrite block
+  - Q15: Trust-bundle rotation (v1 -> v2) via installed binary
+  - Q16: Key revocation processing (bundle v3 revokes policy-v1 -> rejects policy signed by revoked key)
+  - Q17: Signed policy delivery (VEYONIX-POLICY-ENVELOPE-V1) via installed binary
+  - Q18: Explicit administrative rollback accepted & unauthorized downgrade rejected
+  - Q19: Offline startup using persisted DPAPI+AES-GCM last-known-good trust & policy state
+  - Q20: Multi-rotation reconnection synchronization (v4 + policy-v3)
+  - Q21: Invalid trust-bundle rejection (tampered signature, wrong org, version rollback) preserving LKG
 
-  Zero private keys are written into output artifacts or qualification reports.
+  Security Guarantees:
+  - Ephemeral non-RFC8032 Ed25519 keys are generated in memory by `qualify-ephemeral-fixture`
+    and dropped immediately; ZERO private keys are persisted to disk or emitted in JSON reports.
+  - Production default `allow_test_keys = false` remains strictly enforced.
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $false)]
-  [string]$AgentBinary = "$env:ProgramFiles\Veyonix\Agent\veyonix-agent.exe",
-
-  [Parameter(Mandatory = $false)]
-  [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+  [string]$AgentBinary = "$env:ProgramFiles\Veyonix\Agent\veyonix-agent.exe"
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$vectorsPath = Join-Path $RepoRoot "docs\engineering\policy-integrity\test-vectors\trust-bundle-v1.vectors.json"
 $workDir = Join-Path $env:TEMP ("veyonix-qual-lifecycle-" + [guid]::NewGuid().ToString("N"))
 $results = [System.Collections.Generic.List[object]]::new()
 
@@ -40,120 +40,203 @@ function Add-Check([string]$Id, [string]$Label, [bool]$Passed, [string]$Detail) 
   $results.Add([pscustomobject][ordered]@{
     checkId = $Id
     label   = $Label
+    status  = if ($Passed) { "PASS" } else { "FAIL" }
     passed  = $Passed
     detail  = $Detail
   }) | Out-Null
 }
 
+function Set-SyBaOnlyAcl([string]$Path) {
+  & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed to set restricted SYSTEM+Administrators ACL on $Path" }
+}
+
+$orgA = "11111111-1111-4111-8111-111111111111"
+$devA = "22222222-2222-4222-8222-222222222222"
+$pemLeakPattern = "BEGIN " + "PRIVATE KEY"
+
 try {
-  New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-  $dataDir = Join-Path $workDir "data"
-  $trustDir = Join-Path $workDir "trust"
-  New-Item -ItemType Directory -Force -Path $dataDir, $trustDir | Out-Null
+  if ([string]::IsNullOrWhiteSpace($AgentBinary) -or -not (Test-Path -LiteralPath $AgentBinary -PathType Leaf)) {
+    foreach ($id in @("Q12","Q13","Q14","Q15","Q16","Q17","Q18","Q19","Q20","Q21")) {
+      Add-Check $id "Installed binary lifecycle check $id" $false "FAIL: Installed veyonix-agent.exe not found at '$AgentBinary'."
+    }
+  } else {
+    $dataDir = Join-Path $workDir "data"
+    $fixtureDir = Join-Path $workDir "fixtures"
+    $logDir = Join-Path $workDir "logs"
+    New-Item -ItemType Directory -Force -Path $dataDir, $fixtureDir, $logDir | Out-Null
 
-  if (-not (Test-Path -LiteralPath $AgentBinary)) {
-    throw "Agent binary not found at $AgentBinary"
-  }
-  if (-not (Test-Path -LiteralPath $vectorsPath)) {
-    throw "Shared trust vectors not found at $vectorsPath"
-  }
+    # Generate genuinely valid ephemeral non-RFC8032 Ed25519 fixtures via installed binary (ZERO private keys persisted)
+    $genOut = & $AgentBinary qualify-ephemeral-fixture `
+      --output-dir $fixtureDir `
+      --organization-id $orgA `
+      --device-id $devA `
+      --confirm-isolated-qualification 2>&1 | Out-String
+    $genExit = $LASTEXITCODE
+    if ($genExit -ne 0) {
+      throw "qualify-ephemeral-fixture failed (exit=$genExit): $genOut"
+    }
+    if ($genOut -match $pemLeakPattern -or $genOut -match "privateKey") {
+      throw "SECURITY_VIOLATION: Ephemeral fixture generator output leaked private key markers."
+    }
 
-  $vectors = Get-Content -LiteralPath $vectorsPath -Raw | ConvertFrom-Json
-  $orgA = $vectors.audience.organizationA
-  $root1Pub = $vectors.publicKeys."trust-root-test-v1"
+    # Verify generated public key material & fingerprints before provisioning
+    $metaPath = Join-Path $fixtureDir "fixture-metadata.json"
+    $metaObj = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+    $rootPub = $metaObj.publicKeys."qual-root-v1".publicKeyHex
+    $rootFp = $metaObj.publicKeys."qual-root-v1".fingerprint
+    if ($rootPub -notmatch "^[0-9a-f]{64}$" -or $rootFp -notmatch "^[0-9a-f]{64}$") {
+      throw "Invalid ephemeral Ed25519 root public key or fingerprint in fixture-metadata.json"
+    }
 
-  # Lock temporary config file to SYSTEM + Administrators so enforce_config_permissions = true passes
-  function Set-SyBaOnlyAcl([string]$Path) {
-    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to set restricted ACL on $Path" }
-  }
+    # Lock all fixture files to SYSTEM + Administrators so enforce_config_permissions = true passes
+    Get-ChildItem -LiteralPath $fixtureDir -File | ForEach-Object {
+      Set-SyBaOnlyAcl -Path $_.FullName
+    }
 
-  # Q13: Missing trust material fails closed (diagnostics reports unprovisioned / zero trusted keys)
-  $emptyCfg = Join-Path $workDir "empty-agent.toml"
-  @"
+    $cfgPath = Join-Path $workDir "agent.toml"
+    @"
 [storage]
 data_dir = "$($dataDir -replace '\\', '\\')"
 
 [logging]
-log_dir = "$($workDir -replace '\\', '\\')"
+log_dir = "$($logDir -replace '\\', '\\')"
 
 [policy]
 enforce_config_permissions = true
 allow_test_keys = false
-"@ | Set-Content -Path $emptyCfg -Encoding UTF8
-  Set-SyBaOnlyAcl -Path $emptyCfg
+"@ | Set-Content -Path $cfgPath -Encoding UTF8
+    Set-SyBaOnlyAcl -Path $cfgPath
 
-  $diagOut = & $AgentBinary --config $emptyCfg diagnostics 2>&1 | Out-String
-  $pemLeakPattern = "BEGIN " + "PRIVATE KEY"
-  $q13Pass = ($LASTEXITCODE -eq 0) -and ($diagOut -notmatch $pemLeakPattern)
-  Add-Check "Q13" "Agent startup/diagnostics with missing trust material (fail-closed)" $q13Pass "ExitCode=$LASTEXITCODE; redacted diagnostics verified with empty trust store."
+    # Q13: Missing trust material (fail-closed diagnostics) + production RFC 8032 key rejection
+    $diagMissingOut = & $AgentBinary diagnostics --config $cfgPath 2>&1 | Out-String
+    $diagMissingExit = $LASTEXITCODE
+    $diagMissingObj = if ($diagMissingExit -eq 0) { $diagMissingOut | ConvertFrom-Json } else { $null }
+    $rfcOut = & $AgentBinary provision-trust `
+      --config $cfgPath `
+      --file (Join-Path $fixtureDir "provisioning-rfc8032-blocked.json") `
+      --organization-id $orgA 2>&1 | Out-String
+    $rfcExit = $LASTEXITCODE
+    $q13Pass = ($diagMissingExit -eq 0) -and ($null -ne $diagMissingObj) -and
+      (-not [bool]$diagMissingObj.trustProvisioned) -and (-not [bool]$diagMissingObj.allowTestKeys) -and
+      ($diagMissingOut -notmatch $pemLeakPattern) -and ($rfcExit -ne 0)
+    $q13Prov = if ($null -ne $diagMissingObj) { $diagMissingObj.trustProvisioned } else { "parse-error" }
+    $q13Test = if ($null -ne $diagMissingObj) { $diagMissingObj.allowTestKeys } else { "parse-error" }
+    Add-Check "Q13" "Agent diagnostics with missing trust material & RFC 8032 rejection" $q13Pass `
+      "DiagExit=$diagMissingExit; trustProvisioned=$q13Prov; allowTestKeys=$q13Test; rfc8032BlockedExit=$rfcExit (must be non-zero)."
 
-  # Q14: First-boot trust provisioning (production mode rejects RFC 8032 test keys; isolated test config provisions & blocks silent overwrite)
-  $provFile = Join-Path $trustDir "initial-trust.json"
-  $provObj = [ordered]@{
-    formatVersion       = 1
-    artifactType        = "VEYONIX-TRUST-PROVISIONING-V1"
-    provisioningId      = "qual-win-prov-001"
-    provisioningVersion = 1
-    organizationId      = $orgA
-    trustAnchors        = [ordered]@{ "prod-qual-root-v1" = ("a" * 64) }
-    createdAt           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-  }
-  $provObj | ConvertTo-Json -Depth 6 | Set-Content -Path $provFile -Encoding UTF8
-  Set-SyBaOnlyAcl -Path $provFile
+    # Q14: First-boot trust provisioning with valid ephemeral Ed25519 key & silent-overwrite block
+    $prov1Out = & $AgentBinary provision-trust `
+      --config $cfgPath `
+      --file (Join-Path $fixtureDir "provisioning-v1.json") `
+      --organization-id $orgA 2>&1 | Out-String
+    $prov1Exit = $LASTEXITCODE
+    $rogueOut = & $AgentBinary provision-trust `
+      --config $cfgPath `
+      --file (Join-Path $fixtureDir "provisioning-rogue.json") `
+      --organization-id $orgA 2>&1 | Out-String
+    $rogueExit = $LASTEXITCODE
+    $q14Pass = ($prov1Exit -eq 0) -and ($rogueExit -ne 0)
+    Add-Check "Q14" "First-boot trust provisioning (valid Ed25519) & silent-overwrite block" $q14Pass `
+      "InitialProvisionExit=$prov1Exit (rootFp=$($rootFp.Substring(0,16))...); SilentOverwriteExit=$rogueExit (must be non-zero)."
 
-  $provOut1 = & $AgentBinary --config $emptyCfg provision-trust --file $provFile --organization-id $orgA 2>&1 | Out-String
-  $provExit1 = $LASTEXITCODE
-  # Attempt silent overwrite with a DIFFERENT anchor -> MUST fail non-zero!
-  $rogueFile = Join-Path $trustDir "rogue-trust.json"
-  $rogueObj = [ordered]@{
-    formatVersion       = 1
-    artifactType        = "VEYONIX-TRUST-PROVISIONING-V1"
-    provisioningId      = "qual-win-prov-rogue"
-    provisioningVersion = 2
-    organizationId      = $orgA
-    trustAnchors        = [ordered]@{ "prod-qual-root-v2" = ("b" * 64) }
-    createdAt           = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-  }
-  $rogueObj | ConvertTo-Json -Depth 6 | Set-Content -Path $rogueFile -Encoding UTF8
-  Set-SyBaOnlyAcl -Path $rogueFile
+    # Q12: Startup/diagnostics with valid provisioned trust material
+    $diagValidOut = & $AgentBinary diagnostics --config $cfgPath 2>&1 | Out-String
+    $diagValidExit = $LASTEXITCODE
+    $diagValidObj = if ($diagValidExit -eq 0) { $diagValidOut | ConvertFrom-Json } else { $null }
+    $q12Pass = ($diagValidExit -eq 0) -and ($null -ne $diagValidObj) -and
+      ([bool]$diagValidObj.trustProvisioned) -and ($diagValidObj.trustAnchorCount -eq 1) -and
+      ($diagValidOut -notmatch $pemLeakPattern)
+    $q12Prov = if ($null -ne $diagValidObj) { $diagValidObj.trustProvisioned } else { "parse-error" }
+    $q12Cnt = if ($null -ne $diagValidObj) { $diagValidObj.trustAnchorCount } else { "parse-error" }
+    Add-Check "Q12" "Agent diagnostics with valid provisioned DPAPI+AES-GCM trust material" $q12Pass `
+      "ExitCode=$diagValidExit; trustProvisioned=$q12Prov; anchorCount=$q12Cnt."
 
-  $rogueOut = & $AgentBinary --config $emptyCfg provision-trust --file $rogueFile --organization-id $orgA 2>&1 | Out-String
-  $rogueExit = $LASTEXITCODE
-  $q14Pass = ($provExit1 -eq 0) -and ($rogueExit -ne 0)
-  Add-Check "Q14" "First-boot trust provisioning & silent-overwrite block" $q14Pass "InitialProvisionExit=$provExit1; SilentOverwriteExit=$rogueExit (must be non-zero)."
+    # Q15: Trust-bundle rotation (v1 -> v2) executed through installed binary
+    $b1Out = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v1.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $b1Exit = $LASTEXITCODE
+    $b2Out = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v2-rotate.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $b2Exit = $LASTEXITCODE
+    $b2Obj = if ($b2Exit -eq 0) { $b2Out | ConvertFrom-Json } else { $null }
+    $q15Pass = ($b1Exit -eq 0) -and ($b2Exit -eq 0) -and ($null -ne $b2Obj) -and ($b2Obj.bundleVersion -eq 2)
+    $q15Ver = if ($null -ne $b2Obj) { $b2Obj.bundleVersion } else { "parse-error" }
+    Add-Check "Q15" "Trust-bundle rotation (v1->v2) via installed binary" $q15Pass `
+      "BundleV1Exit=$b1Exit; BundleV2Exit=$b2Exit; activeBundleVersion=$q15Ver."
 
-  # Q12: Startup/diagnostics with valid provisioned trust material
-  $diagValid = & $AgentBinary --config $emptyCfg diagnostics 2>&1 | Out-String
-  Add-Check "Q12" "Agent startup with valid provisioned trust material" ($LASTEXITCODE -eq 0) "ExitCode=$LASTEXITCODE after persisted DPAPI+AES-GCM trust provisioning."
+    # Baseline seq 1 policy signed by qual-policy-v1 before revocation
+    $p1Out = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq1-v1.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p1Exit = $LASTEXITCODE
 
-  # Q15-Q21: Execute compiled Rust native Windows binary test suites covering live trust-bundle rotation,
-  # revocation, signed policy delivery, explicit rollback, offline boot LKG, reconnection sync, and invalid bundle rejection.
-  $agentCrateRoot = Join-Path $RepoRoot "apps\agent"
-  if (Test-Path -LiteralPath (Join-Path $agentCrateRoot "Cargo.toml")) {
-    Push-Location $agentCrateRoot
-    try {
-      $suiteCases = @(
-        @{ id = "Q15"; label = "Trust-bundle rotation (v1->v2->v3->v4)"; filter = "verifies_shared_cross_language_trust_bundle_vectors_and_all_negative_cases"; pkg = "veyonix-policy" },
-        @{ id = "Q16"; label = "Key revocation processing"; filter = "verifies_policy_key_rotation_and_revocation_enforced_end_to_end_on_policy_envelopes"; pkg = "veyonix-policy" },
-        @{ id = "Q17"; label = "Signed policy delivery verification"; filter = "verifies_shared_cross_language_policy_envelope_vectors"; pkg = "veyonix-policy" },
-        @{ id = "Q18"; label = "Explicit administrative rollback authorization"; filter = "verifies_authorized_rollback_and_rejects_unauthorized_downgrade"; pkg = "veyonix-policy" },
-        @{ id = "Q19"; label = "Offline boot restoration using LKG trust & policy state"; filter = "offline_boot_restores_stale_authentic_trust_bundle_with_warning_and_rejects_tampered_trust_cache"; pkg = "veyonix-agent" },
-        @{ id = "Q20"; label = "Prolonged offline reconnection and multi-rotation trust sync"; filter = "enforces_prolonged_offline_freshness_states_and_multi_rotation_reconnection_recovery"; pkg = "veyonix-policy" },
-        @{ id = "Q21"; label = "Invalid trust-bundle rejection preserving LKG state"; filter = "live_trust_bundle_sync_rotates_policy_keys_and_preserves_lkg_on_invalid_bundle"; pkg = "veyonix-agent" }
-      )
-      foreach ($c in $suiteCases) {
-        $testOut = & cargo test --locked -p $c.pkg $c.filter -- --nocapture 2>&1 | Out-String
-        $ok = ($LASTEXITCODE -eq 0)
-        Add-Check $c.id $c.label $ok "Native Windows cargo test ($($c.pkg)::$($c.filter)) exit=$LASTEXITCODE."
-      }
-    } finally {
-      Pop-Location
-    }
-  } else {
-    foreach ($id in @("Q15","Q16","Q17","Q18","Q19","Q20","Q21")) {
-      Add-Check $id "Lifecycle test $id (requires source checkout or live control-plane URL)" $false "Cargo workspace not present at $agentCrateRoot."
-    }
+    # Q16: Key revocation processing (bundle v3 revokes qual-policy-v1 -> rejects envelope signed by revoked key)
+    $b3Out = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v3-revoke.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $b3Exit = $LASTEXITCODE
+    $p2RevOut = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq2-v2-revoked-key.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p2RevExit = $LASTEXITCODE
+    $q16Pass = ($b3Exit -eq 0) -and ($p2RevExit -ne 0)
+    Add-Check "Q16" "Key revocation processing via installed binary" $q16Pass `
+      "RevocationBundleV3Exit=$b3Exit; RevokedKeyPolicyExit=$p2RevExit (must be non-zero)."
+
+    # Q17: Signed policy delivery using rotated key (qual-policy-v2)
+    $p2RotOut = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq2-v2-rotated-key.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p2RotExit = $LASTEXITCODE
+    $p2RotObj = if ($p2RotExit -eq 0) { $p2RotOut | ConvertFrom-Json } else { $null }
+    $q17Pass = ($p1Exit -eq 0) -and ($p2RotExit -eq 0) -and ($null -ne $p2RotObj) -and ($p2RotObj.sequence -eq 2)
+    $q17Seq = if ($null -ne $p2RotObj) { $p2RotObj.sequence } else { "parse-error" }
+    $q17Kid = if ($null -ne $p2RotObj) { $p2RotObj.keyId } else { "parse-error" }
+    Add-Check "Q17" "Signed policy delivery (VEYONIX-POLICY-ENVELOPE-V1) via installed binary" $q17Pass `
+      "PolicySeq1Exit=$p1Exit; PolicySeq2RotatedExit=$p2RotExit; sequence=$q17Seq; keyId=$q17Kid."
+
+    # Q18: Unauthorized downgrade rejected; explicit signed administrative rollback accepted
+    $p3BadOut = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq3-unauthorized-downgrade.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p3BadExit = $LASTEXITCODE
+    $p3GoodOut = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq3-authorized-rollback.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p3GoodExit = $LASTEXITCODE
+    $p3GoodObj = if ($p3GoodExit -eq 0) { $p3GoodOut | ConvertFrom-Json } else { $null }
+    $q18Pass = ($p3BadExit -ne 0) -and ($p3GoodExit -eq 0) -and ($null -ne $p3GoodObj) -and ([bool]$p3GoodObj.isAuthorizedRollback) -and ($p3GoodObj.sequence -eq 3)
+    $q18Seq = if ($null -ne $p3GoodObj) { $p3GoodObj.sequence } else { "parse-error" }
+    Add-Check "Q18" "Explicit administrative rollback authorization via installed binary" $q18Pass `
+      "UnauthorizedDowngradeExit=$p3BadExit (must be non-zero); AuthorizedRollbackExit=$p3GoodExit; sequence=$q18Seq."
+
+    # Q19: Offline startup restoration using persisted DPAPI+AES-GCM LKG trust & policy state
+    $offBundleOut = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v3-revoke.json") --organization-id $orgA --mode offline 2>&1 | Out-String
+    $offBundleExit = $LASTEXITCODE
+    $offPolicyOut = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq3-authorized-rollback.json") --organization-id $orgA --device-id $devA --mode offline 2>&1 | Out-String
+    $offPolicyExit = $LASTEXITCODE
+    $diagOffOut = & $AgentBinary diagnostics --config $cfgPath 2>&1 | Out-String
+    $diagOffExit = $LASTEXITCODE
+    $diagOffObj = if ($diagOffExit -eq 0) { $diagOffOut | ConvertFrom-Json } else { $null }
+    $q19Pass = ($offBundleExit -eq 0) -and ($offPolicyExit -eq 0) -and ($diagOffExit -eq 0) -and
+      ($null -ne $diagOffObj) -and ($diagOffObj.activeBundleVersion -eq 3) -and ($diagOffObj.cachedPolicySequence -eq 3)
+    $q19Bv = if ($null -ne $diagOffObj) { $diagOffObj.activeBundleVersion } else { "parse-error" }
+    $q19Seq = if ($null -ne $diagOffObj) { $diagOffObj.cachedPolicySequence } else { "parse-error" }
+    Add-Check "Q19" "Offline boot restoration using persisted LKG trust & policy state" $q19Pass `
+      "OfflineBundleExit=$offBundleExit; OfflinePolicyExit=$offPolicyExit; persistedBundleVersion=$q19Bv; cachedPolicySeq=$q19Seq."
+
+    # Q20: Reconnection & multi-rotation synchronization (v4 + policy seq 4 signed by qual-policy-v3)
+    $b4Out = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v4-reconnect.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $b4Exit = $LASTEXITCODE
+    $p4Out = & $AgentBinary verify-policy --config $cfgPath --file (Join-Path $fixtureDir "policy-seq4-v3-reconnected.json") --organization-id $orgA --device-id $devA --mode live --apply 2>&1 | Out-String
+    $p4Exit = $LASTEXITCODE
+    $q20Pass = ($b4Exit -eq 0) -and ($p4Exit -eq 0)
+    Add-Check "Q20" "Reconnection & multi-rotation trust synchronization via installed binary" $q20Pass `
+      "ReconnectBundleV4Exit=$b4Exit; PolicySeq4Exit=$p4Exit."
+
+    # Q21: Invalid trust-bundle rejection (tampered sig, wrong org, version rollback) preserving LKG v4
+    $tamperOut = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-invalid-tampered.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $tamperExit = $LASTEXITCODE
+    $wrongOrgOut = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-invalid-wrong-org.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $wrongOrgExit = $LASTEXITCODE
+    $rollbackOut = & $AgentBinary verify-trust-bundle --config $cfgPath --file (Join-Path $fixtureDir "bundle-v2-rotate.json") --organization-id $orgA --mode live --apply 2>&1 | Out-String
+    $rollbackExit = $LASTEXITCODE
+    $diagFinalOut = & $AgentBinary diagnostics --config $cfgPath 2>&1 | Out-String
+    $diagFinalExit = $LASTEXITCODE
+    $diagFinalObj = if ($diagFinalExit -eq 0) { $diagFinalOut | ConvertFrom-Json } else { $null }
+    $q21Pass = ($tamperExit -ne 0) -and ($wrongOrgExit -ne 0) -and ($rollbackExit -ne 0) -and
+      ($diagFinalExit -eq 0) -and ($null -ne $diagFinalObj) -and
+      ($diagFinalObj.activeBundleVersion -eq 4) -and ($diagFinalObj.cachedPolicySequence -eq 4)
+    $q21Bv = if ($null -ne $diagFinalObj) { $diagFinalObj.activeBundleVersion } else { "parse-error" }
+    Add-Check "Q21" "Invalid trust-bundle rejection preserving LKG state via installed binary" $q21Pass `
+      "TamperedExit=$tamperExit; WrongOrgExit=$wrongOrgExit; RollbackExit=$rollbackExit; PreservedLkgBundleVersion=$q21Bv."
   }
 } finally {
   if (Test-Path -LiteralPath $workDir) {
