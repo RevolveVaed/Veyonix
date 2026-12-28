@@ -1,0 +1,133 @@
+# Ready-to-Activate Software Supply-Chain SBOM & SLSA Provenance Workflow Template
+#
+# Mission: VEYONIX-T0M.10 (DEF-029) & VEYONIX-T0M.11 (T0M11-REV-002)
+# Activation Path: Copy to `.github/workflows/supply-chain-attestation.yml`
+#   (Requires explicit owner authorization and `gh auth refresh -s workflow`).
+#
+# Security Invariants (T0M11-REV-002):
+# 1. Top-level `permissions: {}` denies all permissions by default.
+# 2. Strict trust-domain separation across two jobs:
+#    - Job A (`verify-sbom-and-provenance`): Runs on `pull_request`, `push` to `main`, and
+#      `workflow_dispatch` with ONLY `permissions: { contents: read }` (ZERO `id-token`,
+#      ZERO `attestations`, ZERO signing credentials or production secrets).
+#    - Job B (`attest-main-artifacts`): Runs ONLY on trusted `push` events to `refs/heads/main`
+#      with job-scoped `id-token: write` and `attestations: write`, performing a clean checkout
+#      of the exact trusted `github.sha` (never downloading untrusted PR artifacts), verifying
+#      source commit & digests before minting GitHub Artifact Attestations.
+# 3. Every third-party action is pinned to an immutable, upstream-verified 40-character commit SHA.
+
+name: Supply-Chain SBOM & Provenance Qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  # ── Job A: Read-only untrusted PR & branch verification ───────────────────
+  verify-sbom-and-provenance:
+    name: Verify CycloneDX SBOM & SLSA Provenance (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (read-only, no persisted credentials)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Generate CycloneDX 1.5 SBOM, SHA256SUMS.json, and SLSA v1.0 Provenance
+        run: |
+          node scripts/supply-chain/generate-sbom-and-provenance.mjs \
+            --out-dir supply-chain-out \
+            --signing-state UNSIGNED_DEV_ARTIFACT
+
+      - name: Verify SBOM, lockfile parity, and SLSA v1.0 Provenance
+        run: |
+          node scripts/supply-chain/verify-release-provenance.mjs \
+            --bundle-dir supply-chain-out
+
+      - name: Upload non-privileged verification evidence (zero secrets)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veyonix-supply-chain-pr-evidence
+          path: |
+            supply-chain-out/veyonix-sbom.cdx.json
+            supply-chain-out/SHA256SUMS.json
+            supply-chain-out/veyonix-provenance.intoto.json
+          retention-days: 14
+
+  # ── Job B: Main-only trusted build & OIDC artifact attestation ────────────
+  attest-main-artifacts:
+    name: Attest Trusted Main SBOM & Provenance (Main Push Only)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify-sbom-and-provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Clean checkout of exact trusted main SHA
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out commit matches trusted GITHUB_SHA
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$GITHUB_SHA" ]; then
+            echo "ERROR: Checked-out HEAD ($ACTUAL_SHA) does not match GITHUB_SHA ($GITHUB_SHA)" >&2
+            exit 1
+          fi
+          echo "Verified trusted main commit: $ACTUAL_SHA"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Generate CycloneDX 1.5 SBOM, SHA256SUMS.json, and SLSA v1.0 Provenance from trusted main
+        run: |
+          node scripts/supply-chain/generate-sbom-and-provenance.mjs \
+            --out-dir supply-chain-trusted \
+            --signing-state UNSIGNED_DEV_ARTIFACT
+
+      - name: Verify source commit, lockfile digests, and artifact digests prior to attestation
+        run: |
+          node scripts/supply-chain/verify-release-provenance.mjs \
+            --bundle-dir supply-chain-trusted
+
+      - name: Attest Build Provenance (GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'supply-chain-trusted/SHA256SUMS.json'
+
+      - name: Attest CycloneDX 1.5 SBOM (GitHub Artifact Attestations)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: 'supply-chain-trusted/SHA256SUMS.json'
+          sbom-path: 'supply-chain-trusted/veyonix-sbom.cdx.json'
+
+      - name: Upload attested trusted main evidence bundle (zero secrets)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veyonix-supply-chain-attested-main
+          path: |
+            supply-chain-trusted/veyonix-sbom.cdx.json
+            supply-chain-trusted/SHA256SUMS.json
+            supply-chain-trusted/veyonix-provenance.intoto.json
+          retention-days: 30

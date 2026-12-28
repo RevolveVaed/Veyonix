@@ -199,6 +199,43 @@ export async function policyRoutes(app: FastifyInstance, deps: PolicyRoutesDeps)
       },
       (req, reply) => trustCtrl.revokeKey(req, reply),
     );
+
+    // ── Offline Revocation & Trust Freshness Observability Routes (DEF-030) ──
+    app.get(
+      '/trust/observability',
+      {
+        preHandler: [authenticate, requirePermission('policies.read')],
+        schema: {
+          tags: ['Policies'],
+          summary: 'Get fleet trust-bundle freshness, revocation lag, and offline observability',
+        },
+      },
+      (req, reply) => trustCtrl.getRevocationObservability(req, reply),
+    );
+
+    app.get(
+      '/trust/freshness-policy',
+      {
+        preHandler: [authenticate, requirePermission('policies.read')],
+        schema: {
+          tags: ['Policies'],
+          summary: 'Get organization trust-bundle staleness and offline alert policy',
+        },
+      },
+      (req, reply) => trustCtrl.getFreshnessPolicy(req, reply),
+    );
+
+    app.put(
+      '/trust/freshness-policy',
+      {
+        preHandler: [authenticate, requirePermission('policies.manage'), policyWriteRateLimit],
+        schema: {
+          tags: ['Policies'],
+          summary: 'Update organization trust-bundle staleness and offline alert thresholds',
+        },
+      },
+      (req, reply) => trustCtrl.updateFreshnessPolicy(req, reply),
+    );
   }
 
   // ── Agent Policy Route (Device-Authenticated) ───────────────────────────

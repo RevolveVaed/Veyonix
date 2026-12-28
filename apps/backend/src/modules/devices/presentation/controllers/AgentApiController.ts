@@ -89,6 +89,25 @@ const AgentVerifySchema = z.object({
   signature: z.string().min(64).max(256),
 });
 
+const TrustPostureHeartbeatSchema = z.object({
+  bundleVersion: z.number().int().nonnegative().max(1_000_000).optional(),
+  lastTrustSyncAt: z.string().datetime({ offset: true }).optional(),
+  trustBundleStatus: z.enum([
+    'FRESH',
+    'AUTHENTIC_STALE',
+    'EXPIRED_BY_POLICY',
+    'INVALID',
+    'REVOKED',
+    'UNAVAILABLE',
+    'UNPROVISIONED',
+  ]),
+  policySequence: z.number().int().nonnegative().max(1_000_000_000).optional(),
+  offlineDurationSecs: z.number().int().nonnegative().max(315_360_000).optional(),
+  clockRollbackDetected: z.boolean().default(false),
+  reconnectedAfterOffline: z.boolean().default(false),
+  revokedKeyCount: z.number().int().nonnegative().max(10_000).optional(),
+});
+
 const HeartbeatBodySchema = z
   .object({
     agentVersion: z.string().max(64).optional(),
@@ -104,6 +123,7 @@ const HeartbeatBodySchema = z
       })
       .optional(),
     activeModules: z.array(z.string().max(64)).max(32).optional(),
+    trustPosture: TrustPostureHeartbeatSchema.optional(),
   })
   .optional();
 
@@ -461,23 +481,76 @@ export class AgentApiController {
     const now = new Date();
     const device = request.device;
 
-    const { latestCompiled, pendingCount } = await withDeviceContext(
+    const { latestCompiled, pendingCount, latestTrustBundleVersion } = await withDeviceContext(
       this.deps.prisma,
       {
         tenantId: device.tenantId,
         organizationId: device.organizationId,
         deviceId: device.id,
       },
-      async () => {
+      async (tx) => {
+        const tp = dto?.trustPosture;
         await this.deps.deviceRepository.update(device.id, {
           lastSeenAt: now,
           lastIp: request.ip,
           ...(dto?.agentVersion ? { agentVersion: dto.agentVersion } : {}),
           ...(dto?.policyHash ? { lastPolicyHash: dto.policyHash } : {}),
           ...(dto?.metrics ? { latestMetrics: dto.metrics as Prisma.InputJsonValue } : {}),
+          ...(tp
+            ? {
+                trustBundleStatus: tp.trustBundleStatus,
+                ...(tp.bundleVersion !== undefined ? { trustBundleVersion: tp.bundleVersion } : {}),
+                ...(tp.lastTrustSyncAt
+                  ? { trustBundleSyncedAt: new Date(tp.lastTrustSyncAt) }
+                  : {}),
+                ...(tp.policySequence !== undefined
+                  ? { lastPolicySequence: tp.policySequence }
+                  : {}),
+                ...(tp.offlineDurationSecs !== undefined
+                  ? { lastOfflineDurationSecs: tp.offlineDurationSecs }
+                  : {}),
+                ...(tp.clockRollbackDetected ? { clockRollbackDetectedAt: now } : {}),
+                ...(tp.reconnectedAfterOffline ? { lastReconnectedAt: now } : {}),
+              }
+            : {}),
         });
 
-        const [compiled, pending] = await Promise.all([
+        if (tp?.clockRollbackDetected) {
+          await this.deps.auditLogger.log({
+            action: 'DEVICE_CLOCK_ROLLBACK_ALERT',
+            actorId: null,
+            targetId: device.id,
+            organizationId: device.organizationId,
+            source: 'AGENT',
+            severity: 'WARNING',
+            ipAddress: request.ip,
+            details: {
+              deviceId: device.id,
+              trustBundleVersion: tp.bundleVersion ?? null,
+              trustBundleStatus: tp.trustBundleStatus,
+              policySequence: tp.policySequence ?? null,
+            },
+          });
+        }
+        if (tp?.reconnectedAfterOffline) {
+          await this.deps.auditLogger.log({
+            action: 'DEVICE_RECONNECTED_TRUST_SYNC',
+            actorId: null,
+            targetId: device.id,
+            organizationId: device.organizationId,
+            source: 'AGENT',
+            severity: 'INFO',
+            ipAddress: request.ip,
+            details: {
+              deviceId: device.id,
+              trustBundleVersion: tp.bundleVersion ?? null,
+              trustBundleStatus: tp.trustBundleStatus,
+              offlineDurationSecs: tp.offlineDurationSecs ?? null,
+            },
+          });
+        }
+
+        const [compiled, pending, latestBundle] = await Promise.all([
           this.deps.compiledPolicyRepository.findByDeviceId(device.id),
           this.deps.prisma.deviceCommand.count({
             where: {
@@ -486,8 +559,17 @@ export class AgentApiController {
               expiresAt: { gt: now },
             },
           }),
+          tx.signedTrustBundle.findFirst({
+            where: { organizationId: device.organizationId },
+            orderBy: { bundleVersion: 'desc' },
+            select: { bundleVersion: true },
+          }),
         ]);
-        return { latestCompiled: compiled, pendingCount: pending };
+        return {
+          latestCompiled: compiled,
+          pendingCount: pending,
+          latestTrustBundleVersion: latestBundle?.bundleVersion ?? null,
+        };
       },
     );
 
@@ -498,6 +580,7 @@ export class AgentApiController {
         serverTime: now.toISOString(),
         timestamp: now.toISOString(),
         latestPolicyHash: latestCompiled?.policyHash ?? null,
+        latestTrustBundleVersion,
         hasPendingCommands: pendingCount > 0,
         updateAvailable: false,
       },

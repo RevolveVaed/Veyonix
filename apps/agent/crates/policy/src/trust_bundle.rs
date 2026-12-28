@@ -40,6 +40,27 @@ pub const TRUST_BUNDLE_DOMAIN_V1_STR: &str = "VEYONIX-TRUST-BUNDLE-V1";
 pub const TRUST_BUNDLE_FORMAT_V1: u32 = 1;
 pub const TRUST_PROVISIONING_ARTIFACT_V1: &str = "VEYONIX-TRUST-PROVISIONING-V1";
 pub const DEFAULT_CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
+/// Well-known RFC 8032 Section 7.1 public keys blocked in production unless explicitly allowed (T0M10-AUD-001).
+pub const RFC8032_TEST_PUBLIC_KEYS: &[&str] = &[
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+];
+
+fn is_test_or_dev_key_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("test-")
+        || lower.contains("-test-")
+        || lower.ends_with("-test")
+        || lower.starts_with("dev-")
+        || lower.contains("-dev-")
+        || lower.ends_with("-dev")
+}
+
+fn is_rfc8032_test_public_key(pub_hex: &str) -> bool {
+    let lower = pub_hex.trim().to_ascii_lowercase();
+    RFC8032_TEST_PUBLIC_KEYS.contains(&lower.as_str())
+}
 const TRUST_HTTP_TIMEOUT_SECS: u64 = 30;
 const TRUST_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const MAX_TRUST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -138,6 +159,50 @@ pub struct TrustAnchorState {
     #[serde(default)]
     pub revoked_policy_key_ids: HashSet<String>,
     pub highest_observed_issued_at: Option<String>,
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+}
+
+/// Explicit revocation & freshness posture classification (DEF-030).
+/// Distinguishes authentic-but-stale LKG trust state from invalid, revoked, unavailable,
+/// or explicitly expired-by-org-policy state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TrustFreshnessState {
+    Fresh,
+    AuthenticStale,
+    ExpiredByPolicy,
+    Invalid,
+    Revoked,
+    Unavailable,
+    Unprovisioned,
+}
+
+impl TrustFreshnessState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fresh => "FRESH",
+            Self::AuthenticStale => "AUTHENTIC_STALE",
+            Self::ExpiredByPolicy => "EXPIRED_BY_POLICY",
+            Self::Invalid => "INVALID",
+            Self::Revoked => "REVOKED",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::Unprovisioned => "UNPROVISIONED",
+        }
+    }
+}
+
+/// Redacted trust-bundle freshness & offline revocation summary (DEF-030).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustPostureSummary {
+    pub bundle_version: u64,
+    pub last_synced_at: Option<String>,
+    pub active_bundle_expires_at: Option<String>,
+    pub freshness_state: TrustFreshnessState,
+    pub stale_for_secs: u64,
+    pub clock_rollback_suspected: bool,
+    pub revoked_key_count: u32,
 }
 
 impl TrustAnchorState {
@@ -205,6 +270,88 @@ impl TrustAnchorState {
             .keys()
             .any(|k| !self.revoked_root_key_ids.contains(k))
     }
+
+    /// Evaluates the current trust-bundle freshness state without mutating state (DEF-030).
+    pub fn evaluate_freshness(
+        &self,
+        now_opt: Option<DateTime<Utc>>,
+        skew_secs: u64,
+        max_staleness_secs: Option<u64>,
+        enforce_expiry: bool,
+    ) -> TrustPostureSummary {
+        let revoked_key_count =
+            (self.revoked_policy_key_ids.len() + self.revoked_root_key_ids.len()) as u32;
+        if !self.has_trust_anchors() {
+            return TrustPostureSummary {
+                bundle_version: self.active_bundle_version,
+                last_synced_at: self.last_synced_at.clone(),
+                active_bundle_expires_at: self.active_bundle_expires_at.clone(),
+                freshness_state: TrustFreshnessState::Unprovisioned,
+                stale_for_secs: 0,
+                clock_rollback_suspected: false,
+                revoked_key_count,
+            };
+        }
+        if self.active_bundle_version == 0 || self.active_bundle_raw_json.is_none() {
+            return TrustPostureSummary {
+                bundle_version: self.active_bundle_version,
+                last_synced_at: self.last_synced_at.clone(),
+                active_bundle_expires_at: self.active_bundle_expires_at.clone(),
+                freshness_state: TrustFreshnessState::Unavailable,
+                stale_for_secs: 0,
+                clock_rollback_suspected: false,
+                revoked_key_count,
+            };
+        }
+
+        let skew = chrono::Duration::seconds(skew_secs as i64);
+        let mut clock_rollback_suspected = false;
+        let mut stale_for_secs = 0u64;
+        let mut freshness_state = TrustFreshnessState::Fresh;
+
+        match now_opt {
+            None => {
+                clock_rollback_suspected = true;
+                freshness_state = TrustFreshnessState::AuthenticStale;
+            }
+            Some(now) => {
+                if now < min_plausible_utc() {
+                    clock_rollback_suspected = true;
+                } else if let Some(ref high_raw) = self.highest_observed_issued_at {
+                    if let Ok(high_dt) = DateTime::parse_from_rfc3339(high_raw) {
+                        if now + skew < high_dt.with_timezone(&Utc) {
+                            clock_rollback_suspected = true;
+                        }
+                    }
+                }
+                if let Some(ref exp_raw) = self.active_bundle_expires_at {
+                    if let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_raw) {
+                        let exp_utc = exp_dt.with_timezone(&Utc);
+                        if now - skew > exp_utc {
+                            stale_for_secs = (now - exp_utc).num_seconds().max(0) as u64;
+                            if enforce_expiry
+                                && max_staleness_secs.is_some_and(|limit| stale_for_secs > limit)
+                            {
+                                freshness_state = TrustFreshnessState::ExpiredByPolicy;
+                            } else {
+                                freshness_state = TrustFreshnessState::AuthenticStale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        TrustPostureSummary {
+            bundle_version: self.active_bundle_version,
+            last_synced_at: self.last_synced_at.clone(),
+            active_bundle_expires_at: self.active_bundle_expires_at.clone(),
+            freshness_state,
+            stale_for_secs,
+            clock_rollback_suspected,
+            revoked_key_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +382,12 @@ impl TrustVerificationClock {
 pub struct TrustVerificationOptions {
     pub clock: TrustVerificationClock,
     pub clock_skew_tolerance_secs: u64,
+    /// When false (default), rejects RFC 8032 / dev/test keys fail-closed (T0M10-AUD-001).
+    pub allow_test_keys: bool,
+    /// Optional org-configured maximum staleness window in seconds after `expiresAt` (DEF-030).
+    pub max_offline_staleness_secs: Option<u64>,
+    /// When true AND `max_offline_staleness_secs` is exceeded, offline boot rejects stale bundles.
+    pub enforce_configured_expiry: bool,
 }
 
 impl Default for TrustVerificationOptions {
@@ -242,6 +395,9 @@ impl Default for TrustVerificationOptions {
         Self {
             clock: TrustVerificationClock::SystemUtc,
             clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+            allow_test_keys: false,
+            max_offline_staleness_secs: None,
+            enforce_configured_expiry: false,
         }
     }
 }
@@ -521,6 +677,15 @@ pub fn verify_signed_trust_bundle_json(
         .get(&envelope.issuer_key_id)
         .ok_or_else(|| PolicyError::UntrustedTrustAnchor(envelope.issuer_key_id.clone()))?;
     let normalized_anchor_pub = validate_pub_key_hex(anchor_pub_hex, "trust_anchor")?;
+    if !options.allow_test_keys
+        && (is_test_or_dev_key_id(&envelope.issuer_key_id)
+            || is_rfc8032_test_public_key(&normalized_anchor_pub))
+    {
+        return Err(PolicyError::InvalidEnvelope(format!(
+            "refusing to verify trust bundle signed by development or RFC 8032 test anchor '{}'",
+            envelope.issuer_key_id
+        )));
+    }
 
     // Step 4: Verify Ed25519 signature over raw UTF-8 payload bytes BEFORE parsing payload
     let sig_trimmed = envelope.signature.trim();
@@ -546,6 +711,24 @@ pub fn verify_signed_trust_bundle_json(
     let payload: TrustBundlePayload = serde_json::from_str(&envelope.payload)
         .map_err(|e| PolicyError::InvalidSchema(format!("malformed trust bundle payload: {e}")))?;
     validate_bundle_payload(&payload)?;
+    if !options.allow_test_keys {
+        for r in &payload.root_anchors {
+            if is_test_or_dev_key_id(&r.key_id) || is_rfc8032_test_public_key(&r.public_key_hex) {
+                return Err(PolicyError::InvalidEnvelope(format!(
+                    "refusing trust bundle containing development or RFC 8032 test root anchor '{}'",
+                    r.key_id
+                )));
+            }
+        }
+        for pk in &payload.policy_signing_keys {
+            if is_test_or_dev_key_id(&pk.key_id) || is_rfc8032_test_public_key(&pk.public_key_hex) {
+                return Err(PolicyError::InvalidEnvelope(format!(
+                    "refusing trust bundle containing development or RFC 8032 test policy key '{}'",
+                    pk.key_id
+                )));
+            }
+        }
+    }
     let payload_sha256 = sha256_hex(envelope.payload.as_bytes());
 
     // Step 7: Audience verification
@@ -667,6 +850,16 @@ pub fn verify_signed_trust_bundle_json(
             if let (Some(now), Some(exp)) = (now_opt, expires_dt) {
                 if now - skew > exp {
                     stale_offline_grace = true;
+                    if options.enforce_configured_expiry {
+                        if let Some(limit_secs) = options.max_offline_staleness_secs {
+                            let stale_secs = (now - exp).num_seconds().max(0) as u64;
+                            if stale_secs > limit_secs {
+                                return Err(PolicyError::BundleExpired(format!(
+                                    "cached trust bundle exceeded configured organization staleness limit ({stale_secs}s > {limit_secs}s)"
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -739,6 +932,10 @@ pub fn verify_signed_trust_bundle_json(
         policy_signing_keys: next_policy_keys,
         revoked_policy_key_ids: next_revoked_policy,
         highest_observed_issued_at: next_high_water,
+        last_synced_at: match mode {
+            VerificationMode::LiveSync => Some(now_opt.unwrap_or_else(Utc::now).to_rfc3339()),
+            VerificationMode::OfflineBootRestore => current_state.last_synced_at.clone(),
+        },
     };
 
     let derived_policy_trust_store =
@@ -760,6 +957,7 @@ pub fn verify_signed_trust_bundle_json(
 fn parse_and_validate_provisioning_artifact(
     raw_artifact_json: &str,
     expected_organization_id: Option<&str>,
+    allow_test_keys: bool,
 ) -> Result<TrustProvisioningArtifact, PolicyError> {
     if raw_artifact_json.contains("PRIVATE KEY") {
         return Err(PolicyError::InvalidProvisioningArtifact(
@@ -824,6 +1022,12 @@ fn parse_and_validate_provisioning_artifact(
     for (kid, pub_hex) in &artifact.trust_anchors {
         validate_key_id(kid)?;
         let norm_pub = validate_pub_key_hex(pub_hex, &format!("trustAnchors.{kid}"))?;
+        if !allow_test_keys && (is_test_or_dev_key_id(kid) || is_rfc8032_test_public_key(&norm_pub))
+        {
+            return Err(PolicyError::InvalidProvisioningArtifact(format!(
+                "refusing to provision development or RFC 8032 test trust anchor '{kid}' in production mode"
+            )));
+        }
         normalized_anchors.insert(kid.clone(), norm_pub);
     }
     artifact.trust_anchors = normalized_anchors;
@@ -845,8 +1049,11 @@ pub fn apply_first_boot_provisioning(
     existing_state: Option<&TrustAnchorState>,
     options: TrustVerificationOptions,
 ) -> Result<(TrustAnchorState, ProvisioningOutcome), PolicyError> {
-    let artifact =
-        parse_and_validate_provisioning_artifact(raw_artifact_json, expected_organization_id)?;
+    let artifact = parse_and_validate_provisioning_artifact(
+        raw_artifact_json,
+        expected_organization_id,
+        options.allow_test_keys,
+    )?;
 
     if let Some(existing) = existing_state {
         if existing.has_trust_anchors() {
@@ -932,8 +1139,11 @@ pub fn recover_trust_anchor_out_of_band(
         ));
     }
 
-    let artifact =
-        parse_and_validate_provisioning_artifact(raw_artifact_json, expected_organization_id)?;
+    let artifact = parse_and_validate_provisioning_artifact(
+        raw_artifact_json,
+        expected_organization_id,
+        options.allow_test_keys,
+    )?;
 
     let prev_prov_version = existing_state.map(|s| s.provisioning_version).unwrap_or(0);
     let next_prov_version = artifact
@@ -976,6 +1186,7 @@ pub fn recover_trust_anchor_out_of_band(
         revoked_policy_key_ids: carried_revoked_policy,
         highest_observed_issued_at: existing_state
             .and_then(|s| s.highest_observed_issued_at.clone()),
+        last_synced_at: None,
     };
 
     let mut applied_bundle_version = None;

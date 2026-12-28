@@ -3,7 +3,7 @@ use sysinfo::{Disks, System};
 use thiserror::Error;
 use tracing::debug;
 use veyonix_network::{
-    models::{HeartbeatMetrics, HeartbeatRequest, HeartbeatResponse},
+    models::{HeartbeatMetrics, HeartbeatRequest, HeartbeatResponse, HeartbeatTrustPosture},
     ApiClient, NetworkError,
 };
 
@@ -77,6 +77,16 @@ impl HeartbeatSender {
         status: &str,
         policy_hash: Option<&str>,
     ) -> Result<HeartbeatResponse, HeartbeatError> {
+        self.send_ping_with_trust_posture(status, policy_hash, None)
+            .await
+    }
+
+    pub async fn send_ping_with_trust_posture(
+        &self,
+        status: &str,
+        policy_hash: Option<&str>,
+        trust_posture: Option<HeartbeatTrustPosture>,
+    ) -> Result<HeartbeatResponse, HeartbeatError> {
         let (metrics, uptime_secs) = collect_heartbeat_metrics().await;
 
         let body = HeartbeatRequest {
@@ -85,6 +95,7 @@ impl HeartbeatSender {
             status: Some(status.to_string()),
             uptime_secs: Some(uptime_secs),
             metrics: Some(metrics),
+            trust_posture,
         };
 
         let resp = self.api.heartbeat(&body).await?;

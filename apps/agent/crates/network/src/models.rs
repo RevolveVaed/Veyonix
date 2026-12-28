@@ -93,6 +93,25 @@ pub struct HeartbeatMetrics {
     pub disk_free_gb: Option<f64>,
 }
 
+/// Privacy-preserving trust and offline-revocation posture metadata reported on heartbeat (DEF-030).
+/// Contains ZERO private keys, ZERO raw public keys, and ZERO policy payload contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatTrustPosture {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_trust_sync_at: Option<String>,
+    pub trust_bundle_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_duration_secs: Option<u64>,
+    pub clock_rollback_detected: bool,
+    pub reconnected_after_offline: bool,
+    pub revoked_key_count: u32,
+}
+
 /// Body sent to `POST /api/v1/agent/heartbeat`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +126,8 @@ pub struct HeartbeatRequest {
     pub uptime_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<HeartbeatMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_posture: Option<HeartbeatTrustPosture>,
 }
 
 /// Successful data payload from `POST /api/v1/agent/heartbeat`.

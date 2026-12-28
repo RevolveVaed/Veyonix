@@ -76,6 +76,7 @@ beforeAll(async () => {
     prisma.policyRollback.deleteMany(),
     prisma.signedTrustBundle.deleteMany(),
     prisma.policyTrustKey.deleteMany(),
+    prisma.organizationTrustPolicy.deleteMany(),
     prisma.policyAssignment.deleteMany(),
     prisma.policyVersion.deleteMany(),
     prisma.policy.deleteMany(),
