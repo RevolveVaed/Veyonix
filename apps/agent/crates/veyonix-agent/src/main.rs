@@ -486,19 +486,14 @@ fn cmd_diagnostics(args: DiagnosticsArgs) -> Result<()> {
 /// `provision-trust` subcommand — first-boot trust anchor provisioning (DEF-025).
 fn cmd_provision_trust(args: ProvisionTrustArgs) -> Result<()> {
     let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
-    if cfg.policy.enforce_config_permissions {
-        config::validate_restricted_trust_file(&args.file)
-            .context("trust provisioning artifact failed permission/symlink security checks")?;
-    } else {
-        config::validate_path_ancestry_no_reparse(&args.file)
-            .context("trust provisioning artifact failed path ancestry/reparse checks")?;
-    }
-    let raw_artifact = std::fs::read_to_string(&args.file).with_context(|| {
-        format!(
-            "failed to read trust provisioning artifact {}",
+    let raw_artifact =
+        config::read_validated_trust_file(&args.file, cfg.policy.enforce_config_permissions)
+            .with_context(|| {
+                format!(
+            "trust provisioning artifact failed ancestry/permission/read security checks: {}",
             args.file.display()
         )
-    })?;
+            })?;
 
     let data_dir = std::path::Path::new(&cfg.storage.data_dir);
     let enc_key = get_or_create_storage_key(data_dir)?;
@@ -524,19 +519,14 @@ fn cmd_provision_trust(args: ProvisionTrustArgs) -> Result<()> {
 /// `recover-trust` subcommand — explicit out-of-band root anchor recovery (DEF-022/DEF-025).
 fn cmd_recover_trust(args: RecoverTrustArgs) -> Result<()> {
     let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
-    if cfg.policy.enforce_config_permissions {
-        config::validate_restricted_trust_file(&args.file)
-            .context("recovery provisioning artifact failed permission/symlink security checks")?;
-    } else {
-        config::validate_path_ancestry_no_reparse(&args.file)
-            .context("recovery provisioning artifact failed path ancestry/reparse checks")?;
-    }
-    let raw_artifact = std::fs::read_to_string(&args.file).with_context(|| {
-        format!(
-            "failed to read recovery provisioning artifact {}",
+    let raw_artifact =
+        config::read_validated_trust_file(&args.file, cfg.policy.enforce_config_permissions)
+            .with_context(|| {
+                format!(
+            "recovery provisioning artifact failed ancestry/permission/read security checks: {}",
             args.file.display()
         )
-    })?;
+            })?;
 
     let data_dir = std::path::Path::new(&cfg.storage.data_dir);
     let enc_key = get_or_create_storage_key(data_dir)?;
@@ -571,15 +561,14 @@ fn map_verification_mode(mode: CliVerificationMode) -> veyonix_policy::Verificat
 /// `verify-trust-bundle` subcommand — executes the exact production trust-bundle verifier.
 fn cmd_verify_trust_bundle(args: VerifyTrustBundleArgs) -> Result<()> {
     let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
-    if cfg.policy.enforce_config_permissions {
-        config::validate_restricted_trust_file(&args.file)
-            .context("trust bundle artifact failed permission/symlink security checks")?;
-    } else {
-        config::validate_path_ancestry_no_reparse(&args.file)
-            .context("trust bundle artifact failed path ancestry/reparse checks")?;
-    }
-    let raw_bundle = std::fs::read_to_string(&args.file)
-        .with_context(|| format!("failed to read trust bundle {}", args.file.display()))?;
+    let raw_bundle =
+        config::read_validated_trust_file(&args.file, cfg.policy.enforce_config_permissions)
+            .with_context(|| {
+                format!(
+                    "trust bundle artifact failed ancestry/permission/read security checks: {}",
+                    args.file.display()
+                )
+            })?;
 
     let data_dir = std::path::Path::new(&cfg.storage.data_dir);
     let enc_key = get_or_create_storage_key(data_dir)?;
@@ -602,15 +591,14 @@ fn cmd_verify_trust_bundle(args: VerifyTrustBundleArgs) -> Result<()> {
 /// `verify-policy` subcommand — executes the exact production policy-envelope verifier.
 fn cmd_verify_policy(args: VerifyPolicyArgs) -> Result<()> {
     let cfg = config::load(args.config.as_deref()).context("failed to load agent configuration")?;
-    if cfg.policy.enforce_config_permissions {
-        config::validate_restricted_trust_file(&args.file)
-            .context("policy envelope artifact failed permission/symlink security checks")?;
-    } else {
-        config::validate_path_ancestry_no_reparse(&args.file)
-            .context("policy envelope artifact failed path ancestry/reparse checks")?;
-    }
-    let raw_policy = std::fs::read_to_string(&args.file)
-        .with_context(|| format!("failed to read policy envelope {}", args.file.display()))?;
+    let raw_policy =
+        config::read_validated_trust_file(&args.file, cfg.policy.enforce_config_permissions)
+            .with_context(|| {
+                format!(
+                    "policy envelope artifact failed ancestry/permission/read security checks: {}",
+                    args.file.display()
+                )
+            })?;
 
     let data_dir = std::path::Path::new(&cfg.storage.data_dir);
     let enc_key = get_or_create_storage_key(data_dir)?;
@@ -631,27 +619,55 @@ fn cmd_verify_policy(args: VerifyPolicyArgs) -> Result<()> {
     Ok(())
 }
 
-/// Guard ensuring `qualify-ephemeral-fixture` NEVER writes into production install/data paths.
+/// Guard ensuring `qualify-ephemeral-fixture` NEVER writes into production install/data paths,
+/// rejecting `..` traversal, `.` obfuscation, relative escapes from forbidden directories, and
+/// symbolic links / Windows NTFS reparse points along any existing path prefix (`T0M12-AUD-003`).
 fn assert_isolated_qualification_dir(dir: &std::path::Path) -> Result<()> {
-    let normalized = dir
+    // Reject explicit `..` segments across both POSIX and Windows separators
+    let raw_slash = dir
         .to_string_lossy()
         .to_ascii_lowercase()
         .replace('\\', "/");
-    for forbidden in [
-        "/programdata/veyonix",
-        "/program files/veyonix",
-        "/program files (x86)/veyonix",
-        "/etc/veyonix",
-        "/var/lib/veyonix",
-    ] {
-        if normalized.contains(forbidden) {
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in raw_slash.split('/') {
+        if seg == ".." {
             anyhow::bail!(
-                "refusing to write qualification fixtures inside production/system path: {}",
+                "refusing qualification directory containing '..' traversal: {}",
                 dir.display()
             );
         }
+        if !seg.is_empty() && seg != "." {
+            clean_segments.push(seg);
+        }
     }
-    if dir.join("veyonix_db").exists() || dir.join("storage.key.dpapi").exists() {
+    let collapsed_raw = format!("/{}", clean_segments.join("/"));
+
+    let normalized_path = config::validate_existing_dir_ancestry_no_reparse(dir)
+        .with_context(|| format!("unsafe qualification directory: {}", dir.display()))?;
+    let normalized_abs = normalized_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+
+    for candidate in [&collapsed_raw, &normalized_abs] {
+        for forbidden in [
+            "/programdata/veyonix",
+            "/program files/veyonix",
+            "/program files (x86)/veyonix",
+            "/etc/veyonix",
+            "/var/lib/veyonix",
+        ] {
+            if candidate.ends_with(forbidden) || candidate.contains(&format!("{forbidden}/")) {
+                anyhow::bail!(
+                    "refusing to write qualification fixtures inside production/system path: {}",
+                    dir.display()
+                );
+            }
+        }
+    }
+    if normalized_path.join("veyonix_db").exists()
+        || normalized_path.join("storage.key.dpapi").exists()
+    {
         anyhow::bail!(
             "refusing to write qualification fixtures into an existing agent storage directory: {}",
             dir.display()
@@ -1301,21 +1317,41 @@ mod tests {
         })
         .is_err());
 
-        // Guard 2: MUST refuse production/system directories
-        assert!(cmd_qualify_ephemeral_fixture(QualifyEphemeralFixtureArgs {
-            output_dir: PathBuf::from("/etc/veyonix/qual"),
-            organization_id: org_id.clone(),
-            device_id: dev_id.clone(),
-            confirm_isolated_qualification: true,
-        })
-        .is_err());
-        assert!(cmd_qualify_ephemeral_fixture(QualifyEphemeralFixtureArgs {
-            output_dir: PathBuf::from(r"C:\ProgramData\Veyonix\qual"),
-            organization_id: org_id.clone(),
-            device_id: dev_id.clone(),
-            confirm_isolated_qualification: true,
-        })
-        .is_err());
+        // Guard 2: MUST refuse production/system directories, `.` obfuscation, `..` traversal, and symlinks (T0M12-AUD-003)
+        for blocked in [
+            PathBuf::from("/etc/veyonix/qual"),
+            PathBuf::from("/etc/./veyonix/qual"),
+            PathBuf::from(r"C:\ProgramData\Veyonix\qual"),
+            PathBuf::from(r"C:\ProgramData\.\Veyonix\qual"),
+            root.join("sub").join("..").join("fixtures"),
+        ] {
+            assert!(
+                cmd_qualify_ephemeral_fixture(QualifyEphemeralFixtureArgs {
+                    output_dir: blocked.clone(),
+                    organization_id: org_id.clone(),
+                    device_id: dev_id.clone(),
+                    confirm_isolated_qualification: true,
+                })
+                .is_err(),
+                "expected isolation guard to reject {}",
+                blocked.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let sym_target = root.join("sym_target_dir");
+            let sym_out = root.join("sym_out_dir");
+            std::fs::create_dir_all(&sym_target).unwrap();
+            std::os::unix::fs::symlink(&sym_target, &sym_out).unwrap();
+            assert!(cmd_qualify_ephemeral_fixture(QualifyEphemeralFixtureArgs {
+                output_dir: sym_out.join("nested"),
+                organization_id: org_id.clone(),
+                device_id: dev_id.clone(),
+                confirm_isolated_qualification: true,
+            })
+            .is_err());
+        }
 
         // Generate valid isolated non-RFC8032 fixtures
         cmd_qualify_ephemeral_fixture(QualifyEphemeralFixtureArgs {
@@ -1516,5 +1552,165 @@ mod tests {
         assert_eq!(diag.cached_policy_version, Some(3));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_scripts_parse_cleanly_and_verifiers_fail_closed() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let scripts = [
+            repo_root.join("apps/agent/installer/windows/build-and-sign-msi.ps1"),
+            repo_root.join("scripts/windows/release/Verify-AuthenticodeAndRelease.ps1"),
+            repo_root.join("scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1"),
+            repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1"),
+            repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1"),
+        ];
+
+        // 1. Validate all 5 PowerShell scripts with genuine Windows PowerShell 5.1 AST parser
+        for script in &scripts {
+            assert!(script.exists(), "missing script: {}", script.display());
+            let ps_cmd = format!(
+                "$tokens = $null; $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_.ToString() }}; exit 1 }}",
+                script.display().to_string().replace('\'', "''")
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                .output()
+                .expect("powershell.exe must execute on Windows");
+            assert!(
+                out.status.success(),
+                "PowerShell AST parse failed for {}: stdout={} stderr={}",
+                script.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // 2. Live Windows PowerShell 5.1 fail-closed execution of Verify-AuthenticodeAndRelease.ps1
+        let tmp =
+            std::env::temp_dir().join(format!("veyonix_t0m12_ps_verify_{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_msi = tmp.join("unsigned-test.msi");
+        let fake_manifest = tmp.join("unsigned-manifest.json");
+        std::fs::write(&fake_msi, b"SYNTHETIC_UNSIGNED_MSI_BYTES").unwrap();
+        std::fs::write(&fake_manifest, r#"{"product":"veyonix-agent"}"#).unwrap();
+
+        let verify_script =
+            repo_root.join("scripts/windows/release/Verify-AuthenticodeAndRelease.ps1");
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                verify_script.to_str().unwrap(),
+                "-MsiPath",
+                fake_msi.to_str().unwrap(),
+                "-InstalledBinaryPath",
+                fake_msi.to_str().unwrap(),
+                "-ManifestPath",
+                fake_manifest.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Verify-AuthenticodeAndRelease.ps1 must execute");
+
+        assert!(
+            !out.status.success(),
+            "Verify-AuthenticodeAndRelease.ps1 MUST exit non-zero on unsigned MSI / missing args"
+        );
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(&stdout_str).unwrap_or_else(|e| {
+            panic!(
+                "Verify-AuthenticodeAndRelease.ps1 must emit valid JSON: {e}\nstdout={stdout_str}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(parsed["overallPassed"], serde_json::json!(false));
+        assert_eq!(parsed["productionReady"], serde_json::json!(false));
+        assert_eq!(
+            parsed["artifacts"][0]["classification"],
+            serde_json::json!("UNSIGNED_DEV_ARTIFACT")
+        );
+        assert_eq!(
+            parsed["installedBinaryCheck"]["status"],
+            serde_json::json!("FAIL")
+        );
+        assert_eq!(
+            parsed["manifestDigestCheck"]["status"],
+            serde_json::json!("FAIL")
+        );
+
+        // 3. Live Windows PowerShell 5.1 fail-closed execution of Test-NtfsDacls.ps1 Q09 missing binary
+        let dacl_script = repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1");
+        let missing_bin = tmp.join("nonexistent-agent.exe");
+        let dacl_out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                dacl_script.to_str().unwrap(),
+                "-InstallDir",
+                tmp.to_str().unwrap(),
+                "-ProgramDataDir",
+                tmp.to_str().unwrap(),
+                "-AgentBinary",
+                missing_bin.to_str().unwrap(),
+                "-TestReparsePointRejection",
+            ])
+            .output()
+            .expect("Test-NtfsDacls.ps1 must execute");
+        assert!(
+            !dacl_out.status.success(),
+            "Test-NtfsDacls.ps1 MUST exit non-zero when Q09 binary is missing"
+        );
+        let dacl_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&dacl_out.stdout)).unwrap_or_else(|e| {
+                panic!(
+                    "Test-NtfsDacls.ps1 must emit valid JSON: {e}\nstdout={}\nstderr={}",
+                    String::from_utf8_lossy(&dacl_out.stdout),
+                    String::from_utf8_lossy(&dacl_out.stderr)
+                )
+            });
+        let q09 = dacl_json
+            .as_array()
+            .expect("dacl output must be JSON array")
+            .iter()
+            .find(|item| item["checkId"] == "Q09")
+            .expect("Q09 check must be present");
+        assert_eq!(q09["passed"], serde_json::json!(false));
+        assert_eq!(q09["status"], serde_json::json!("FAIL"));
+
+        // 4. Live Windows PowerShell 5.1 fail-closed execution of Test-TrustAndPolicyLifecycle.ps1 missing binary
+        let life_script =
+            repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1");
+        let life_out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                life_script.to_str().unwrap(),
+                "-AgentBinary",
+                missing_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Test-TrustAndPolicyLifecycle.ps1 must execute");
+        assert!(!life_out.status.success());
+        let life_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&life_out.stdout)).unwrap_or_else(|e| {
+                panic!(
+                "Test-TrustAndPolicyLifecycle.ps1 must emit valid JSON: {e}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&life_out.stdout),
+                String::from_utf8_lossy(&life_out.stderr)
+            )
+            });
+        assert_eq!(life_json.as_array().map(|a| a.len()), Some(10));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -281,5 +281,27 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
         `${label} contains unwrapped Where-Object .Count pipeline unsafe under Set-StrictMode -Version Latest`,
       ).not.toMatch(/[^@]\([^()\n]*Where-Object[^()\n]*\)\.Count/);
     }
+
+    // T0M12-AUD-004: PowerShell 5.1 native-command stderr safety (NO raw `2>&1` under $ErrorActionPreference="Stop")
+    for (const [label, src] of [
+      ['Test-NtfsDacls.ps1', daclScript],
+      ['Test-TrustAndPolicyLifecycle.ps1', lifeScript],
+      ['Verify-AuthenticodeAndRelease.ps1', verifyScript],
+    ] as const) {
+      expect(src, `${label} must define Invoke-NativeCommand helper`).toContain(
+        'function Invoke-NativeCommand',
+      );
+      expect(
+        src,
+        `${label} must not merge native stderr via 2>&1 under $ErrorActionPreference="Stop"`,
+      ).not.toContain('2>&1');
+    }
+    // Single-quoted MSI SQL string prevents PowerShell backtick escaping in double quotes
+    expect(qualScript).toContain("@('SELECT `Property`, `Value` FROM `Property`')");
+    expect(qualScript).not.toContain('2>&1');
+    // Thumbprint mismatch on signed artifact classifies as INVALID_OR_UNTRUSTED_SIGNATURE
+    expect(verifyScript).toMatch(
+      /elseif \(\$errors\.Count -eq 0\) \{\s+\$classification = "PRODUCTION_AUTHENTICODE_SIGNED"\s+\} else \{\s+\$classification = "INVALID_OR_UNTRUSTED_SIGNATURE"/,
+    );
   });
 });

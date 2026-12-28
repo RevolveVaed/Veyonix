@@ -1179,19 +1179,10 @@ fn load_or_bootstrap_trust_state(
             let trimmed = prov_path_str.trim();
             if !trimmed.is_empty() {
                 let prov_path = std::path::Path::new(trimmed);
-                let perm_ok = if config.policy.enforce_config_permissions {
-                    veyonix_config::validate_restricted_trust_file(prov_path)
-                } else {
-                    veyonix_config::validate_path_ancestry_no_reparse(prov_path).map(|_| ())
-                };
-                match perm_ok.and_then(|_| {
-                    std::fs::read_to_string(prov_path).map_err(|e| {
-                        veyonix_config::ConfigError::InsecureConfigFile(format!(
-                            "failed to read provisioning file {}: {e}",
-                            prov_path.display()
-                        ))
-                    })
-                }) {
+                match veyonix_config::read_validated_trust_file(
+                    prov_path,
+                    config.policy.enforce_config_permissions,
+                ) {
                     Ok(raw) => match apply_first_boot_provisioning(
                         &raw,
                         enrolled_org_id,

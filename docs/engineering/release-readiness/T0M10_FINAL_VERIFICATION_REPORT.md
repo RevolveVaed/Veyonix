@@ -156,7 +156,7 @@ Vendor documentation was independently verified (December 2026) and encoded dire
 - PureEdDSA signatures from `ExternalKmsEd25519Provider` (PKCS#11 HSM adapter) verify identically under `VEYONIX-POLICY-ENVELOPE-V1` without wire protocol changes.
 - Outage fails closed with HTTP `503` (`SigningProviderUnavailableError`) and **zero fallback** to local environment keys.
 - Corrupted/tampered external signatures are rejected by self-verification before ever leaving the signing layer.
-- AWS KMS 4,096-byte `RAW` ceiling fails closed before invoking KMS (`SigningPayloadTooLargeError`).
+- AWS KMS 4,096-byte `RAW` ceiling fails closed before invoking KMS (`SigningProviderPayloadLimitError`).
 - `OfflineCeremonyTrustAnchorProvider` blocks online trust-anchor signing and rejects RFC 8032 test keys.
 - **External Gate:** Live production HSM/KMS key provisioning & integration testing remains **`PENDING`**.
 
@@ -168,7 +168,7 @@ Vendor documentation was independently verified (December 2026) and encoded dire
   1. `-BuildUnsigned` (CI/development only — explicitly tagged `UNSIGNED_DEV_ARTIFACT`).
   2. `-SignWithTestCert` (isolated test-signing only — explicitly tagged `SELF_SIGNED_TEST_ARTIFACT`, never accepted as production).
   3. `-RequireSigning` (production gate — verifies non-self-signed code-signing certificate chain, SHA-256 Authenticode signature on both `veyonix-agent.exe` and `.msi`, and valid RFC 3161 trusted timestamp; fails closed on any missing requirement).
-- `scripts/windows/release/Verify-AuthenticodeAndRelease.ps1` independently verifies EXE/MSI Authenticode signatures, timestamp countersignatures, certificate EKU/chain, and SHA-256 checksums against `SHA256SUMS.json`.
+- `scripts/windows/release/Verify-AuthenticodeAndRelease.ps1` independently verifies EXE/MSI Authenticode signatures (`Get-AuthenticodeSignature` + mandatory `signtool verify /pa /v`), RFC 3161 timestamp countersignatures, certificate trust chain (`X509Chain`), installed binary SHA-256 parity (`-InstalledBinaryPath` + `-ExecutablePath`), and Ed25519 release-manifest signatures (`veyonix-release-signer verify`). (Checksum manifest `SHA256SUMS.json` and SLSA v1.0 provenance verification are performed by `scripts/supply-chain/verify-release-provenance.mjs`.)
 - **External Gate:** Organization-issued EV / Trusted Signing Authenticode certificate and RFC 3161 TSA credentials remain **`PENDING`**.
 
 ---

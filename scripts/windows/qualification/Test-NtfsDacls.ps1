@@ -46,6 +46,27 @@ $ForbiddenWriteSids = @(
   "S-1-5-32-546"  # BUILTIN\Guests
 )
 
+function Invoke-NativeCommand([string]$ExePath, [string[]]$CliArgs) {
+  $prevEap = $ErrorActionPreference
+  $stderrFile = [System.IO.Path]::GetTempFileName()
+  try {
+    $ErrorActionPreference = "Continue"
+    $stdoutLines = & $ExePath @CliArgs 2> $stderrFile
+    $code = $LASTEXITCODE
+    $stderrText = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue } else { "" }
+    return [pscustomobject][ordered]@{
+      ExitCode = $code
+      Stdout   = ($stdoutLines | Out-String)
+      Stderr   = if ($null -eq $stderrText) { "" } else { [string]$stderrText }
+    }
+  } finally {
+    $ErrorActionPreference = $prevEap
+    if (Test-Path -LiteralPath $stderrFile) {
+      Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Test-IsReparsePoint([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path)) { return $false }
   $item = Get-Item -LiteralPath $Path -Force
@@ -102,8 +123,8 @@ function Test-StrictSyBaDacl([string]$Path, [string]$CheckId, [string]$Label) {
 
   $acl = Get-Acl -LiteralPath $Path
   $result.sddl = $acl.Sddl
-  $icaclsRaw = (& icacls.exe $Path 2>&1 | Out-String).Trim()
-  $result.icaclsOut = $icaclsRaw
+  $icaclsRes = Invoke-NativeCommand -ExePath "icacls.exe" -CliArgs @($Path)
+  $result.icaclsOut = ($icaclsRes.Stdout + $icaclsRes.Stderr).Trim()
 
   if (-not $acl.AreAccessRulesProtected) {
     $result.detail = "FAIL: DACL inheritance is NOT protected (expected D:P)."
@@ -151,7 +172,8 @@ function Test-InstallDirNonUserWritable([string]$Path) {
 
   $acl = Get-Acl -LiteralPath $Path
   $result.sddl = $acl.Sddl
-  $result.icaclsOut = (& icacls.exe $Path 2>&1 | Out-String).Trim()
+  $icaclsRes = Invoke-NativeCommand -ExePath "icacls.exe" -CliArgs @($Path)
+  $result.icaclsOut = ($icaclsRes.Stdout + $icaclsRes.Stderr).Trim()
 
   $writeMask = [System.Security.AccessControl.FileSystemRights]::Write `
     -bor [System.Security.AccessControl.FileSystemRights]::Modify `
@@ -214,25 +236,25 @@ if ($TestReparsePointRejection) {
       Set-Content -Path $realCfg -Value "[policy]`nenforce_config_permissions = false`nallow_test_keys = false`n" -Encoding UTF8
 
       # Sanity baseline: real non-reparse config MUST succeed on installed binary
-      $baseOut = & $AgentBinary diagnostics --config $realCfg 2>&1 | Out-String
-      $baseExit = $LASTEXITCODE
+      $baseRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("diagnostics", "--config", $realCfg)
+      $baseExit = $baseRes.ExitCode
 
       # 1. File symlink test (`mklink`)
-      cmd /c "mklink `"$linkCfg`" `"$realCfg`"" | Out-Null
+      [void](Invoke-NativeCommand -ExePath "cmd.exe" -CliArgs @("/c", "mklink `"$linkCfg`" `"$realCfg`""))
       if (-not (Test-IsReparsePoint -Path $linkCfg)) {
         throw "Failed to create NTFS file symlink test fixture at $linkCfg"
       }
-      $symOut = & $AgentBinary diagnostics --config $linkCfg 2>&1 | Out-String
-      $symExit = $LASTEXITCODE
+      $symRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("diagnostics", "--config", $linkCfg)
+      $symExit = $symRes.ExitCode
 
       # 2. Ancestor directory NTFS junction test (`mklink /J`)
-      cmd /c "mklink /J `"$juncDir`" `"$realDir`"" | Out-Null
+      [void](Invoke-NativeCommand -ExePath "cmd.exe" -CliArgs @("/c", "mklink /J `"$juncDir`" `"$realDir`""))
       if (-not (Test-IsReparsePoint -Path $juncDir)) {
         throw "Failed to create NTFS directory junction fixture at $juncDir"
       }
       $viaJuncCfg = Join-Path $juncDir "real-agent.toml"
-      $juncOut = & $AgentBinary diagnostics --config $viaJuncCfg 2>&1 | Out-String
-      $juncExit = $LASTEXITCODE
+      $juncRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("diagnostics", "--config", $viaJuncCfg)
+      $juncExit = $juncRes.ExitCode
 
       if ($baseExit -eq 0 -and $symExit -ne 0 -and $juncExit -ne 0) {
         $reparseResult.status = "PASS"

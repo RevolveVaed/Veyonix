@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use config::{Config, ConfigError as RawConfigError, Environment, File};
+use config::{Config, ConfigError as RawConfigError, Environment};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
@@ -496,6 +496,93 @@ pub fn validate_path_ancestry_no_reparse(path: &Path) -> Result<std::fs::Metadat
     )))
 }
 
+/// Validates that every existing component of a directory path (including the path itself if it
+/// already exists) contains NO symbolic links or Windows NTFS reparse points/junctions, rejects
+/// `..` parent traversal, anchors relative paths against `current_dir()`, and returns the
+/// normalized absolute path without following symlinks (`T0M12-AUD-003`).
+pub fn validate_existing_dir_ancestry_no_reparse(path: &Path) -> Result<PathBuf, ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::InsecureConfigFile(
+            "directory path cannot be empty".into(),
+        ));
+    }
+
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(ConfigError::InsecureConfigFile(format!(
+                "refusing directory path containing '..' traversal: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let full_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            ConfigError::InsecureConfigFile(format!(
+                "cannot resolve current working directory for {}: {e}",
+                path.display()
+            ))
+        })?;
+        cwd.join(path)
+    };
+
+    let components: Vec<std::path::Component<'_>> = full_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+
+    let mut normalized = PathBuf::new();
+    let mut missing_reached = false;
+
+    for comp in &components {
+        match comp {
+            std::path::Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                normalized.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(seg) => {
+                normalized.push(seg);
+                if missing_reached {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&normalized) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink(&meta) {
+                            return Err(ConfigError::InsecureConfigFile(format!(
+                                "refusing directory path traversing symbolic link or reparse point: {}",
+                                normalized.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(ConfigError::InsecureConfigFile(format!(
+                                "existing path component is not a directory: {}",
+                                normalized.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_reached = true;
+                    }
+                    Err(e) => {
+                        return Err(describe_metadata_error(
+                            "directory ancestor",
+                            &normalized,
+                            &e,
+                        ));
+                    }
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {}
+        }
+    }
+
+    Ok(normalized)
+}
+
 /// Validates path ancestry/reparse safety, opens the file directly, verifies handle metadata
 /// matches the pre-open `symlink_metadata` (mitigating TOCTOU path-swap races), and reads UTF-8.
 fn read_validated_config_file(path: &Path) -> Result<String, ConfigError> {
@@ -564,6 +651,62 @@ pub fn validate_restricted_trust_file(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Validates full path ancestry (no symlinks / Windows reparse points), enforces restrictive
+/// host permissions when `enforce_permissions` is true, and reads the file strictly through the
+/// TOCTOU-checked file descriptor (`T0M12-AUD-002`).
+pub fn read_validated_trust_file(
+    path: &Path,
+    enforce_permissions: bool,
+) -> Result<String, ConfigError> {
+    if enforce_permissions {
+        validate_restricted_trust_file(path)?;
+    }
+    let content = read_validated_config_file(path)?;
+    if enforce_permissions {
+        veyonix_crypto::verify_restricted_file_permissions(path).map_err(|e| {
+            ConfigError::InsecureConfigFile(format!(
+                "insecure permissions on {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(content)
+}
+
+/// Loads an optional on-disk default config (`agent.default.toml`) strictly through
+/// `read_validated_config_file` when present, failing closed on symlink/reparse ancestors or
+/// non-`NotFound` metadata errors (`T0M12-AUD-001`).
+fn load_optional_default_toml(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => read_validated_config_file(path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    match std::fs::symlink_metadata(parent) {
+                        Ok(parent_meta) if is_reparse_or_symlink(&parent_meta) => {
+                            return Err(ConfigError::InsecureConfigFile(format!(
+                                "refusing default configuration directory that is a symbolic link or reparse point: {}",
+                                parent.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(pe) => {
+                            return Err(describe_metadata_error(
+                                "default config directory",
+                                parent,
+                                &pe,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Err(e) => Err(describe_metadata_error("default config", path, &e)),
+    }
+}
+
 const EMBEDDED_DEFAULT_TOML: &str = include_str!("../../../config/agent.default.toml");
 
 pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
@@ -600,6 +743,10 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
         p
     };
 
+    // T0M12-AUD-001: Validate on-disk default config through the exact same ancestry/reparse +
+    // TOCTOU-checked reader instead of letting `config::File::from` follow symlinks/junctions.
+    let validated_default_toml = load_optional_default_toml(&default_path)?;
+
     debug!(path = %default_path.display(), "loading default configuration");
 
     let mut builder = Config::builder()
@@ -607,9 +754,15 @@ pub fn load(config_path: Option<&Path>) -> Result<AgentConfig, ConfigError> {
         .add_source(config::File::from_str(
             EMBEDDED_DEFAULT_TOML,
             config::FileFormat::Toml,
-        ))
-        // 1. On-disk default config (if present next to binary)
-        .add_source(File::from(default_path).required(false));
+        ));
+
+    // 1. On-disk default config (already ancestry-validated & TOCTOU-checked above)
+    if let Some(raw_default_toml) = validated_default_toml.as_deref() {
+        builder = builder.add_source(config::File::from_str(
+            raw_default_toml,
+            config::FileFormat::Toml,
+        ));
+    }
 
     // 2. Optional user-supplied config file (already ancestry-validated & TOCTOU-checked above)
     if let Some(raw_user_toml) = validated_user_toml.as_deref() {
@@ -1003,5 +1156,69 @@ mod tests {
             .expect("directory SDDL must pass strict SY+BA validation");
         veyonix_crypto::validate_windows_dacl_sddl("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
             .expect("file SDDL must pass strict SY+BA validation");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_toml_and_trust_file_readers_reject_symlinks_and_permissive_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "veyonix_t0m12_default_trust_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_cfg_dir = root.join("real_cfg");
+        std::fs::create_dir_all(&real_cfg_dir).unwrap();
+
+        // Missing optional default config returns Ok(None)
+        let missing = root.join("no_such_dir").join("agent.default.toml");
+        assert!(matches!(load_optional_default_toml(&missing), Ok(None)));
+
+        // Valid ordinary default config loads cleanly
+        let real_default = real_cfg_dir.join("agent.default.toml");
+        std::fs::write(&real_default, "[policy]\nallow_test_keys = false\n").unwrap();
+        std::fs::set_permissions(&real_default, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_optional_default_toml(&real_default)
+            .expect("ordinary default config should load")
+            .is_some());
+
+        // Symlinked default config target MUST fail closed (T0M12-AUD-001)
+        let sym_default = real_cfg_dir.join("sym.default.toml");
+        symlink(&real_default, &sym_default).unwrap();
+        assert!(matches!(
+            load_optional_default_toml(&sym_default),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // Symlinked `config/` parent directory MUST fail closed (T0M12-AUD-001)
+        let sym_dir = root.join("sym_cfg_dir");
+        symlink(&real_cfg_dir, &sym_dir).unwrap();
+        assert!(matches!(
+            load_optional_default_toml(&sym_dir.join("agent.default.toml")),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+
+        // read_validated_trust_file enforces mode 0600 and rejects symlinks via FD check (T0M12-AUD-002)
+        assert!(read_validated_trust_file(&real_default, true).is_ok());
+        assert!(matches!(
+            read_validated_trust_file(&sym_default, false),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        std::fs::set_permissions(&real_default, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            read_validated_trust_file(&real_default, true),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(read_validated_trust_file(&real_default, false).is_ok());
+
+        // validate_existing_dir_ancestry_no_reparse rejects symlinked directory prefixes (T0M12-AUD-003)
+        assert!(matches!(
+            validate_existing_dir_ancestry_no_reparse(&sym_dir.join("nested")),
+            Err(ConfigError::InsecureConfigFile(_))
+        ));
+        assert!(validate_existing_dir_ancestry_no_reparse(&root.join("fresh_new_dir")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -89,7 +89,7 @@ function Get-MsiProperties([string]$PathToMsi) {
   try {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($PathToMsi, 0))
-    $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT `Property`, `Value` FROM `Property`"))
+    $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @('SELECT `Property`, `Value` FROM `Property`'))
     [void]$view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
     while ($true) {
       $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
@@ -284,8 +284,15 @@ Record-Check "Q03" "MSI repair (msiexec /fa)" ($repairExit -eq 0) "msiexec /fa e
 
 # Q05–Q09: NTFS DACLs, icacls, and live installed-binary symlink/NTFS-junction rejection
 $daclScript = Join-Path $PSScriptRoot "Test-NtfsDacls.ps1"
-$daclJson = & $daclScript -InstallDir $InstallDir -ProgramDataDir $ProgramDataDir -AgentBinary $AgentExe -TestReparsePointRejection 2>&1
-$daclExit = $LASTEXITCODE
+$daclStderrFile = Join-Path $ResolvedLogDir "q05-q09-dacl-stderr.log"
+$prevEap = $ErrorActionPreference
+try {
+  $ErrorActionPreference = "Continue"
+  $daclJson = & $daclScript -InstallDir $InstallDir -ProgramDataDir $ProgramDataDir -AgentBinary $AgentExe -TestReparsePointRejection 2> $daclStderrFile
+  $daclExit = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+}
 try {
   $parsedDacls = ($daclJson | Out-String) | ConvertFrom-Json
   foreach ($d in @($parsedDacls)) {
@@ -327,8 +334,15 @@ Record-Check "Q11" "Windows Service Control Manager lifecycle" $q11Pass $q11Deta
 
 # Q12–Q21: Installed-binary trust provisioning, rotation, revocation, policy delivery, rollback, offline boot & sync
 $lifecycleScript = Join-Path $PSScriptRoot "Test-TrustAndPolicyLifecycle.ps1"
-$lifeJson = & $lifecycleScript -AgentBinary $AgentExe 2>&1
-$lifeExit = $LASTEXITCODE
+$lifeStderrFile = Join-Path $ResolvedLogDir "q12-q21-lifecycle-stderr.log"
+$prevEap = $ErrorActionPreference
+try {
+  $ErrorActionPreference = "Continue"
+  $lifeJson = & $lifecycleScript -AgentBinary $AgentExe 2> $lifeStderrFile
+  $lifeExit = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+}
 try {
   $parsedLife = ($lifeJson | Out-String) | ConvertFrom-Json
   foreach ($item in @($parsedLife)) {

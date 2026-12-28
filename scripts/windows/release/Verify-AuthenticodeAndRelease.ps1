@@ -64,6 +64,27 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Invoke-NativeCommand([string]$ExePath, [string[]]$CliArgs) {
+  $prevEap = $ErrorActionPreference
+  $stderrFile = [System.IO.Path]::GetTempFileName()
+  try {
+    $ErrorActionPreference = "Continue"
+    $stdoutLines = & $ExePath @CliArgs 2> $stderrFile
+    $code = $LASTEXITCODE
+    $stderrText = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw -ErrorAction SilentlyContinue } else { "" }
+    return [pscustomobject][ordered]@{
+      ExitCode = $code
+      Stdout   = ($stdoutLines | Out-String)
+      Stderr   = if ($null -eq $stderrText) { "" } else { [string]$stderrText }
+    }
+  } finally {
+    $ErrorActionPreference = $prevEap
+    if (Test-Path -LiteralPath $stderrFile) {
+      Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Resolve-SignTool([string]$ExplicitPath) {
   if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
     if (Test-Path -LiteralPath $ExplicitPath -PathType Leaf) {
@@ -138,12 +159,14 @@ function Test-AuthenticodeTarget([string]$Path, [bool]$AllowTestCert, [string]$E
         $classification = "VERIFICATION_FAILED_SIGNTOOL_MISSING"
         $errors.Add("SIGNTOOL_MISSING: Windows SDK signtool.exe is required for production Authenticode verification; refusing downgrade to Get-AuthenticodeSignature alone.") | Out-Null
       } else {
-        $stOut = & $ResolvedSignTool verify /pa /v $resolved 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
+        $stRes = Invoke-NativeCommand -ExePath $ResolvedSignTool -CliArgs @("verify", "/pa", "/v", $resolved)
+        if ($stRes.ExitCode -ne 0) {
           $classification = "INVALID_OR_UNTRUSTED_SIGNATURE"
-          $errors.Add("signtool verify /pa returned exit code ${LASTEXITCODE}: $($stOut.Trim())") | Out-Null
+          $errors.Add("signtool verify /pa returned exit code $($stRes.ExitCode): $(($stRes.Stdout + $stRes.Stderr).Trim())") | Out-Null
         } elseif ($errors.Count -eq 0) {
           $classification = "PRODUCTION_AUTHENTICODE_SIGNED"
+        } else {
+          $classification = "INVALID_OR_UNTRUSTED_SIGNATURE"
         }
       }
     } else {
@@ -235,13 +258,13 @@ if (-not [string]::IsNullOrWhiteSpace($ManifestPath)) {
           if ($AllowTestCertificate) {
             $verifyArgs += "--allow-unsigned-test-thumbprint"
           }
-          $signerOut = & $resolvedSigner @verifyArgs 2>&1 | Out-String
-          $signerExit = $LASTEXITCODE
+          $signerRes = Invoke-NativeCommand -ExePath $resolvedSigner -CliArgs $verifyArgs
+          $signerExit = $signerRes.ExitCode
           $manifestCheck.checked = $true
           if ($signerExit -ne 0) {
-            $manifestCheck.detail = "FAIL: veyonix-release-signer verify rejected manifest (exit=${signerExit}): $($signerOut.Trim())"
+            $manifestCheck.detail = "FAIL: veyonix-release-signer verify rejected manifest (exit=${signerExit}): $(($signerRes.Stdout + $signerRes.Stderr).Trim())"
           } else {
-            $signerSummary = $signerOut | ConvertFrom-Json
+            $signerSummary = $signerRes.Stdout | ConvertFrom-Json
             $manifestSha = ([string]$signerSummary.artifactSha256).ToLowerInvariant()
             $shaMatch = ($signerSummary.status -eq "VERIFIED") -and ($manifestSha -eq $msiCheck.sha256)
             $manifestCheck.keyId = [string]$signerSummary.keyId
