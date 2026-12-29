@@ -483,7 +483,7 @@ jobs:
             buildVersion  = "0.1.0"
             wixVersion    = "4.0.6"
             agentVersion  = "0.1.0"
-            signingStatus = "UNSIGNED_TEST_ARTIFACT"
+            signingStatus = "UNSIGNED_DEV_ARTIFACT"
             warning       = "NOT FOR PRODUCTION DEPLOYMENT — Authenticode and offline Ed25519 production signing are not performed in CI."
             properties    = $props
             services      = $svcs
