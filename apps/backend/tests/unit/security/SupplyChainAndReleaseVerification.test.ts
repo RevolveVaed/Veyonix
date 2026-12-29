@@ -393,6 +393,7 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(jobABlock!).toContain('contents: read');
     expect(jobABlock!).not.toContain('id-token: write');
     expect(jobABlock!).not.toContain('attestations: write');
+    expect(jobABlock!).not.toContain('actions/attest');
     expect(jobABlock!).not.toContain('attest-build-provenance');
     expect(jobABlock!).not.toContain('attest-sbom');
 
@@ -408,6 +409,25 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(jobBBlock!).toContain('GITHUB_SHA');
     expect(jobBBlock!).toContain('verify-release-provenance.mjs');
     expect(jobBBlock!).not.toContain('download-artifact');
+
+    // T0M.18: Verify zero deprecated `actions/attest-sbom` usage and exact replacement `actions/attest` SBOM mode
+    // plus preserved SLSA build-provenance attestation and minimal Job B permission set
+    expect(activeSupply).not.toContain('actions/attest-sbom');
+    expect(templateSupply).not.toContain('actions/attest-sbom');
+    expect(jobBBlock!).toContain(
+      'uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8',
+    );
+    expect(jobBBlock!).toContain('uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6');
+    expect(jobBBlock!).toContain("subject-path: 'supply-chain-trusted/SHA256SUMS.json'");
+    expect(jobBBlock!).toContain("sbom-path: 'supply-chain-trusted/veyonix-sbom.cdx.json'");
+    // `actions/attest` forbids mixing `sbom-path` with custom `predicate-type`/`predicate-path`
+    expect(jobBBlock!).not.toMatch(/^\s*predicate-type:/m);
+    expect(jobBBlock!).not.toMatch(/^\s*predicate-path:/m);
+    // Ensure Job B holds ONLY contents: read, id-token: write, attestations: write (no packages/actions/contents write)
+    expect(jobBBlock!).not.toContain('contents: write');
+    expect(jobBBlock!).not.toContain('packages: write');
+    expect(jobBBlock!).not.toContain('actions: write');
+    expect(jobBBlock!).not.toContain('security-events: write');
 
     // Activated Windows Server qualification workflow must keep explicit non-client boundary & no -AllowPreClean
     const winNoComments = activeWinQual
