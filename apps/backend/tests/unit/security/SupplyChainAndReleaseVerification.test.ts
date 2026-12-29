@@ -329,4 +329,116 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(buildScript).toContain('NOT FOR PRODUCTION DEPLOYMENT');
     expect(genScript).toContain('NOT FOR PRODUCTION DEPLOYMENT');
   });
+
+  it('verifies T0M.17 activated GitHub Actions workflows enforce trust isolation, immutable SHA pinning, canonical UNSIGNED_DEV_ARTIFACT metadata, and preserve all nine RG-02 checks', () => {
+    const activeSupplyPath = path.join(REPO_ROOT, '.github/workflows/supply-chain-attestation.yml');
+    const activeWinQualPath = path.join(
+      REPO_ROOT,
+      '.github/workflows/windows-runtime-qualification.yml',
+    );
+    const activeCiPath = path.join(REPO_ROOT, '.github/workflows/ci.yml');
+
+    const activeSupply = fs.readFileSync(activeSupplyPath, 'utf8');
+    const activeWinQual = fs.readFileSync(activeWinQualPath, 'utf8');
+    const activeCi = fs.readFileSync(activeCiPath, 'utf8');
+
+    // Activated workflows must match reviewed templates verbatim
+    const templateSupply = fs.readFileSync(
+      path.join(REPO_ROOT, 'infra/ci-templates/supply-chain-attestation.yml'),
+      'utf8',
+    );
+    const templateWinQual = fs.readFileSync(
+      path.join(REPO_ROOT, 'infra/ci-templates/windows-runtime-qualification.yml'),
+      'utf8',
+    );
+    expect(activeSupply).toBe(templateSupply);
+    expect(activeWinQual).toBe(templateWinQual);
+
+    // Every activated template workflow must deny default permissions, pin every action to a 40-char SHA,
+    // disable persisted checkout credentials, and reference zero secrets
+    for (const [name, content] of [
+      ['.github/workflows/supply-chain-attestation.yml', activeSupply],
+      ['.github/workflows/windows-runtime-qualification.yml', activeWinQual],
+    ] as const) {
+      expect(content, `${name} must declare top-level permissions: {}`).toMatch(
+        /^permissions:\s*\{\s*\}\s*$/m,
+      );
+      expect(content, `${name} must disable persist-credentials`).toContain(
+        'persist-credentials: false',
+      );
+      expect(content, `${name} must not reference secrets.*`).not.toMatch(/\$\{\{\s*secrets\./);
+
+      const usesMatches = Array.from(content.matchAll(/^\s*uses:\s*([^\s#]+)/gm));
+      expect(usesMatches.length, `${name} must pin all third-party actions`).toBeGreaterThan(0);
+      for (const match of usesMatches) {
+        const ref = match[1]!;
+        expect(
+          ref,
+          `${name} action '${ref}' MUST be pinned to an immutable 40-char commit SHA`,
+        ).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+      }
+    }
+
+    // Strip YAML comments so job trust-domain assertions inspect ONLY active YAML directives
+    const supplyNoComments = activeSupply
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    const [jobABlock, jobBBlock] = supplyNoComments.split(/^\s{2}attest-main-artifacts:/m);
+    expect(jobABlock).toBeDefined();
+    expect(jobBBlock).toBeDefined();
+
+    // 1-2. Job A remains strictly read-only with zero OIDC/attestation write permissions
+    expect(jobABlock!).toContain('verify-sbom-and-provenance:');
+    expect(jobABlock!).toContain('contents: read');
+    expect(jobABlock!).not.toContain('id-token: write');
+    expect(jobABlock!).not.toContain('attestations: write');
+    expect(jobABlock!).not.toContain('attest-build-provenance');
+    expect(jobABlock!).not.toContain('attest-sbom');
+
+    // 3-5. Job B runs ONLY on trusted push to refs/heads/main, requires Job A, verifies exact commit, never downloads PR artifacts
+    expect(jobBBlock!).toContain(
+      "if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+    );
+    expect(jobBBlock!).toContain('needs: [verify-sbom-and-provenance]');
+    expect(jobBBlock!).toContain('id-token: write');
+    expect(jobBBlock!).toContain('attestations: write');
+    expect(jobBBlock!).toContain('ref: ${{ github.sha }}');
+    expect(jobBBlock!).toContain('git rev-parse HEAD');
+    expect(jobBBlock!).toContain('GITHUB_SHA');
+    expect(jobBBlock!).toContain('verify-release-provenance.mjs');
+    expect(jobBBlock!).not.toContain('download-artifact');
+
+    // Activated Windows Server qualification workflow must keep explicit non-client boundary & no -AllowPreClean
+    const winNoComments = activeWinQual
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    expect(winNoComments).toContain('NOT Win10/11 Client');
+    expect(winNoComments).toContain('contents: read');
+    expect(winNoComments).not.toContain('id-token: write');
+    expect(winNoComments).not.toContain('attestations: write');
+    expect(winNoComments).not.toContain('-AllowPreClean');
+    expect(winNoComments).toContain('-BuildUnsigned');
+
+    // 7-8. Core CI workflow emits canonical UNSIGNED_DEV_ARTIFACT, never UNSIGNED_TEST_ARTIFACT,
+    // preserves explicit non-production warning, and preserves all nine RG-02 mandatory job definitions
+    expect(activeCi).toContain('signingStatus = "UNSIGNED_DEV_ARTIFACT"');
+    expect(activeCi).not.toContain('UNSIGNED_TEST_ARTIFACT');
+    expect(activeCi).toContain('NOT FOR PRODUCTION DEPLOYMENT');
+    expect(activeCi).toContain('-BuildUnsigned');
+    for (const requiredJobHeader of [
+      'name: Lint, Type Check & Format Check',
+      'name: Dependency Security Audit',
+      'name: Unit Tests',
+      'name: Integration & E2E (PG ${{ matrix.pg_version }} + Redis ${{ matrix.redis_version }})',
+      'name: Build & Schema Validation',
+      'name: Rust Agent (${{ matrix.os }})',
+      'name: Docker Production Image & Live SIGTERM Validation',
+    ]) {
+      expect(activeCi, `.github/workflows/ci.yml must preserve '${requiredJobHeader}'`).toContain(
+        requiredJobHeader,
+      );
+    }
+  });
 });
