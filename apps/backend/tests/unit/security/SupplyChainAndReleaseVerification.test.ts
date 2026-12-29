@@ -303,5 +303,30 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(verifyScript).toMatch(
       /elseif \(\$errors\.Count -eq 0\) \{\s+\$classification = "PRODUCTION_AUTHENTICODE_SIGNED"\s+\} else \{\s+\$classification = "INVALID_OR_UNTRUSTED_SIGNATURE"/,
     );
+
+    // T0M.13: Authoritative Tier 1 unsigned classification (`UNSIGNED_DEV_ARTIFACT`) consistency across T0M.10+ tooling
+    const genScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/supply-chain/generate-sbom-and-provenance.mjs'),
+      'utf8',
+    );
+    const supplyYml = fs.readFileSync(
+      path.join(REPO_ROOT, 'infra/ci-templates/supply-chain-attestation.yml'),
+      'utf8',
+    );
+    for (const [label, src] of [
+      ['build-and-sign-msi.ps1', buildScript],
+      ['Verify-AuthenticodeAndRelease.ps1', verifyScript],
+      ['generate-sbom-and-provenance.mjs', genScript],
+      ['supply-chain-attestation.yml', supplyYml],
+    ] as const) {
+      expect(src, `${label} must emit authoritative UNSIGNED_DEV_ARTIFACT`).toContain(
+        'UNSIGNED_DEV_ARTIFACT',
+      );
+      expect(src, `${label} must not emit legacy UNSIGNED_TEST_ARTIFACT`).not.toContain(
+        'UNSIGNED_TEST_ARTIFACT',
+      );
+    }
+    expect(buildScript).toContain('NOT FOR PRODUCTION DEPLOYMENT');
+    expect(genScript).toContain('NOT FOR PRODUCTION DEPLOYMENT');
   });
 });
