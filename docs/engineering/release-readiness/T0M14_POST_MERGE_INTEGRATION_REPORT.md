@@ -113,3 +113,40 @@ Executed directly against the three-commit diff (`origin/main...9d4b6537...`) on
 
 - **Release Classification:** **`NOT FOR PRODUCTION DEPLOYMENT`**
 - **Final Verdict:** **`CI QUALIFICATION VERIFIED — READY FOR OWNER MERGE DECISION`**
+
+---
+
+## 7. Final PR-Tip Verification — Run 52483950102
+
+_Added during T0M.15 evidence reconciliation. Historical sections §1–§6 above are preserved verbatim for exact attribution to the three-commit `9d4b6537...` state and Run `52482282418`._
+
+### Final Pre-Merge PR #5 Tip Evidence
+
+- **Exact Commit Verified:** `cf71c6db247e7594ef9bfe1b772123d222c312002acc121b77ecb0b8deb44162` (`docs(release): add T0M.14 post-merge integration report`)
+- **PR #5 Final Four-Commit / Four-File State:**
+  1. `e40ce3e3088fe44f6e86b523062d6a5595d76dd25a597e706a6b1dfeb0d91120` — `apps/backend/tests/unit/security/SupplyChainAndReleaseVerification.test.ts`
+  2. `002c9e473cfe2deedc4156a0e8e8ccd54a25dc987ad4b56469a58bee8c882be6` — `docs/engineering/release-readiness/T0M12_FINAL_PR4_REVIEW_REPORT.md`
+  3. `9d4b6537722fc17cefb67e147bcf0a370f11c2455aa2805b24d9005bd3caffbc` — `docs/engineering/release-readiness/T0M13_FINAL_PUBLICATION_REPORT.md`
+  4. `cf71c6db247e7594ef9bfe1b772123d222c312002acc121b77ecb0b8deb44162` — `docs/engineering/release-readiness/T0M14_POST_MERGE_INTEGRATION_REPORT.md`
+- **Workflow Run URL:** https://github.com/RevolveVaed/Veyonix/actions/runs/52483950102
+- **Trigger:** `pull_request` (`synchronize` on PR #5)
+- **Overall Conclusion:** **`success`** (**9/9 jobs `completed / success`**)
+
+| #   | Job ID         | Verbatim Check Name                                 | Status / Conclusion   |
+| --- | -------------- | --------------------------------------------------- | --------------------- |
+| 1   | `162365164784` | `Lint, Type Check & Format Check`                   | `completed / success` |
+| 2   | `162365164910` | `Dependency Security Audit`                         | `completed / success` |
+| 3   | `162365164429` | `Unit Tests`                                        | `completed / success` |
+| 4   | `162365164933` | `Integration & E2E (PG 17 + Redis 7)`               | `completed / success` |
+| 5   | `162365164889` | `Integration & E2E (PG 18 + Redis 8)`               | `completed / success` |
+| 6   | `162365645920` | `Build & Schema Validation`                         | `completed / success` |
+| 7   | `162365164993` | `Rust Agent (ubuntu-latest)`                        | `completed / success` |
+| 8   | `162365164855` | `Rust Agent (windows-latest)`                       | `completed / success` |
+| 9   | `162366067915` | `Docker Production Image & Live SIGTERM Validation` | `completed / success` |
+
+### Strict Evidence Attribution Boundary
+
+- **Run [`52482282418`](https://github.com/RevolveVaed/Veyonix/actions/runs/52482282418)** (`9d4b6537722fc17cefb67e147bcf0a370f11c2455aa2805b24d9005bd3caffbc`) verified the three T0M.13 commits (`e40ce3e3...`, `002c9e47...`, `9d4b6537...`) and is the sole source of the detailed per-suite test counts recorded in §4 above.
+- **Run [`52483950102`](https://github.com/RevolveVaed/Veyonix/actions/runs/52483950102)** (`cf71c6db247e7594ef9bfe1b772123d222c312002acc121b77ecb0b8deb44162`) verified the final four-commit PR #5 tip including `docs/engineering/release-readiness/T0M14_POST_MERGE_INTEGRATION_REPORT.md` at the individual job level (9/9 `completed / success`). Detailed per-suite counts from Run `52482282418` are **not** copied or attributed to Run `52483950102`.
+- **Subsequent Owner Merge & Post-Merge `main` CI (Observed Live in T0M.15):** Before T0M.15 documentation commits were authored, repository owner `RevolveVaed` merged PR #5 into `main` at `2026-12-29T08:50:10Z` (`Merge pull request #5`, commit `8de733d9bf993ffd5c2562842c828a8eae15e281cc5eec80ac58ab086eb4b857`). Post-merge `main` push workflow Run [`52485187452`](https://github.com/RevolveVaed/Veyonix/actions/runs/52485187452) completed **9/9 `completed / success`**.
+- **Release Classification Remains Unchanged:** **`NOT FOR PRODUCTION DEPLOYMENT`** — successful hosted CI qualification and PR integration do **not** constitute production deployment authorization; external gates `RG-02`, `RG-08`, `RG-09`, `RG-11`, `RG-13`, `RG-15`, and `RG-18` remain open.
