@@ -92,6 +92,36 @@ function Invoke-NativeCommand([string]$ExePath, [string[]]$CliArgs) {
   }
 }
 
+function Format-SanitizedStderrExcerpt([string]$Text, [int]$MaxLength = 220) {
+  if ([string]::IsNullOrWhiteSpace($Text)) { return "" }
+  $collapsed = ($Text -replace "[\r\n\t]+", " ").Trim()
+  if ($collapsed -match ("BEGIN " + "PRIVATE KEY") -or $collapsed -match "privateKey") {
+    return "<redacted-sensitive-output>"
+  }
+  if ($collapsed.Length -gt $MaxLength) {
+    return $collapsed.Substring(0, $MaxLength) + "..."
+  }
+  return $collapsed
+}
+
+function New-IsolatedQ09ConfigContent([string]$DataDir, [string]$LogDir) {
+  $escapedDataDir = $DataDir -replace '\\', '\\'
+  $escapedLogDir = $LogDir -replace '\\', '\\'
+  $lines = @(
+    "[storage]",
+    ('data_dir = "' + $escapedDataDir + '"'),
+    "",
+    "[logging]",
+    ('log_dir = "' + $escapedLogDir + '"'),
+    "",
+    "[policy]",
+    "enforce_config_permissions = false",
+    "allow_test_keys = false",
+    ""
+  )
+  return ($lines -join "`n")
+}
+
 function Test-AccessMaskGrantsWrite([object]$AccessMask) {
   if ($null -eq $AccessMask) {
     # Fail closed if an access mask is missing/unreadable
@@ -606,11 +636,16 @@ function Test-ReparsePointRejectionCheck([string]$BinaryPath) {
       $reparseResult.detail = "FAIL: Agent binary path is itself a symlink/reparse point: '$BinaryPath'."
     } else {
       $realDir = Join-Path $tmpRoot "real-dir"
+      $realDataDir = Join-Path $tmpRoot "data"
+      $realLogDir = Join-Path $tmpRoot "logs"
       $juncDir = Join-Path $tmpRoot "junction-parent"
-      New-Item -ItemType Directory -Force -Path $realDir | Out-Null
+      New-Item -ItemType Directory -Force -Path $realDir, $realDataDir, $realLogDir | Out-Null
       $realCfg = Join-Path $realDir "real-agent.toml"
       $linkCfg = Join-Path $realDir "symlink-agent.toml"
-      Set-Content -Path $realCfg -Value "[policy]`nenforce_config_permissions = false`nallow_test_keys = false`n" -Encoding UTF8
+      # Point Q09 at isolated temp storage/log directories so it never collides with a running
+      # LocalSystem VeyonixAgent service's DPAPI storage key or sled lock under ProgramData.
+      $q09CfgContent = New-IsolatedQ09ConfigContent -DataDir $realDataDir -LogDir $realLogDir
+      [System.IO.File]::WriteAllText($realCfg, $q09CfgContent, (New-Object System.Text.UTF8Encoding($false)))
 
       # Sanity baseline: real non-reparse config MUST succeed on installed binary
       $baseRes = Invoke-NativeCommand -ExePath $BinaryPath -CliArgs @("diagnostics", "--config", $realCfg)
@@ -638,7 +673,19 @@ function Test-ReparsePointRejectionCheck([string]$BinaryPath) {
         $reparseResult.passed = $true
         $reparseResult.detail = "PASS: Installed veyonix-agent accepted valid config (exit=0) and rejected both file symlink (exit=$symExit) and ancestor NTFS junction (exit=$juncExit)."
       } else {
-        $reparseResult.detail = "FAIL: Unexpected exit codes (baseline=$baseExit expected 0; fileSymlink=$symExit expected non-zero; parentJunction=$juncExit expected non-zero)."
+        $errParts = [System.Collections.Generic.List[string]]::new()
+        if ($baseExit -ne 0) {
+          $bErr = Format-SanitizedStderrExcerpt -Text $baseRes.Stderr
+          if (-not [string]::IsNullOrWhiteSpace($bErr)) { $errParts.Add("baselineStderr=$bErr") | Out-Null }
+        }
+        if ($symExit -eq 0) {
+          $errParts.Add("fileSymlinkUnexpectedlyAccepted") | Out-Null
+        }
+        if ($juncExit -eq 0) {
+          $errParts.Add("parentJunctionUnexpectedlyAccepted") | Out-Null
+        }
+        $errSuffix = if ($errParts.Count -gt 0) { " [" + ($errParts -join "; ") + "]" } else { "" }
+        $reparseResult.detail = "FAIL: Unexpected exit codes (baseline=$baseExit expected 0; fileSymlink=$symExit expected non-zero; parentJunction=$juncExit expected non-zero).$errSuffix"
       }
     }
   } catch {

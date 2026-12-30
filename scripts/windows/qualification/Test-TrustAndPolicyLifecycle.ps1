@@ -67,9 +67,45 @@ function Invoke-NativeCommand([string]$ExePath, [string[]]$CliArgs) {
   }
 }
 
+function Format-SanitizedStderrExcerpt([string]$Text, [int]$MaxLength = 220) {
+  if ([string]::IsNullOrWhiteSpace($Text)) { return "" }
+  $collapsed = ($Text -replace "[\r\n\t]+", " ").Trim()
+  if ($collapsed -match ("BEGIN " + "PRIVATE KEY") -or $collapsed -match "privateKey") {
+    return "<redacted-sensitive-output>"
+  }
+  if ($collapsed.Length -gt $MaxLength) {
+    return $collapsed.Substring(0, $MaxLength) + "..."
+  }
+  return $collapsed
+}
+
+function Format-FailureStderrSuffix([string]$Label, [int]$ExitCode, [string]$StderrText) {
+  if ($ExitCode -eq 0) { return "" }
+  $excerpt = Format-SanitizedStderrExcerpt -Text $StderrText
+  if ([string]::IsNullOrWhiteSpace($excerpt)) { return "" }
+  return " [$Label=$excerpt]"
+}
+
 function Set-SyBaOnlyAcl([string]$Path) {
-  $aclRes = Invoke-NativeCommand -ExePath "icacls.exe" -CliArgs @($Path, "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
-  if ($aclRes.ExitCode -ne 0) { throw "Failed to set restricted SYSTEM+Administrators ACL on $Path (exit=$($aclRes.ExitCode)): $($aclRes.Stderr)" }
+  # Clear any explicit ACEs first (e.g., from CREATOR OWNER inheritance), then disable inheritance
+  # and grant Full Control explicitly to BOTH SYSTEM and Administrators with separate /grant:r switches.
+  $resetRes = Invoke-NativeCommand -ExePath "icacls.exe" -CliArgs @($Path, "/reset")
+  if ($resetRes.ExitCode -ne 0) {
+    throw "Failed to reset ACL on $Path (exit=$($resetRes.ExitCode)): $(Format-SanitizedStderrExcerpt -Text ($resetRes.Stderr + ' ' + $resetRes.Stdout))"
+  }
+  $aclRes = Invoke-NativeCommand -ExePath "icacls.exe" -CliArgs @(
+    $Path,
+    "/inheritance:r",
+    "/grant:r", "*S-1-5-18:(F)",
+    "/grant:r", "*S-1-5-32-544:(F)"
+  )
+  if ($aclRes.ExitCode -ne 0) {
+    throw "Failed to set restricted SYSTEM+Administrators ACL on $Path (exit=$($aclRes.ExitCode)): $(Format-SanitizedStderrExcerpt -Text ($aclRes.Stderr + ' ' + $aclRes.Stdout))"
+  }
+  $verifyAcl = Get-Acl -LiteralPath $Path
+  if ($null -eq $verifyAcl -or [string]::IsNullOrWhiteSpace($verifyAcl.Sddl) -or ($verifyAcl.Sddl -notmatch "D:P[A-Z]*\(")) {
+    throw "Restricted ACL verification failed on $Path (sddl=$($verifyAcl.Sddl))"
+  }
 }
 
 $orgA = "11111111-1111-4111-8111-111111111111"
@@ -119,17 +155,19 @@ try {
     }
 
     $cfgPath = Join-Path $workDir "agent.toml"
-    @"
-[storage]
-data_dir = "$($dataDir -replace '\\', '\\')"
-
-[logging]
-log_dir = "$($logDir -replace '\\', '\\')"
-
-[policy]
-enforce_config_permissions = true
-allow_test_keys = false
-"@ | Set-Content -Path $cfgPath -Encoding UTF8
+    $cfgLines = @(
+      "[storage]",
+      ('data_dir = "' + ($dataDir -replace '\\', '\\') + '"'),
+      "",
+      "[logging]",
+      ('log_dir = "' + ($logDir -replace '\\', '\\') + '"'),
+      "",
+      "[policy]",
+      "enforce_config_permissions = true",
+      "allow_test_keys = false",
+      ""
+    )
+    [System.IO.File]::WriteAllText($cfgPath, ($cfgLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
     Set-SyBaOnlyAcl -Path $cfgPath
 
     # Q13: Missing trust material (fail-closed diagnostics) + production RFC 8032 key rejection
@@ -148,8 +186,9 @@ allow_test_keys = false
       ($diagMissingOut -notmatch $pemLeakPattern) -and ($rfcExit -ne 0)
     $q13Prov = if ($null -ne $diagMissingObj) { $diagMissingObj.trustProvisioned } else { "parse-error" }
     $q13Test = if ($null -ne $diagMissingObj) { $diagMissingObj.allowTestKeys } else { "parse-error" }
+    $q13Err = Format-FailureStderrSuffix -Label "diagStderr" -ExitCode $diagMissingExit -StderrText $diagMissingRes.Stderr
     Add-Check "Q13" "Agent diagnostics with missing trust material & RFC 8032 rejection" $q13Pass `
-      "DiagExit=$diagMissingExit; trustProvisioned=$q13Prov; allowTestKeys=$q13Test; rfc8032BlockedExit=$rfcExit (must be non-zero)."
+      "DiagExit=$diagMissingExit; trustProvisioned=$q13Prov; allowTestKeys=$q13Test; rfc8032BlockedExit=$rfcExit (must be non-zero).$q13Err"
 
     # Q14: First-boot trust provisioning with valid ephemeral Ed25519 key & silent-overwrite block
     $prov1Res = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @(
@@ -165,8 +204,9 @@ allow_test_keys = false
     )
     $rogueExit = $rogueRes.ExitCode
     $q14Pass = ($prov1Exit -eq 0) -and ($rogueExit -ne 0)
+    $q14Err = Format-FailureStderrSuffix -Label "prov1Stderr" -ExitCode $prov1Exit -StderrText $prov1Res.Stderr
     Add-Check "Q14" "First-boot trust provisioning (valid Ed25519) & silent-overwrite block" $q14Pass `
-      "InitialProvisionExit=$prov1Exit (rootFp=$($rootFp.Substring(0,16))...); SilentOverwriteExit=$rogueExit (must be non-zero)."
+      "InitialProvisionExit=$prov1Exit (rootFp=$($rootFp.Substring(0,16))...); SilentOverwriteExit=$rogueExit (must be non-zero).$q14Err"
 
     # Q12: Startup/diagnostics with valid provisioned trust material
     $diagValidRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("diagnostics", "--config", $cfgPath)
@@ -178,8 +218,9 @@ allow_test_keys = false
       ($diagValidOut -notmatch $pemLeakPattern)
     $q12Prov = if ($null -ne $diagValidObj) { $diagValidObj.trustProvisioned } else { "parse-error" }
     $q12Cnt = if ($null -ne $diagValidObj) { $diagValidObj.trustAnchorCount } else { "parse-error" }
+    $q12Err = Format-FailureStderrSuffix -Label "diagStderr" -ExitCode $diagValidExit -StderrText $diagValidRes.Stderr
     Add-Check "Q12" "Agent diagnostics with valid provisioned DPAPI+AES-GCM trust material" $q12Pass `
-      "ExitCode=$diagValidExit; trustProvisioned=$q12Prov; anchorCount=$q12Cnt."
+      "ExitCode=$diagValidExit; trustProvisioned=$q12Prov; anchorCount=$q12Cnt.$q12Err"
 
     # Q15: Trust-bundle rotation (v1 -> v2) executed through installed binary
     $b1Res = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-trust-bundle", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "bundle-v1.json"), "--organization-id", $orgA, "--mode", "live", "--apply")
@@ -189,8 +230,10 @@ allow_test_keys = false
     $b2Obj = if ($b2Exit -eq 0) { $b2Res.Stdout | ConvertFrom-Json } else { $null }
     $q15Pass = ($b1Exit -eq 0) -and ($b2Exit -eq 0) -and ($null -ne $b2Obj) -and ($b2Obj.bundleVersion -eq 2)
     $q15Ver = if ($null -ne $b2Obj) { $b2Obj.bundleVersion } else { "parse-error" }
+    $q15Err = (Format-FailureStderrSuffix -Label "b1Stderr" -ExitCode $b1Exit -StderrText $b1Res.Stderr) +
+      (Format-FailureStderrSuffix -Label "b2Stderr" -ExitCode $b2Exit -StderrText $b2Res.Stderr)
     Add-Check "Q15" "Trust-bundle rotation (v1->v2) via installed binary" $q15Pass `
-      "BundleV1Exit=$b1Exit; BundleV2Exit=$b2Exit; activeBundleVersion=$q15Ver."
+      "BundleV1Exit=$b1Exit; BundleV2Exit=$b2Exit; activeBundleVersion=$q15Ver.$q15Err"
 
     # Baseline seq 1 policy signed by qual-policy-v1 before revocation
     $p1Res = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-policy", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "policy-seq1-v1.json"), "--organization-id", $orgA, "--device-id", $devA, "--mode", "live", "--apply")
@@ -202,8 +245,9 @@ allow_test_keys = false
     $p2RevRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-policy", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "policy-seq2-v2-revoked-key.json"), "--organization-id", $orgA, "--device-id", $devA, "--mode", "live", "--apply")
     $p2RevExit = $p2RevRes.ExitCode
     $q16Pass = ($b3Exit -eq 0) -and ($p2RevExit -ne 0)
+    $q16Err = Format-FailureStderrSuffix -Label "b3Stderr" -ExitCode $b3Exit -StderrText $b3Res.Stderr
     Add-Check "Q16" "Key revocation processing via installed binary" $q16Pass `
-      "RevocationBundleV3Exit=$b3Exit; RevokedKeyPolicyExit=$p2RevExit (must be non-zero)."
+      "RevocationBundleV3Exit=$b3Exit; RevokedKeyPolicyExit=$p2RevExit (must be non-zero).$q16Err"
 
     # Q17: Signed policy delivery using rotated key (qual-policy-v2)
     $p2RotRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-policy", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "policy-seq2-v2-rotated-key.json"), "--organization-id", $orgA, "--device-id", $devA, "--mode", "live", "--apply")
@@ -212,8 +256,10 @@ allow_test_keys = false
     $q17Pass = ($p1Exit -eq 0) -and ($p2RotExit -eq 0) -and ($null -ne $p2RotObj) -and ($p2RotObj.sequence -eq 2)
     $q17Seq = if ($null -ne $p2RotObj) { $p2RotObj.sequence } else { "parse-error" }
     $q17Kid = if ($null -ne $p2RotObj) { $p2RotObj.keyId } else { "parse-error" }
+    $q17Err = (Format-FailureStderrSuffix -Label "p1Stderr" -ExitCode $p1Exit -StderrText $p1Res.Stderr) +
+      (Format-FailureStderrSuffix -Label "p2RotStderr" -ExitCode $p2RotExit -StderrText $p2RotRes.Stderr)
     Add-Check "Q17" "Signed policy delivery (VEYONIX-POLICY-ENVELOPE-V1) via installed binary" $q17Pass `
-      "PolicySeq1Exit=$p1Exit; PolicySeq2RotatedExit=$p2RotExit; sequence=$q17Seq; keyId=$q17Kid."
+      "PolicySeq1Exit=$p1Exit; PolicySeq2RotatedExit=$p2RotExit; sequence=$q17Seq; keyId=$q17Kid.$q17Err"
 
     # Q18: Unauthorized downgrade rejected; explicit signed administrative rollback accepted
     $p3BadRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-policy", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "policy-seq3-unauthorized-downgrade.json"), "--organization-id", $orgA, "--device-id", $devA, "--mode", "live", "--apply")
@@ -223,8 +269,9 @@ allow_test_keys = false
     $p3GoodObj = if ($p3GoodExit -eq 0) { $p3GoodRes.Stdout | ConvertFrom-Json } else { $null }
     $q18Pass = ($p3BadExit -ne 0) -and ($p3GoodExit -eq 0) -and ($null -ne $p3GoodObj) -and ([bool]$p3GoodObj.isAuthorizedRollback) -and ($p3GoodObj.sequence -eq 3)
     $q18Seq = if ($null -ne $p3GoodObj) { $p3GoodObj.sequence } else { "parse-error" }
+    $q18Err = Format-FailureStderrSuffix -Label "p3GoodStderr" -ExitCode $p3GoodExit -StderrText $p3GoodRes.Stderr
     Add-Check "Q18" "Explicit administrative rollback authorization via installed binary" $q18Pass `
-      "UnauthorizedDowngradeExit=$p3BadExit (must be non-zero); AuthorizedRollbackExit=$p3GoodExit; sequence=$q18Seq."
+      "UnauthorizedDowngradeExit=$p3BadExit (must be non-zero); AuthorizedRollbackExit=$p3GoodExit; sequence=$q18Seq.$q18Err"
 
     # Q19: Offline startup restoration using persisted DPAPI+AES-GCM LKG trust & policy state
     $offBundleRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-trust-bundle", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "bundle-v3-revoke.json"), "--organization-id", $orgA, "--mode", "offline")
@@ -238,8 +285,11 @@ allow_test_keys = false
       ($null -ne $diagOffObj) -and ($diagOffObj.activeBundleVersion -eq 3) -and ($diagOffObj.cachedPolicySequence -eq 3)
     $q19Bv = if ($null -ne $diagOffObj) { $diagOffObj.activeBundleVersion } else { "parse-error" }
     $q19Seq = if ($null -ne $diagOffObj) { $diagOffObj.cachedPolicySequence } else { "parse-error" }
+    $q19Err = (Format-FailureStderrSuffix -Label "offBundleStderr" -ExitCode $offBundleExit -StderrText $offBundleRes.Stderr) +
+      (Format-FailureStderrSuffix -Label "offPolicyStderr" -ExitCode $offPolicyExit -StderrText $offPolicyRes.Stderr) +
+      (Format-FailureStderrSuffix -Label "diagOffStderr" -ExitCode $diagOffExit -StderrText $diagOffRes.Stderr)
     Add-Check "Q19" "Offline boot restoration using persisted LKG trust & policy state" $q19Pass `
-      "OfflineBundleExit=$offBundleExit; OfflinePolicyExit=$offPolicyExit; persistedBundleVersion=$q19Bv; cachedPolicySeq=$q19Seq."
+      "OfflineBundleExit=$offBundleExit; OfflinePolicyExit=$offPolicyExit; persistedBundleVersion=$q19Bv; cachedPolicySeq=$q19Seq.$q19Err"
 
     # Q20: Reconnection & multi-rotation synchronization (v4 + policy seq 4 signed by qual-policy-v3)
     $b4Res = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-trust-bundle", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "bundle-v4-reconnect.json"), "--organization-id", $orgA, "--mode", "live", "--apply")
@@ -247,8 +297,10 @@ allow_test_keys = false
     $p4Res = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-policy", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "policy-seq4-v3-reconnected.json"), "--organization-id", $orgA, "--device-id", $devA, "--mode", "live", "--apply")
     $p4Exit = $p4Res.ExitCode
     $q20Pass = ($b4Exit -eq 0) -and ($p4Exit -eq 0)
+    $q20Err = (Format-FailureStderrSuffix -Label "b4Stderr" -ExitCode $b4Exit -StderrText $b4Res.Stderr) +
+      (Format-FailureStderrSuffix -Label "p4Stderr" -ExitCode $p4Exit -StderrText $p4Res.Stderr)
     Add-Check "Q20" "Reconnection & multi-rotation trust synchronization via installed binary" $q20Pass `
-      "ReconnectBundleV4Exit=$b4Exit; PolicySeq4Exit=$p4Exit."
+      "ReconnectBundleV4Exit=$b4Exit; PolicySeq4Exit=$p4Exit.$q20Err"
 
     # Q21: Invalid trust-bundle rejection (tampered sig, wrong org, version rollback) preserving LKG v4
     $tamperRes = Invoke-NativeCommand -ExePath $AgentBinary -CliArgs @("verify-trust-bundle", "--config", $cfgPath, "--file", (Join-Path $fixtureDir "bundle-invalid-tampered.json"), "--organization-id", $orgA, "--mode", "live", "--apply")
@@ -264,8 +316,9 @@ allow_test_keys = false
       ($diagFinalExit -eq 0) -and ($null -ne $diagFinalObj) -and
       ($diagFinalObj.activeBundleVersion -eq 4) -and ($diagFinalObj.cachedPolicySequence -eq 4)
     $q21Bv = if ($null -ne $diagFinalObj) { $diagFinalObj.activeBundleVersion } else { "parse-error" }
+    $q21Err = Format-FailureStderrSuffix -Label "diagFinalStderr" -ExitCode $diagFinalExit -StderrText $diagFinalRes.Stderr
     Add-Check "Q21" "Invalid trust-bundle rejection preserving LKG state via installed binary" $q21Pass `
-      "TamperedExit=$tamperExit; WrongOrgExit=$wrongOrgExit; RollbackExit=$rollbackExit; PreservedLkgBundleVersion=$q21Bv."
+      "TamperedExit=$tamperExit; WrongOrgExit=$wrongOrgExit; RollbackExit=$rollbackExit; PreservedLkgBundleVersion=$q21Bv.$q21Err"
   }
 } finally {
   if (Test-Path -LiteralPath $workDir) {

@@ -296,6 +296,23 @@ Assert-Case "summary_rejects_incomplete_skipped_blocked_and_never_grants_client_
   Assert-True ($sumSkip.skippedChecks -eq 1 -and $sumSkip.verdict -eq "FAILED") "Expected skippedChecks=1 and FAILED"
 }
 
+Assert-Case "q09_isolated_config_and_stderr_sanitization_and_lifecycle_acl_syntax" {
+  $q09Toml = New-IsolatedQ09ConfigContent -DataDir 'C:\Temp\qual-q09\data' -LogDir 'C:\Temp\qual-q09\logs'
+  Assert-True ($q09Toml -like '*data_dir = "C:\\Temp\\qual-q09\\data"*') "Q09 config must specify escaped isolated data_dir"
+  Assert-True ($q09Toml -like '*log_dir = "C:\\Temp\\qual-q09\\logs"*') "Q09 config must specify escaped isolated log_dir"
+  Assert-True ($q09Toml -like '*allow_test_keys = false*') "Q09 config must preserve allow_test_keys = false"
+
+  $sanitized = Format-SanitizedStderrExcerpt -Text "line1`r`n`tline2"
+  Assert-True ($sanitized -eq "line1 line2") "Expected collapsed single-line stderr excerpt, got '$sanitized'"
+  $redacted = Format-SanitizedStderrExcerpt -Text ("-----" + "BEGIN " + "PRIVATE KEY" + "-----")
+  Assert-True ($redacted -eq "<redacted-sensitive-output>") "Expected sensitive stderr excerpt redaction"
+
+  $lifeScriptRaw = Get-Content -LiteralPath (Join-Path $PSScriptRoot "Test-TrustAndPolicyLifecycle.ps1") -Raw
+  Assert-True ($lifeScriptRaw -match '"/grant:r",\s*"\*S-1-5-18:\(F\)"') "Set-SyBaOnlyAcl must pass explicit /grant:r for SYSTEM"
+  Assert-True ($lifeScriptRaw -match '"/grant:r",\s*"\*S-1-5-32-544:\(F\)"') "Set-SyBaOnlyAcl must pass explicit /grant:r for Administrators"
+  Assert-True ($lifeScriptRaw -match '"/reset"') "Set-SyBaOnlyAcl must clear stray explicit ACEs via /reset first"
+}
+
 # ── 5. Genuine Windows Runtime Tests (RawSecurityDescriptor + Real %ProgramFiles%) ──
 if ($isWinHost) {
   Assert-Case "windows_raw_security_descriptor_extracts_appcontainer_and_orphan_sids_without_translation" {
