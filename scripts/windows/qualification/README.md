@@ -9,13 +9,27 @@ Reusable elevated PowerShell qualification suite for Veyonix Endpoint Agent (**D
 - All checks (`Q01`–`Q22`) execute directly against the installed `C:\Program Files\Veyonix\Agent\veyonix-agent.exe` binary and its DPAPI+AES-GCM storage.
 - Ephemeral non-RFC8032 Ed25519 fixtures are generated in memory via `veyonix-agent.exe qualify-ephemeral-fixture --confirm-isolated-qualification`; **zero private keys are written to disk or reports**, and production `allow_test_keys = false` remains strictly enforced.
 
-## Supported Target OS Matrix
+## Supported Target OS Matrix (December 2026 Lifecycle Verified)
 
-| OS Target                                       | Expected `ProductType` | Qualification Category                       |
-| ----------------------------------------------- | ---------------------- | -------------------------------------------- |
-| Windows 10 22H2 (Enterprise / Education ESU)    | `1` (Client)           | `WINDOWS_10_CLIENT`                          |
-| Windows 11 24H2 / 25H2 / 26H2 (Pro / Ent / Edu) | `1` (Client)           | `WINDOWS_11_CLIENT`                          |
-| GitHub Hosted `windows-latest` (Windows Server) | `2` or `3` (Server)    | `WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION` |
+| OS Target                                                 | Expected `ProductType` | Qualification Category                       | Support / ESU Requirement                                                                                                        |
+| --------------------------------------------------------- | ---------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Windows 10 22H2 (`10.0.19045`, Ent / Edu / managed Pro)   | `1` (Client)           | `WINDOWS_10_CLIENT`                          | Active commercial ESU (Year 2: Oct 14, 2026–Oct 12, 2027) or AVD/Windows 365 ESU entitlement; installed KB alone is insufficient |
+| Windows 11 26H2 (`10.0.26300`, Pro / Ent / Edu)           | `1` (Client)           | `WINDOWS_11_CLIENT`                          | Actively licensed; EOS Oct 10, 2028 (Home/Pro) / Oct 9, 2029 (Ent/Edu)                                                           |
+| Windows 11 25H2 (`10.0.26200`, Pro / Ent / Edu)           | `1` (Client)           | `WINDOWS_11_CLIENT`                          | Actively licensed; EOS Oct 12, 2027 (Home/Pro) / Oct 10, 2028 (Ent/Edu)                                                          |
+| Windows 11 24H2 (`10.0.26100`, **Ent / Edu / LTSC ONLY**) | `1` (Client)           | `WINDOWS_11_CLIENT`                          | **Home/Pro reached EOS Oct 13, 2026 (REJECTED fail-closed);** Ent/Edu supported until Oct 12, 2027; LTSC 2024 until Oct 9, 2029  |
+| GitHub Hosted `windows-latest` (Windows Server)           | `2` or `3` (Server)    | `WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION` | Satisfies `RG-08` only — NEVER closes `RG-09`                                                                                    |
+
+## Cross-Platform RG-09 Evidence Verification
+
+After running `Invoke-VeyonixWindowsQualification.ps1` (schema `1.3.0`) on clean Windows 10 22H2 ESU and Windows 11 client VMs using the exact same `main` MSI SHA-256, validate cross-platform RG-09 completeness fail-closed via:
+
+```powershell
+.\scripts\windows\qualification\Verify-ClientQualificationReports.ps1 `
+  -Win10ReportPath .\windows10-client-qualification-report.json `
+  -Win11ReportPaths @(".\windows11-26h2-client-qualification-report.json") `
+  -ExpectedMsiSha256 "<EXACT_MAIN_MSI_SHA256>" `
+  -Win10EsuEvidenceMode LicensedEsuAddon # or AvdOrWindows365Entitled on AVD/Windows 365
+```
 
 ## Standard Clean-VM Execution (Elevated PowerShell)
 
