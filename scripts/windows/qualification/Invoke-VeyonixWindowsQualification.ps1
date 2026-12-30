@@ -310,7 +310,237 @@ function Convert-ValidatedChildCheckRecords(
   return @($outputRecords.ToArray())
 }
 
-function Build-QualificationSummary([object[]]$AllChecks, [string]$OsClassification) {
+function Get-WindowsClientSupportAssessment(
+  [int]$ProductType,
+  [string]$Caption,
+  [int]$BuildNumber,
+  [string]$DisplayVersion = "",
+  [string]$EditionId = "",
+  [string]$LicensingStatus = "Unknown",
+  [bool]$EsuAddonLicensed = $false,
+  [bool]$AvdOrWindows365Entitled = $false
+) {
+  $isClientOs = ($ProductType -eq 1)
+  $edNorm = if ([string]::IsNullOrWhiteSpace($EditionId)) { "" } else { $EditionId.Trim() }
+  $dvNorm = if ([string]::IsNullOrWhiteSpace($DisplayVersion)) { "" } else { $DisplayVersion.Trim().ToUpperInvariant() }
+  $licNorm = if ([string]::IsNullOrWhiteSpace($LicensingStatus)) { "Unknown" } else { $LicensingStatus.Trim() }
+
+  if (-not $isClientOs) {
+    return [pscustomobject][ordered]@{
+      IsClientOs            = $false
+      QualificationCategory = "WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION"
+      SupportedClientSku    = $false
+      EsuVerified           = $false
+      SupportReason         = "Non-client OS (ProductType=$ProductType); Windows Server never satisfies RG-09."
+    }
+  }
+
+  $isWin11 = ($BuildNumber -ge 22000) -or ($Caption -match "Windows 11")
+  $isWin10 = (-not $isWin11) -and (($BuildNumber -ge 10240 -and $BuildNumber -lt 22000) -or ($Caption -match "Windows 10"))
+  $isLicensed = ($licNorm -eq "Licensed")
+  $isEntOrEdu = ($edNorm -match "^(Enterprise|Education|IoTEnterprise)")
+  $isCommercialEligible = $isEntOrEdu -or ($edNorm -match "^Professional")
+
+  if ($isWin11) {
+    if (-not $isLicensed) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_11_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $false
+        SupportReason         = "Windows 11 client is not actively licensed (licensingStatus='$licNorm')."
+      }
+    }
+    if ($BuildNumber -ge 26300) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_11_CLIENT"
+        SupportedClientSku    = $true
+        EsuVerified           = $false
+        SupportReason         = "Supported Windows 11 26H2+ client (build $BuildNumber, edition '$edNorm', EOS 2028-10-10 Home/Pro or 2029-10-09 Ent/Edu)."
+      }
+    }
+    if ($BuildNumber -ge 26200) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_11_CLIENT"
+        SupportedClientSku    = $true
+        EsuVerified           = $false
+        SupportReason         = "Supported Windows 11 25H2 client (build $BuildNumber, edition '$edNorm', EOS 2027-10-12 Home/Pro or 2028-10-10 Ent/Edu)."
+      }
+    }
+    if ($BuildNumber -ge 26100) {
+      if ($isEntOrEdu) {
+        return [pscustomobject][ordered]@{
+          IsClientOs            = $true
+          QualificationCategory = "WINDOWS_11_CLIENT"
+          SupportedClientSku    = $true
+          EsuVerified           = $false
+          SupportReason         = "Supported Windows 11 24H2 Enterprise/Education/LTSC client (build $BuildNumber, edition '$edNorm', EOS 2027-10-12 or LTSC 2029-10-09)."
+        }
+      }
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_11_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $false
+        SupportReason         = "Unsupported Windows 11 24H2 (build $BuildNumber) edition '$edNorm': Home/Pro reached End of Updates on 2026-10-13; only Enterprise/Education/LTSC remain supported."
+      }
+    }
+    return [pscustomobject][ordered]@{
+      IsClientOs            = $true
+      QualificationCategory = "WINDOWS_11_CLIENT"
+      SupportedClientSku    = $false
+      EsuVerified           = $false
+      SupportReason         = "Unsupported or out-of-servicing Windows 11 build ($BuildNumber)."
+    }
+  }
+
+  if ($isWin10) {
+    $esuVerified = ($EsuAddonLicensed -or $AvdOrWindows365Entitled)
+    if ($BuildNumber -ne 19045 -or ($dvNorm -ne "" -and $dvNorm -ne "22H2")) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_10_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $esuVerified
+        SupportReason         = "Unsupported Windows 10 build/version (build=$BuildNumber, displayVersion='$dvNorm'; required 22H2 build 19045)."
+      }
+    }
+    if (-not $isCommercialEligible) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_10_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $esuVerified
+        SupportReason         = "Windows 10 edition '$edNorm' is not an eligible commercial ESU edition (Enterprise, Education, or managed Pro required)."
+      }
+    }
+    if (-not $isLicensed) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_10_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $esuVerified
+        SupportReason         = "Windows 10 22H2 client is not actively licensed (licensingStatus='$licNorm')."
+      }
+    }
+    if (-not $esuVerified) {
+      return [pscustomobject][ordered]@{
+        IsClientOs            = $true
+        QualificationCategory = "WINDOWS_10_CLIENT"
+        SupportedClientSku    = $false
+        EsuVerified           = $false
+        SupportReason         = "Windows 10 mainstream support ended 2025-10-14; active commercial ESU add-on license or verified AVD/Windows 365 ESU entitlement is required (installed KB alone is insufficient)."
+      }
+    }
+    $esuMode = if ($EsuAddonLicensed) { "Licensed ESU Add-On" } else { "AVD/Windows 365 ESU Entitlement" }
+    return [pscustomobject][ordered]@{
+      IsClientOs            = $true
+      QualificationCategory = "WINDOWS_10_CLIENT"
+      SupportedClientSku    = $true
+      EsuVerified           = $true
+      SupportReason         = "Supported Windows 10 22H2 (build 19045, edition '$edNorm') with active ESU coverage ($esuMode)."
+    }
+  }
+
+  return [pscustomobject][ordered]@{
+    IsClientOs            = $true
+    QualificationCategory = "WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION"
+    SupportedClientSku    = $false
+    EsuVerified           = $false
+    SupportReason         = "Unrecognized Windows client version (caption='$Caption', build=$BuildNumber)."
+  }
+}
+
+function Get-HostOsAuditMetadata([object]$OsCim) {
+  $cvPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+  $displayVersion = ""
+  $editionId = ""
+  $ubr = $null
+  try {
+    $cv = Get-ItemProperty -Path $cvPath -ErrorAction Stop
+    if ($cv.PSObject.Properties.Match("DisplayVersion").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$cv.DisplayVersion)) {
+      $displayVersion = [string]$cv.DisplayVersion
+    } elseif ($cv.PSObject.Properties.Match("ReleaseId").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$cv.ReleaseId)) {
+      $displayVersion = [string]$cv.ReleaseId
+    }
+    if ($cv.PSObject.Properties.Match("EditionID").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$cv.EditionID)) {
+      $editionId = [string]$cv.EditionID
+    }
+    if ($cv.PSObject.Properties.Match("UBR").Count -gt 0 -and $null -ne $cv.UBR) {
+      $ubr = [int]$cv.UBR
+    }
+  } catch {
+    $null = $_
+  }
+
+  # Read strictly non-secret activation state enum (NEVER read or emit PartialProductKey / ProductKeyID)
+  $statusMap = @{
+    0 = "Unlicensed"
+    1 = "Licensed"
+    2 = "OOBGrace"
+    3 = "OOTGrace"
+    4 = "NonGenuineGrace"
+    5 = "Notification"
+    6 = "ExtendedGrace"
+  }
+  $licensingStatus = "Unknown"
+  $esuAddonLicensed = $false
+  try {
+    $slpItems = @(Get-CimInstance -ClassName SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-98e3-d6ec3f16059f'" -ErrorAction SilentlyContinue |
+      Select-Object Name, LicenseStatus)
+    $osEntries = @($slpItems | Where-Object { $_.Name -match "Windows" -and $_.Name -notmatch "Extended Security Updates|ESU" -and $null -ne $_.LicenseStatus })
+    $licensedOs = @($osEntries | Where-Object { [int]$_.LicenseStatus -eq 1 })
+    if ($licensedOs.Count -gt 0) {
+      $licensingStatus = "Licensed"
+    } else {
+      $nonZero = @($osEntries | Where-Object { [int]$_.LicenseStatus -ne 0 })
+      if ($nonZero.Count -gt 0) {
+        $code = [int]$nonZero[0].LicenseStatus
+        $licensingStatus = if ($statusMap.ContainsKey($code)) { $statusMap[$code] } else { "StatusCode_$code" }
+      } elseif ($osEntries.Count -gt 0) {
+        $licensingStatus = "Unlicensed"
+      }
+    }
+    $esuLicensedEntries = @($slpItems | Where-Object { $_.Name -match "Extended Security Updates|ESU" -and $null -ne $_.LicenseStatus -and [int]$_.LicenseStatus -eq 1 })
+    $esuAddonLicensed = ($esuLicensedEntries.Count -gt 0)
+  } catch {
+    $null = $_
+  }
+
+  $buildInt = 0
+  [void][int]::TryParse([string]$OsCim.BuildNumber, [ref]$buildInt)
+  $fullBuild = if ($null -ne $ubr) { "$($OsCim.Version).$ubr" } else { [string]$OsCim.Version }
+  $assessment = Get-WindowsClientSupportAssessment `
+    -ProductType ([int]$OsCim.ProductType) `
+    -Caption ([string]$OsCim.Caption) `
+    -BuildNumber $buildInt `
+    -DisplayVersion $displayVersion `
+    -EditionId $editionId `
+    -LicensingStatus $licensingStatus `
+    -EsuAddonLicensed $esuAddonLicensed `
+    -AvdOrWindows365Entitled $false
+
+  return [pscustomobject][ordered]@{
+    Caption               = [string]$OsCim.Caption
+    Version               = [string]$OsCim.Version
+    BuildNumber           = [string]$OsCim.BuildNumber
+    Ubr                   = $ubr
+    FullBuild             = $fullBuild
+    DisplayVersion        = $displayVersion
+    EditionId             = $editionId
+    ProductType           = [int]$OsCim.ProductType
+    OsArchitecture        = [string]$OsCim.OSArchitecture
+    LicensingStatus       = $licensingStatus
+    EsuAddonLicensed      = $esuAddonLicensed
+    QualificationCategory = $assessment.QualificationCategory
+    SupportedClientSku    = [bool]$assessment.SupportedClientSku
+    SupportAssessment     = $assessment.SupportReason
+  }
+}
+
+function Build-QualificationSummary([object[]]$AllChecks, [string]$OsClassification, [bool]$SupportedClientSku = $true) {
   $byId = @{}
   $duplicateCount = 0
   foreach ($c in @($AllChecks)) {
@@ -334,8 +564,11 @@ function Build-QualificationSummary([object[]]$AllChecks, [string]$OsClassificat
     ($skippedCount -eq 0) -and
     ($blockedCount -eq 0)
 
-  $verdict = if ($allMandatoryExecutedAndPassed -and $OsClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT")) {
+  $isClientCategory = ($OsClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT"))
+  $verdict = if ($allMandatoryExecutedAndPassed -and $isClientCategory -and $SupportedClientSku) {
     "CLIENT_RUNTIME_QUALIFIED"
+  } elseif ($allMandatoryExecutedAndPassed -and $isClientCategory -and (-not $SupportedClientSku)) {
+    "CLIENT_OS_UNSUPPORTED_OR_UNLICENSED"
   } elseif ($allMandatoryExecutedAndPassed) {
     "HOSTED_SERVER_RUNTIME_PASSED_CLIENT_PENDING"
   } else {
@@ -343,15 +576,15 @@ function Build-QualificationSummary([object[]]$AllChecks, [string]$OsClassificat
   }
 
   return [pscustomobject][ordered]@{
-    totalChecks                  = @($AllChecks).Count
-    passedChecks                 = $passedCount
-    failedChecks                 = $failedCount
-    skippedChecks                = $skippedCount
-    blockedChecks                = $blockedCount
-    missingMandatoryCount        = $missingMandatory.Count
-    duplicateCheckCount          = $duplicateCount
+    totalChecks                   = @($AllChecks).Count
+    passedChecks                  = $passedCount
+    failedChecks                  = $failedCount
+    skippedChecks                 = $skippedCount
+    blockedChecks                 = $blockedCount
+    missingMandatoryCount         = $missingMandatory.Count
+    duplicateCheckCount           = $duplicateCount
     allMandatoryExecutedAndPassed = $allMandatoryExecutedAndPassed
-    verdict                      = $verdict
+    verdict                       = $verdict
   }
 }
 
@@ -465,16 +698,10 @@ if (-not $LibraryOnly) {
   New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
   $ResolvedLogDir = (Resolve-Path -LiteralPath $LogDir).Path
 
-  # Authoritative OS identification (NEVER conflate Windows Server with Windows 10/11)
+  # Authoritative OS identification (NEVER conflate Windows Server with Windows 10/11 or accept EOL/unlicensed client SKUs)
   $os = Get-CimInstance -ClassName Win32_OperatingSystem
-  $isClientOs = ($os.ProductType -eq 1)
-  $osClassification = if ($isClientOs -and $os.Caption -match "Windows 11") {
-    "WINDOWS_11_CLIENT"
-  } elseif ($isClientOs -and $os.Caption -match "Windows 10") {
-    "WINDOWS_10_CLIENT"
-  } else {
-    "WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION"
-  }
+  $osMeta = Get-HostOsAuditMetadata -OsCim $os
+  $osClassification = $osMeta.QualificationCategory
 
   # Validate target MSI genuinely belongs to Veyonix before touching the host
   $msiProps = Get-MsiProperties -PathToMsi $ResolvedMsi
@@ -492,8 +719,8 @@ if (-not $LibraryOnly) {
 
   if ($preExistingDetected -and -not $AllowPreClean) {
     $blockReport = [ordered]@{
-      schemaVersion         = "1.2.0"
-      mission               = "VEYONIX-T0M.19"
+      schemaVersion         = "1.3.0"
+      mission               = "VEYONIX-T0M.21"
       executedAtUtc         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
       releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
       safetyControls        = [ordered]@{
@@ -505,13 +732,21 @@ if (-not $LibraryOnly) {
         existingBinary      = $existingBin
       }
       osEnvironment         = [ordered]@{
-        caption                           = $os.Caption
-        version                           = $os.Version
-        buildNumber                       = $os.BuildNumber
-        productType                       = $os.ProductType
-        osArchitecture                    = $os.OSArchitecture
-        qualificationCategory             = $osClassification
-        satisfiesWindows10Or11ClientGate  = $false
+        caption                          = $osMeta.Caption
+        version                          = $osMeta.Version
+        buildNumber                      = $osMeta.BuildNumber
+        ubr                              = $osMeta.Ubr
+        fullBuild                        = $osMeta.FullBuild
+        displayVersion                   = $osMeta.DisplayVersion
+        editionId                        = $osMeta.EditionId
+        productType                      = $osMeta.ProductType
+        osArchitecture                   = $osMeta.OsArchitecture
+        licensingStatus                  = $osMeta.LicensingStatus
+        esuAddonLicensed                 = $osMeta.EsuAddonLicensed
+        supportedClientSku               = $osMeta.SupportedClientSku
+        supportAssessment                = $osMeta.SupportAssessment
+        qualificationCategory            = $osClassification
+        satisfiesWindows10Or11ClientGate = $false
       }
       summary               = [ordered]@{
         totalChecks   = 0
@@ -747,11 +982,11 @@ if (-not $LibraryOnly) {
     $orderedChecks.Add($checksById[$cid]) | Out-Null
   }
   $checksArray = @($orderedChecks.ToArray())
-  $summary = Build-QualificationSummary -AllChecks $checksArray -OsClassification $osClassification
+  $summary = Build-QualificationSummary -AllChecks $checksArray -OsClassification $osClassification -SupportedClientSku $osMeta.SupportedClientSku
 
   $report = [ordered]@{
-    schemaVersion         = "1.2.0"
-    mission               = "VEYONIX-T0M.19"
+    schemaVersion         = "1.3.0"
+    mission               = "VEYONIX-T0M.21"
     executedAtUtc         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
     safetyControls        = [ordered]@{
@@ -763,13 +998,21 @@ if (-not $LibraryOnly) {
       cleanupError        = $lifecycleState.CleanupError
     }
     osEnvironment         = [ordered]@{
-      caption                          = $os.Caption
-      version                          = $os.Version
-      buildNumber                      = $os.BuildNumber
-      productType                      = $os.ProductType
-      osArchitecture                   = $os.OSArchitecture
+      caption                          = $osMeta.Caption
+      version                          = $osMeta.Version
+      buildNumber                      = $osMeta.BuildNumber
+      ubr                              = $osMeta.Ubr
+      fullBuild                        = $osMeta.FullBuild
+      displayVersion                   = $osMeta.DisplayVersion
+      editionId                        = $osMeta.EditionId
+      productType                      = $osMeta.ProductType
+      osArchitecture                   = $osMeta.OsArchitecture
+      licensingStatus                  = $osMeta.LicensingStatus
+      esuAddonLicensed                 = $osMeta.EsuAddonLicensed
+      supportedClientSku               = $osMeta.SupportedClientSku
+      supportAssessment                = $osMeta.SupportAssessment
       qualificationCategory            = $osClassification
-      satisfiesWindows10Or11ClientGate = ($summary.allMandatoryExecutedAndPassed -and ($osClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT")))
+      satisfiesWindows10Or11ClientGate = ($summary.allMandatoryExecutedAndPassed -and $osMeta.SupportedClientSku -and ($osClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT")))
     }
     msiArtifact           = [ordered]@{
       filename       = [System.IO.Path]::GetFileName($ResolvedMsi)
