@@ -1572,6 +1572,7 @@ mod tests {
             repo_root.join("scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1"),
             repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1"),
             repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1"),
+            repo_root.join("scripts/windows/qualification/Test-QualificationHarness.ps1"),
         ];
 
         // 1. Validate all 5 PowerShell scripts with genuine Windows PowerShell 5.1 AST parser
@@ -1768,6 +1769,107 @@ mod tests {
             )
             });
         assert_eq!(life_json.as_array().map(|a| a.len()), Some(10));
+
+        // 5. T0M.19: Execute full ACL identity, fail-closed, Q05-Q09 isolation & Q04/Q22 cleanup
+        // regression suite on BOTH genuine Windows PowerShell 5.1 (`powershell.exe`) and
+        // PowerShell 7 (`pwsh.exe`, when present on runner) against real Windows APIs & %ProgramFiles%
+        let harness_test_script =
+            repo_root.join("scripts/windows/qualification/Test-QualificationHarness.ps1");
+        let ps51_harness = ps51_cmd()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                harness_test_script.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Test-QualificationHarness.ps1 must execute under Windows PowerShell 5.1");
+        let ps51_stdout = String::from_utf8_lossy(&ps51_harness.stdout);
+        let ps51_stderr = String::from_utf8_lossy(&ps51_harness.stderr);
+        assert!(
+            ps51_harness.status.success(),
+            "Test-QualificationHarness.ps1 failed under PS 5.1: stdout={ps51_stdout}\nstderr={ps51_stderr}"
+        );
+        let ps51_json: serde_json::Value = serde_json::from_str(&ps51_stdout).unwrap_or_else(|e| {
+            panic!("PS 5.1 harness test must emit valid JSON: {e}\nstdout={ps51_stdout}\nstderr={ps51_stderr}")
+        });
+        assert_eq!(ps51_json["ok"], serde_json::json!(true));
+        assert_eq!(ps51_json["hostIsWin"], serde_json::json!(true));
+        assert_eq!(ps51_json["failed"], serde_json::json!(0));
+        assert!(
+            ps51_json["passed"].as_u64().unwrap_or(0) >= 12,
+            "Expected at least 12 Windows PS 5.1 regression tests, got {ps51_json}"
+        );
+
+        if let Ok(pwsh_harness) = std::process::Command::new("pwsh.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                harness_test_script.to_str().unwrap(),
+            ])
+            .output()
+        {
+            let pwsh_stdout = String::from_utf8_lossy(&pwsh_harness.stdout);
+            let pwsh_stderr = String::from_utf8_lossy(&pwsh_harness.stderr);
+            assert!(
+                pwsh_harness.status.success(),
+                "Test-QualificationHarness.ps1 failed under pwsh 7: stdout={pwsh_stdout}\nstderr={pwsh_stderr}"
+            );
+            let pwsh_json: serde_json::Value =
+                serde_json::from_str(&pwsh_stdout).unwrap_or_else(|e| {
+                    panic!("pwsh 7 harness test must emit valid JSON: {e}\nstdout={pwsh_stdout}\nstderr={pwsh_stderr}")
+                });
+            assert_eq!(pwsh_json["ok"], serde_json::json!(true));
+            assert_eq!(pwsh_json["failed"], serde_json::json!(0));
+        }
+
+        // 6. T0M.19: Verify Test-NtfsDacls.ps1 passes Q05 on real %ProgramFiles% (AppContainer ACEs)
+        // while independently emitting Q06-Q09 failures without aborting
+        let program_files =
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let pf_out = ps51_cmd()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                dacl_script.to_str().unwrap(),
+                "-InstallDir",
+                &program_files,
+                "-ProgramDataDir",
+                tmp.to_str().unwrap(),
+                "-AgentBinary",
+                missing_bin.to_str().unwrap(),
+                "-TestReparsePointRejection",
+            ])
+            .output()
+            .expect("Test-NtfsDacls.ps1 against ProgramFiles must execute");
+        assert!(!pf_out.status.success());
+        let pf_json: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&pf_out.stdout)).unwrap_or_else(|e| {
+                panic!(
+                    "Test-NtfsDacls.ps1 against ProgramFiles must emit valid JSON: {e}\nstdout={}\nstderr={}",
+                    String::from_utf8_lossy(&pf_out.stdout),
+                    String::from_utf8_lossy(&pf_out.stderr)
+                )
+            });
+        let pf_arr = pf_json.as_array().expect("must be JSON array");
+        assert_eq!(pf_arr.len(), 5, "all 5 Q05-Q09 checks must be present");
+        let q05_pf = pf_arr
+            .iter()
+            .find(|item| item["checkId"] == "Q05")
+            .expect("Q05 must be present");
+        assert_eq!(
+            q05_pf["passed"],
+            serde_json::json!(true),
+            "Q05 must pass on real %ProgramFiles%: {q05_pf}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

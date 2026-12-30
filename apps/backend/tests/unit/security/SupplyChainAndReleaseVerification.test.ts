@@ -461,4 +461,87 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       );
     }
   });
+
+  it('verifies T0M.19 Windows qualification harness uses RawSecurityDescriptor SID extraction, isolates Q05-Q09, protects Q04/Q22 cleanup, and passes PowerShell regression tests', () => {
+    const daclScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Test-NtfsDacls.ps1'),
+      'utf8',
+    );
+    const qualScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1'),
+      'utf8',
+    );
+    const testScriptPath = path.join(
+      REPO_ROOT,
+      'scripts/windows/qualification/Test-QualificationHarness.ps1',
+    );
+    const testScript = fs.readFileSync(testScriptPath, 'utf8');
+
+    // Primary RawSecurityDescriptor binary SID extraction + fail-closed unresolved/unsupported handling
+    expect(daclScript).toContain('RawSecurityDescriptor');
+    expect(daclScript).toContain('GetSecurityDescriptorBinaryForm');
+    expect(daclScript).toContain('Resolve-AclIdentitySid');
+    expect(daclScript).toContain('unresolvedIdentities');
+    expect(daclScript).toContain('S-1-15-2-1');
+    expect(daclScript).toContain('S-1-15-2-2');
+    expect(daclScript).not.toContain('2>&1');
+
+    // Isolated child process execution, strict Q05-Q09 validation, guaranteed try/finally Q04/Q22 cleanup
+    expect(qualScript).toContain('Invoke-IsolatedChildPowerShellScript');
+    expect(qualScript).toContain('Convert-ValidatedChildCheckRecords');
+    expect(qualScript).toContain('DUPLICATE_CHECK_RECORD');
+    expect(qualScript).toContain('MISSING_CHECK_RECORD');
+    expect(qualScript).toContain('CHILD_INTEGRITY_VIOLATION');
+    expect(qualScript).toContain('Invoke-QualificationLifecycleWithGuaranteedCleanup');
+    expect(qualScript).toContain('Build-QualificationSummary');
+    expect(qualScript).not.toContain('2>&1');
+    // StrictMode PS 5.1 safety: no bare `$IsWindows` variable reads
+    expect(qualScript).not.toMatch(/-or\s+\$IsWindows\b/);
+    expect(testScript).not.toMatch(/-or\s+\$IsWindows\b/);
+    expect(testScript).not.toContain('2>&1');
+
+    // Execute PowerShell parser + helper/isolation/cleanup tests directly when pwsh is installed
+    const pwshProbe = childProcess.spawnSync('pwsh', ['--version'], { encoding: 'utf8' });
+    if (pwshProbe.status === 0) {
+      // Parse all 6 PowerShell scripts with PowerShell AST parser
+      const psFiles = [
+        'apps/agent/installer/windows/build-and-sign-msi.ps1',
+        'scripts/windows/release/Verify-AuthenticodeAndRelease.ps1',
+        'scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1',
+        'scripts/windows/qualification/Test-NtfsDacls.ps1',
+        'scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1',
+        'scripts/windows/qualification/Test-QualificationHarness.ps1',
+      ].map((p) => path.join(REPO_ROOT, p));
+
+      for (const psFile of psFiles) {
+        const parseOut = childProcess.execFileSync(
+          'pwsh',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('${psFile.replace(/'/g, "''")}',[ref]$t,[ref]$e);if($e.Count -gt 0){$e|ForEach-Object{Write-Error $_.ToString()};exit 1}`,
+          ],
+          { encoding: 'utf8' },
+        );
+        expect(parseOut).toBeDefined();
+      }
+
+      const harnessOut = childProcess.execFileSync(
+        'pwsh',
+        ['-NoProfile', '-NonInteractive', '-File', testScriptPath],
+        { encoding: 'utf8' },
+      );
+      const parsed = JSON.parse(harnessOut) as {
+        ok: boolean;
+        total: number;
+        passed: number;
+        failed: number;
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.failed).toBe(0);
+      expect(parsed.passed).toBe(parsed.total);
+      expect(parsed.total).toBeGreaterThanOrEqual(10);
+    }
+  });
 });
