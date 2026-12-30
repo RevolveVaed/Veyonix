@@ -476,6 +476,10 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       'scripts/windows/qualification/Test-QualificationHarness.ps1',
     );
     const testScript = fs.readFileSync(testScriptPath, 'utf8');
+    const rg09VerifyScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/Verify-ClientQualificationReports.ps1'),
+      'utf8',
+    );
 
     // Primary RawSecurityDescriptor binary SID extraction + fail-closed unresolved/unsupported handling
     expect(daclScript).toContain('RawSecurityDescriptor');
@@ -500,6 +504,16 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(testScript).not.toMatch(/-or\s+\$IsWindows\b/);
     expect(testScript).not.toContain('2>&1');
 
+    // T0M.21: Client OS/ESU lifecycle enforcement and cross-platform RG-09 report verifier
+    expect(qualScript).toContain('Get-WindowsClientSupportAssessment');
+    expect(qualScript).toContain('Get-HostOsAuditMetadata');
+    expect(qualScript).toContain('CLIENT_OS_UNSUPPORTED_OR_UNLICENSED');
+    expect(rg09VerifyScript).toContain('Invoke-Rg09CrossPlatformVerification');
+    expect(rg09VerifyScript).toContain('CROSS_PLATFORM_MSI_MISMATCH');
+    expect(rg09VerifyScript).toContain('NON_CLIENT_OS');
+    expect(rg09VerifyScript).not.toContain('2>&1');
+    expect(rg09VerifyScript).not.toMatch(/[^@]\([^()\n]*Where-Object[^()\n]*\)\.Count/);
+
     // Execute PowerShell parser + helper/isolation/cleanup tests directly when pwsh is installed
     const pwshProbe = childProcess.spawnSync('pwsh', ['--version'], { encoding: 'utf8' });
     if (pwshProbe.status === 0) {
@@ -511,6 +525,7 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
         'scripts/windows/qualification/Test-NtfsDacls.ps1',
         'scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1',
         'scripts/windows/qualification/Test-QualificationHarness.ps1',
+        'scripts/windows/qualification/Verify-ClientQualificationReports.ps1',
       ].map((p) => path.join(REPO_ROOT, p));
 
       for (const psFile of psFiles) {
@@ -541,7 +556,7 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       expect(parsed.ok).toBe(true);
       expect(parsed.failed).toBe(0);
       expect(parsed.passed).toBe(parsed.total);
-      expect(parsed.total).toBeGreaterThanOrEqual(10);
+      expect(parsed.total).toBeGreaterThanOrEqual(15);
     }
   });
 });

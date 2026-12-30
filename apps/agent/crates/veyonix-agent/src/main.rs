@@ -1573,6 +1573,7 @@ mod tests {
             repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1"),
             repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1"),
             repo_root.join("scripts/windows/qualification/Test-QualificationHarness.ps1"),
+            repo_root.join("scripts/windows/qualification/Verify-ClientQualificationReports.ps1"),
         ];
 
         // 1. Validate all 5 PowerShell scripts with genuine Windows PowerShell 5.1 AST parser
@@ -1799,8 +1800,8 @@ mod tests {
         assert_eq!(ps51_json["hostIsWin"], serde_json::json!(true));
         assert_eq!(ps51_json["failed"], serde_json::json!(0));
         assert!(
-            ps51_json["passed"].as_u64().unwrap_or(0) >= 12,
-            "Expected at least 12 Windows PS 5.1 regression tests, got {ps51_json}"
+            ps51_json["passed"].as_u64().unwrap_or(0) >= 15,
+            "Expected at least 15 Windows PS 5.1 regression tests, got {ps51_json}"
         );
 
         if let Ok(pwsh_harness) = std::process::Command::new("pwsh.exe")

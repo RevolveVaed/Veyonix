@@ -18,9 +18,11 @@ $ErrorActionPreference = "Stop"
 $scriptDir = $PSScriptRoot
 $daclScript = Join-Path $scriptDir "Test-NtfsDacls.ps1"
 $masterScript = Join-Path $scriptDir "Invoke-VeyonixWindowsQualification.ps1"
+$rg09VerifierScript = Join-Path $scriptDir "Verify-ClientQualificationReports.ps1"
 
 . $daclScript -LibraryOnly
 . $masterScript -LibraryOnly
+. $rg09VerifierScript -LibraryOnly
 
 $isWinHost = ($env:OS -eq "Windows_NT") -or ([bool](Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue))
 $results = [System.Collections.Generic.List[object]]::new()
@@ -313,6 +315,173 @@ Assert-Case "q09_isolated_config_and_stderr_sanitization_and_lifecycle_acl_synta
   Assert-True ($lifeScriptRaw -match '"/reset"') "Set-SyBaOnlyAcl must clear stray explicit ACEs via /reset first"
 }
 
+# ── 4b. T0M.21 RG-09 Client OS Support & Cross-Platform Verifier Tests ──────
+Assert-Case "rg09_client_support_assessment_enforces_dec2026_win10_esu_and_win11_lifecycle" {
+  $srv = Get-WindowsClientSupportAssessment -ProductType 3 -Caption "Microsoft Windows Server 2025 Datacenter" -BuildNumber 26100 -DisplayVersion "24H2" -EditionId "ServerDatacenter" -LicensingStatus "Licensed"
+  Assert-True (-not $srv.IsClientOs -and (-not $srv.SupportedClientSku) -and $srv.QualificationCategory -eq "WINDOWS_SERVER_CI_NOT_CLIENT_QUALIFICATION") "Windows Server must never qualify as client"
+
+  $w11_26h2 = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 11 Enterprise" -BuildNumber 26300 -DisplayVersion "26H2" -EditionId "Enterprise" -LicensingStatus "Licensed"
+  Assert-True ($w11_26h2.SupportedClientSku -and $w11_26h2.QualificationCategory -eq "WINDOWS_11_CLIENT") "Licensed Win11 26H2 Enterprise must be supported"
+
+  $w11_25h2 = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 11 Pro" -BuildNumber 26200 -DisplayVersion "25H2" -EditionId "Professional" -LicensingStatus "Licensed"
+  Assert-True ($w11_25h2.SupportedClientSku) "Licensed Win11 25H2 Pro must be supported"
+
+  $w11_24h2_ent = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 11 Enterprise" -BuildNumber 26100 -DisplayVersion "24H2" -EditionId "Enterprise" -LicensingStatus "Licensed"
+  Assert-True ($w11_24h2_ent.SupportedClientSku) "Licensed Win11 24H2 Enterprise must remain supported through Oct 2027"
+
+  $w11_24h2_pro = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 11 Pro" -BuildNumber 26100 -DisplayVersion "24H2" -EditionId "Professional" -LicensingStatus "Licensed"
+  Assert-True (-not $w11_24h2_pro.SupportedClientSku) "Win11 24H2 Pro reached EOS Oct 13, 2026 and must be rejected"
+
+  $w11_unlic = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 11 Enterprise" -BuildNumber 26300 -DisplayVersion "26H2" -EditionId "Enterprise" -LicensingStatus "Unlicensed"
+  Assert-True (-not $w11_unlic.SupportedClientSku) "Unlicensed Win11 client must be rejected"
+
+  $w10_esu = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 10 Enterprise" -BuildNumber 19045 -DisplayVersion "22H2" -EditionId "Enterprise" -LicensingStatus "Licensed" -EsuAddonLicensed $true
+  Assert-True ($w10_esu.SupportedClientSku -and $w10_esu.EsuVerified -and $w10_esu.QualificationCategory -eq "WINDOWS_10_CLIENT") "Win10 22H2 Enterprise with active ESU must be supported"
+
+  $w10_no_esu = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 10 Enterprise" -BuildNumber 19045 -DisplayVersion "22H2" -EditionId "Enterprise" -LicensingStatus "Licensed" -EsuAddonLicensed $false
+  Assert-True (-not $w10_no_esu.SupportedClientSku) "Win10 22H2 without active ESU must be rejected"
+
+  $w10_home = Get-WindowsClientSupportAssessment -ProductType 1 -Caption "Microsoft Windows 10 Home" -BuildNumber 19045 -DisplayVersion "22H2" -EditionId "Core" -LicensingStatus "Licensed" -EsuAddonLicensed $true
+  Assert-True (-not $w10_home.SupportedClientSku) "Win10 Home is not eligible for commercial ESU qualification"
+
+  $full22 = @(foreach ($id in $Script:AllMandatoryCheckIds) { [pscustomobject]@{ checkId = $id; status = "PASS"; passed = $true } })
+  $unsupSum = Build-QualificationSummary -AllChecks $full22 -OsClassification "WINDOWS_10_CLIENT" -SupportedClientSku $false
+  Assert-True ($unsupSum.verdict -eq "CLIENT_OS_UNSUPPORTED_OR_UNLICENSED") "Unsupported client SKU must not receive CLIENT_RUNTIME_QUALIFIED"
+}
+
+Assert-Case "rg09_cross_platform_verifier_accepts_valid_pair_and_fails_closed_on_violations" {
+  $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("veyonix-rg09-verify-test-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  try {
+    $msiHashA = "a" * 64
+    $msiHashB = "b" * 64
+    $fullChecks = @(foreach ($id in $Script:AllMandatoryCheckIds) {
+      [ordered]@{ checkId = $id; label = "Check $id"; status = "PASS"; passed = $true; detail = "PASS" }
+    })
+
+    function New-SynthReport([string]$Path, [hashtable]$OsOverrides, [string]$MsiSha, [bool]$AllowPreClean = $false, [object[]]$Checks = $null, [string]$Verdict = "CLIENT_RUNTIME_QUALIFIED") {
+      $useChecks = if ($null -eq $Checks) { $fullChecks } else { $Checks }
+      $osEnv = [ordered]@{
+        caption                          = "Microsoft Windows 11 Enterprise"
+        version                          = "10.0.26300"
+        buildNumber                      = "26300"
+        ubr                              = 100
+        fullBuild                        = "10.0.26300.100"
+        displayVersion                   = "26H2"
+        editionId                        = "Enterprise"
+        productType                      = 1
+        osArchitecture                   = "64-bit"
+        licensingStatus                  = "Licensed"
+        esuAddonLicensed                 = $false
+        supportedClientSku               = $true
+        supportAssessment                = "Supported"
+        qualificationCategory            = "WINDOWS_11_CLIENT"
+        satisfiesWindows10Or11ClientGate = $true
+      }
+      foreach ($k in $OsOverrides.Keys) { $osEnv[$k] = $OsOverrides[$k] }
+      $doc = [ordered]@{
+        schemaVersion         = "1.3.0"
+        mission               = "VEYONIX-T0M.21"
+        executedAtUtc         = "2026-12-30T08:00:00Z"
+        releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
+        safetyControls        = [ordered]@{
+          allowPreClean       = $AllowPreClean
+          preExistingDetected = $false
+          preCleanPerformed   = $false
+          cleanupGuaranteed   = $true
+          bodyError           = $null
+          cleanupError        = $null
+        }
+        osEnvironment         = $osEnv
+        msiArtifact           = [ordered]@{
+          filename       = "veyonix-agent-0.1.0-x64.msi"
+          productVersion = "0.1.0"
+          upgradeCode    = "{9A6D4E2B-7F18-4C3B-B091-8D2E5E4F1201}"
+          sha256         = $MsiSha
+        }
+        summary               = [ordered]@{
+          totalChecks           = @($useChecks).Count
+          passedChecks          = @($useChecks | Where-Object { $_.passed }).Count
+          failedChecks          = @($useChecks | Where-Object { -not $_.passed }).Count
+          skippedChecks         = 0
+          blockedChecks         = 0
+          missingMandatoryCount = (22 - @($useChecks).Count)
+          duplicateCheckCount   = 0
+          verdict               = $Verdict
+        }
+        checks                = $useChecks
+      }
+      $doc | ConvertTo-Json -Depth 8 | Set-Content -Path $Path -Encoding UTF8
+    }
+
+    $w10Ok = Join-Path $tmpDir "win10-ok.json"
+    New-SynthReport -Path $w10Ok -MsiSha $msiHashA -OsOverrides @{
+      caption               = "Microsoft Windows 10 Enterprise"
+      version               = "10.0.19045"
+      buildNumber           = "19045"
+      displayVersion        = "22H2"
+      editionId             = "Enterprise"
+      esuAddonLicensed      = $true
+      qualificationCategory = "WINDOWS_10_CLIENT"
+    }
+    $w11Ok = Join-Path $tmpDir "win11-ok.json"
+    New-SynthReport -Path $w11Ok -MsiSha $msiHashA -OsOverrides @{}
+
+    $okRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10Ok -Win11Paths @($w11Ok) -ExpectedSha256 $msiHashA
+    Assert-True ($okRes.rg09Qualified -and $okRes.verdict -eq "RG09_QUALIFIED") "Valid Win10 ESU + Win11 26H2 pair must pass: $($okRes.errors -join '; ')"
+
+    # 1. Server OS substituted as Win11 must fail closed
+    $srvSub = Join-Path $tmpDir "server-sub.json"
+    New-SynthReport -Path $srvSub -MsiSha $msiHashA -OsOverrides @{
+      caption     = "Microsoft Windows Server 2025 Datacenter"
+      productType = 3
+      editionId   = "ServerDatacenter"
+    }
+    $srvRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10Ok -Win11Paths @($srvSub) -ExpectedSha256 $msiHashA
+    Assert-True (-not $srvRes.rg09Qualified -and (($srvRes.errors -join " ") -like "*NON_CLIENT_OS*")) "Windows Server substitution must be rejected"
+
+    # 2. EOL Win11 24H2 Pro (even with spoofed supportedClientSku=true) must fail closed
+    $eol24h2 = Join-Path $tmpDir "win11-24h2-pro.json"
+    New-SynthReport -Path $eol24h2 -MsiSha $msiHashA -OsOverrides @{
+      caption        = "Microsoft Windows 11 Pro"
+      buildNumber    = "26100"
+      displayVersion = "24H2"
+      editionId      = "Professional"
+    }
+    $eolRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10Ok -Win11Paths @($eol24h2) -ExpectedSha256 $msiHashA
+    Assert-True (-not $eolRes.rg09Qualified -and (($eolRes.errors -join " ") -like "*UNSUPPORTED_OR_UNLICENSED_CLIENT*")) "EOL Win11 24H2 Pro must be rejected"
+
+    # 3. Win10 without ESU must fail closed
+    $w10NoEsu = Join-Path $tmpDir "win10-noesu.json"
+    New-SynthReport -Path $w10NoEsu -MsiSha $msiHashA -OsOverrides @{
+      caption               = "Microsoft Windows 10 Enterprise"
+      buildNumber           = "19045"
+      displayVersion        = "22H2"
+      editionId             = "Enterprise"
+      esuAddonLicensed      = $false
+      qualificationCategory = "WINDOWS_10_CLIENT"
+    }
+    $noEsuRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10NoEsu -Win11Paths @($w11Ok) -ExpectedSha256 $msiHashA
+    Assert-True (-not $noEsuRes.rg09Qualified -and (($noEsuRes.errors -join " ") -like "*UNSUPPORTED_OR_UNLICENSED_CLIENT*")) "Win10 without active ESU must be rejected"
+
+    # 4. Mismatched MSI SHA-256 across Win10 and Win11 must fail closed
+    $w11DiffMsi = Join-Path $tmpDir "win11-diffmsi.json"
+    New-SynthReport -Path $w11DiffMsi -MsiSha $msiHashB -OsOverrides @{}
+    $diffRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10Ok -Win11Paths @($w11DiffMsi) -ExpectedSha256 $msiHashA
+    Assert-True (-not $diffRes.rg09Qualified -and (($diffRes.errors -join " ") -like "*CROSS_PLATFORM_MSI_MISMATCH*")) "Cross-platform MSI digest mismatch must be rejected"
+
+    # 5. allowPreClean=true and incomplete check count must fail closed
+    $badPre = Join-Path $tmpDir "win11-preclean.json"
+    New-SynthReport -Path $badPre -MsiSha $msiHashA -AllowPreClean $true -Checks ($fullChecks[0..20]) -OsOverrides @{}
+    $preRes = Invoke-Rg09CrossPlatformVerification -Win10Path $w10Ok -Win11Paths @($badPre) -ExpectedSha256 $msiHashA
+    Assert-True (-not $preRes.rg09Qualified -and (($preRes.errors -join " ") -like "*PRECLEAN_PROHIBITED*") -and (($preRes.errors -join " ") -like "*INCOMPLETE_CHECKS*")) "allowPreClean=true and 21/22 report must be rejected"
+  } finally {
+    if (Test-Path -LiteralPath $tmpDir) {
+      Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 # ── 5. Genuine Windows Runtime Tests (RawSecurityDescriptor + Real %ProgramFiles%) ──
 if ($isWinHost) {
   Assert-Case "windows_raw_security_descriptor_extracts_appcontainer_and_orphan_sids_without_translation" {
@@ -364,6 +533,16 @@ if ($isWinHost) {
     $q05Real = Test-InstallDirNonUserWritable -Path $env:ProgramFiles
     Assert-True ($q05Real.checkId -eq "Q05") "Expected Q05"
     Assert-True $q05Real.passed "Real ProgramFiles directory must pass Q05 via RawSecurityDescriptor: $($q05Real.detail)"
+  }
+
+  Assert-Case "windows_host_os_audit_metadata_collects_non_secret_edition_and_build" {
+    $osObj = Get-CimInstance -ClassName Win32_OperatingSystem
+    $meta = Get-HostOsAuditMetadata -OsCim $osObj
+    Assert-True (-not [string]::IsNullOrWhiteSpace($meta.Caption)) "Expected OS caption"
+    Assert-True (-not [string]::IsNullOrWhiteSpace($meta.BuildNumber)) "Expected OS build number"
+    Assert-True ($meta.ProductType -in @(1, 2, 3)) "Expected valid Win32 ProductType"
+    $jsonStr = $meta | ConvertTo-Json -Depth 4
+    Assert-True ($jsonStr -notmatch "PartialProductKey|ProductKeyID") "OS audit metadata must never include product key fields"
   }
 }
 
