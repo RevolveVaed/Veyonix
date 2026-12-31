@@ -151,6 +151,20 @@ if (-not (Test-Path $MsiPath)) { throw "Expected MSI output missing at $MsiPath"
 $MsiInfo = Get-Item $MsiPath
 if ($MsiInfo.Length -le 0) { throw "Generated MSI is empty: $MsiPath" }
 
+# DEF-T0M24-001: Fail-closed PE runtime import validation on the packaged MSI executable
+# BEFORE Authenticode signing or manifest creation. Ensures zero dynamic Visual C++
+# Redistributable dependencies (e.g. VCRUNTIME140.dll) can ever ship in a release MSI.
+$PeGateScript = Join-Path $RepoRoot "scripts\windows\release\Test-PeRuntimeImports.ps1"
+if (-not (Test-Path -LiteralPath $PeGateScript -PathType Leaf)) {
+  throw "PE_IMPORT_GATE_MISSING: Required validator not found at $PeGateScript"
+}
+$PeAuditPath = Join-Path $OutPath "pe-import-audit-$Version.json"
+Write-Host "=== 3b. Validating packaged MSI PE runtime import table (DEF-T0M24-001) ==="
+& $PeGateScript -MsiPath $MsiPath -OutputReportPath $PeAuditPath
+if ($LASTEXITCODE -ne 0) {
+  throw "PE_IMPORT_GATE_FAILED: Packaged MSI '$MsiPath' contains forbidden non-inbox runtime DLL imports (see $PeAuditPath)."
+}
+
 if ($RequireSigning) {
   Write-Host "=== 4. Production Authenticode-signing $MsiName ==="
   $PublisherThumbprint = Invoke-AuthenticodeSign -TargetFile $MsiPath -AllowSelfSignedTestCert $false
@@ -197,6 +211,7 @@ $BuildSummary = [ordered]@{
   authenticodeSigned   = [bool]$RequireSigning
   signingStatus        = $SigningStatus
   publisherThumbprint  = $PublisherThumbprint
+  peImportAuditPath    = $PeAuditPath
   unsignedManifestPath = $UnsignedManifestPath
   nextOfflineStep      = "veyonix-release-signer sign --manifest $UnsignedManifestPath --artifact $MsiPath --key-file <OFFLINE_KEY_FILE> --key-id <RELEASE_KEY_ID> --output release-manifest-$Version.signed.json"
 }
