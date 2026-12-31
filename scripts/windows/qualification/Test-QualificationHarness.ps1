@@ -553,6 +553,172 @@ Assert-Case "rg09_cross_platform_verifier_accepts_valid_pair_and_fails_closed_on
   }
 }
 
+Assert-Case "t0m26_mission_metadata_supports_default_supplied_both_paths_validation_and_verifier_compat" {
+  # 0. Static invariant: Invoke-VeyonixWindowsQualification.ps1 must contain zero hardcoded stale VEYONIX-T0M.21 mission IDs
+  $harnessSrc = Get-Content -LiteralPath $masterScript -Raw
+  Assert-True ($harnessSrc -notmatch 'mission\s*=\s*"VEYONIX-T0M\.21"') "Invoke-VeyonixWindowsQualification.ps1 must not hardcode stale mission VEYONIX-T0M.21"
+
+  # 1. Default mission ID when omitted
+  $defaultId = Get-VeyonixDefaultQualificationMissionId
+  Assert-True ($defaultId -eq "VEYONIX-WINDOWS-QUALIFICATION") "Expected default mission ID VEYONIX-WINDOWS-QUALIFICATION, got '$defaultId'"
+  $resolvedDefault = Resolve-QualificationMissionId
+  Assert-True ($resolvedDefault -eq $defaultId) "Omitting -MissionId must resolve to default '$defaultId', got '$resolvedDefault'"
+
+  # 2. Supplied mission ID is preserved verbatim
+  $suppliedId = "VEYONIX-T0M.26"
+  $resolvedSupplied = Resolve-QualificationMissionId -MissionId $suppliedId -WasExplicitlySpecified $true
+  Assert-True ($resolvedSupplied -eq $suppliedId) "Supplied mission ID must be preserved verbatim, got '$resolvedSupplied'"
+
+  # 3. Both report-generation paths (normal completion & safety-block) agree identically for default and supplied mission IDs
+  $synthOs = [pscustomobject]@{
+    Caption            = "Microsoft Windows 11 Enterprise Evaluation"
+    Version            = "10.0.26300"
+    BuildNumber        = "26300"
+    Ubr                = 9457
+    FullBuild          = "10.0.26300.9457"
+    DisplayVersion     = "26H2"
+    EditionId          = "EnterpriseEval"
+    ProductType        = 1
+    OsArchitecture     = "64-bit"
+    LicensingStatus    = "Licensed"
+    EsuAddonLicensed   = $false
+    SupportedClientSku = $true
+    SupportAssessment  = "Supported Windows 11 26H2+ client"
+  }
+  $all22 = @(foreach ($cid in (Get-VeyonixMandatoryCheckIds)) {
+    [pscustomobject][ordered]@{ checkId = $cid; label = "Check $cid"; status = "PASS"; passed = $true; detail = "PASS" }
+  })
+  $sum22 = Build-QualificationSummary -AllChecks $all22 -OsClassification "WINDOWS_11_CLIENT" -SupportedClientSku $true
+  $msiHex = "d" * 64
+
+  $normDefault = New-QualificationReport `
+    -AllowPreCleanFlag $false -PreExistingDetected $false -PreCleanPerformed $false -CleanupGuaranteed $true `
+    -OsMeta $synthOs -OsClassification "WINDOWS_11_CLIENT" `
+    -MsiFilename "veyonix-agent-0.1.0-x64.msi" -ProductVersion "0.1.0" -UpgradeCode (Get-VeyonixExpectedUpgradeCode) -MsiSha256 $msiHex `
+    -Summary $sum22 -Checks $all22
+  $blockDefault = New-SafetyBlockQualificationReport `
+    -OsMeta $synthOs -OsClassification "WINDOWS_11_CLIENT" `
+    -ExistingService $true -ExistingRegistry $null -ExistingBinary $false
+  Assert-True ($normDefault.mission -eq $defaultId -and $blockDefault.mission -eq $defaultId) "Both report paths must emit default mission '$defaultId' (norm=$($normDefault.mission), block=$($blockDefault.mission))"
+  Assert-True ($normDefault.schemaVersion -eq "1.3.0" -and $blockDefault.schemaVersion -eq "1.3.0") "Schema version 1.3.0 must remain unchanged"
+
+  $normSupplied = New-QualificationReport `
+    -MissionId $suppliedId -MissionIdSpecified $true `
+    -AllowPreCleanFlag $false -PreExistingDetected $false -PreCleanPerformed $false -CleanupGuaranteed $true `
+    -OsMeta $synthOs -OsClassification "WINDOWS_11_CLIENT" `
+    -MsiFilename "veyonix-agent-0.1.0-x64.msi" -ProductVersion "0.1.0" -UpgradeCode (Get-VeyonixExpectedUpgradeCode) -MsiSha256 $msiHex `
+    -Summary $sum22 -Checks $all22
+  $blockSupplied = New-SafetyBlockQualificationReport `
+    -MissionId $suppliedId -MissionIdSpecified $true `
+    -OsMeta $synthOs -OsClassification "WINDOWS_11_CLIENT" `
+    -ExistingService $true -ExistingRegistry $null -ExistingBinary $false
+  Assert-True ($normSupplied.mission -eq $suppliedId -and $blockSupplied.mission -eq $suppliedId) "Both report paths must emit supplied mission '$suppliedId' (norm=$($normSupplied.mission), block=$($blockSupplied.mission))"
+
+  # 4. Invalid mission IDs fail safely (unit helper AND real CLI child-process execution)
+  $invalidCases = @(
+    @{ Val = ""; Explicit = $true; Desc = "explicit_empty" },
+    @{ Val = "   "; Explicit = $true; Desc = "whitespace_only" },
+    @{ Val = "VEYONIX T0M26"; Explicit = $true; Desc = "contains_space" },
+    @{ Val = "VEYONIX-T0M.26`nINJECT"; Explicit = $true; Desc = "contains_newline" },
+    @{ Val = " VEYONIX-T0M.26"; Explicit = $true; Desc = "leading_space" },
+    @{ Val = "-VEYONIX-T0M.26"; Explicit = $true; Desc = "leading_dash" },
+    @{ Val = ".VEYONIX-T0M.26"; Explicit = $true; Desc = "leading_dot" },
+    @{ Val = "../escape"; Explicit = $true; Desc = "path_traversal" },
+    @{ Val = "A"; Explicit = $true; Desc = "too_short" },
+    @{ Val = ("M" * 65); Explicit = $true; Desc = "too_long_65" }
+  )
+  foreach ($bad in $invalidCases) {
+    $threw = $false
+    try {
+      [void](Resolve-QualificationMissionId -MissionId $bad.Val -WasExplicitlySpecified $bad.Explicit)
+    } catch {
+      $threw = ($_.Exception.Message -like "*INVALID_MISSION_ID*")
+    }
+    Assert-True $threw "Invalid mission ID case '$($bad.Desc)' must throw INVALID_MISSION_ID"
+  }
+
+  # Real child-process CLI rejection before host mutation (works identically on Linux pwsh 7 and Windows PS 5.1)
+  $tmpMetaDir = Join-Path ([System.IO.Path]::GetTempPath()) ("veyonix-t0m26-meta-test-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $tmpMetaDir | Out-Null
+  try {
+    $cliBadCharRun = Invoke-IsolatedChildPowerShellScript `
+      -ScriptPath $masterScript `
+      -ScriptArguments @("-MsiPath", "nonexistent.msi", "-MissionId", "../escape") `
+      -StderrLogPath (Join-Path $tmpMetaDir "bad-char-mission.stderr.log")
+    Assert-True ($cliBadCharRun.ExitCode -ne 0) "CLI invocation with disallowed -MissionId must exit non-zero (got $($cliBadCharRun.ExitCode))"
+    Assert-True (($cliBadCharRun.Stderr + $cliBadCharRun.Stdout) -like "*INVALID_MISSION_ID*") "CLI rejection for disallowed -MissionId must report INVALID_MISSION_ID (stderr=$($cliBadCharRun.Stderr) err=$($cliBadCharRun.InvokeError))"
+
+    # Also test space-containing and explicit empty -MissionId via ProcessStartInfo with exact quoting
+    $psBin = Get-CurrentPowerShellExecutable
+    foreach ($cliCase in @(
+      @{ Arg = '"bad mission id"'; Label = "space_mission_id" },
+      @{ Arg = '""'; Label = "empty_mission_id" }
+    )) {
+      $psi = [System.Diagnostics.ProcessStartInfo]::new()
+      $psi.FileName = $psBin
+      $psi.Arguments = "-NoProfile -NonInteractive -File `"$masterScript`" -MsiPath nonexistent.msi -MissionId $($cliCase.Arg)"
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.CreateNoWindow = $true
+      $proc = [System.Diagnostics.Process]::Start($psi)
+      try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $cOut = $outTask.GetAwaiter().GetResult()
+        $cErr = $errTask.GetAwaiter().GetResult()
+        $cCode = $proc.ExitCode
+      } finally {
+        $proc.Dispose()
+      }
+      Assert-True ($cCode -ne 0) "CLI invocation for $($cliCase.Label) must exit non-zero (got $cCode)"
+      Assert-True (($cErr + $cOut) -like "*INVALID_MISSION_ID*") "CLI rejection for $($cliCase.Label) must report INVALID_MISSION_ID (stderr=$cErr)"
+    }
+
+    # 5. Existing verifier behavior remains unchanged for both default and supplied mission IDs
+    $w10Os = [pscustomobject]@{
+      Caption            = "Microsoft Windows 10 Enterprise"
+      Version            = "10.0.19045"
+      BuildNumber        = "19045"
+      Ubr                = 6456
+      FullBuild          = "10.0.19045.6456"
+      DisplayVersion     = "22H2"
+      EditionId          = "Enterprise"
+      ProductType        = 1
+      OsArchitecture     = "64-bit"
+      LicensingStatus    = "Licensed"
+      EsuAddonLicensed   = $true
+      SupportedClientSku = $true
+      SupportAssessment  = "Supported Windows 10 22H2 with ESU"
+    }
+    $sumW10 = Build-QualificationSummary -AllChecks $all22 -OsClassification "WINDOWS_10_CLIENT" -SupportedClientSku $true
+    $w10Rep = New-QualificationReport `
+      -MissionId $suppliedId -MissionIdSpecified $true `
+      -AllowPreCleanFlag $false -PreExistingDetected $false -PreCleanPerformed $false -CleanupGuaranteed $true `
+      -OsMeta $w10Os -OsClassification "WINDOWS_10_CLIENT" `
+      -MsiFilename "veyonix-agent-0.1.0-x64.msi" -ProductVersion "0.1.0" -UpgradeCode (Get-VeyonixExpectedUpgradeCode) -MsiSha256 $msiHex `
+      -Summary $sumW10 -Checks $all22
+
+    $pW10 = Join-Path $tmpMetaDir "w10-t0m26.json"
+    $pW11Default = Join-Path $tmpMetaDir "w11-default.json"
+    $pW11Supplied = Join-Path $tmpMetaDir "w11-t0m26.json"
+    $w10Rep | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pW10 -Encoding UTF8
+    $normDefault | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pW11Default -Encoding UTF8
+    $normSupplied | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pW11Supplied -Encoding UTF8
+
+    $vDefault = Invoke-Rg09CrossPlatformVerification -Win10Path $pW10 -Win11Paths @($pW11Default) -ExpectedSha256 $msiHex
+    Assert-True ($vDefault.rg09Qualified -and $vDefault.errorCount -eq 0) "Verifier must accept report with default mission ID: $($vDefault.errors -join '; ')"
+
+    $vSupplied = Invoke-Rg09CrossPlatformVerification -Win10Path $pW10 -Win11Paths @($pW11Supplied) -ExpectedSha256 $msiHex
+    Assert-True ($vSupplied.rg09Qualified -and $vSupplied.errorCount -eq 0) "Verifier must accept report with supplied mission ID '$suppliedId': $($vSupplied.errors -join '; ')"
+  } finally {
+    if (Test-Path -LiteralPath $tmpMetaDir) {
+      Remove-Item -LiteralPath $tmpMetaDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 # ── 5. Genuine Windows Runtime Tests (RawSecurityDescriptor + Real %ProgramFiles%) ──
 if ($isWinHost) {
   Assert-Case "windows_raw_security_descriptor_extracts_appcontainer_and_orphan_sids_without_translation" {

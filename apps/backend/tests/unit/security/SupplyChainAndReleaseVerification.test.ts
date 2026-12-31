@@ -509,6 +509,14 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     expect(rg09VerifyScript).toContain('VeyonixQualificationCommon.psm1');
     expect(rg09VerifyScript).not.toContain('Invoke-VeyonixWindowsQualification.ps1" -LibraryOnly');
 
+    // T0M.26: Qualification harness must use validated -MissionId metadata (never hardcoded stale VEYONIX-T0M.21)
+    expect(commonModule).toContain('Resolve-QualificationMissionId');
+    expect(commonModule).toContain('VEYONIX-WINDOWS-QUALIFICATION');
+    expect(qualScript).toContain('$MissionId');
+    expect(qualScript).toContain('New-SafetyBlockQualificationReport');
+    expect(qualScript).toContain('New-QualificationReport');
+    expect(qualScript).not.toMatch(/mission\s*=\s*["']VEYONIX-T0M\.21["']/);
+
     // Primary RawSecurityDescriptor binary SID extraction + fail-closed unresolved/unsupported handling
     expect(daclScript).toContain('RawSecurityDescriptor');
     expect(daclScript).toContain('GetSecurityDescriptorBinaryForm');
@@ -588,7 +596,7 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       expect(parsed.ok).toBe(true);
       expect(parsed.failed).toBe(0);
       expect(parsed.passed).toBe(parsed.total);
-      expect(parsed.total).toBeGreaterThanOrEqual(17);
+      expect(parsed.total).toBeGreaterThanOrEqual(18);
 
       const peTestsOut = childProcess.execFileSync(
         'pwsh',
