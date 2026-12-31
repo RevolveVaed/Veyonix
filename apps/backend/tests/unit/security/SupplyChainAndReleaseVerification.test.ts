@@ -480,6 +480,34 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       path.join(REPO_ROOT, 'scripts/windows/qualification/Verify-ClientQualificationReports.ps1'),
       'utf8',
     );
+    const commonModule = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/qualification/VeyonixQualificationCommon.psm1'),
+      'utf8',
+    );
+    const cargoConfig = fs.readFileSync(
+      path.join(REPO_ROOT, 'apps/agent/.cargo/config.toml'),
+      'utf8',
+    );
+    const peGateScript = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts/windows/release/Test-PeRuntimeImports.ps1'),
+      'utf8',
+    );
+
+    // DEF-T0M24-001: Static MSVC CRT configuration and fail-closed PE import validator
+    expect(cargoConfig).toContain('[target.x86_64-pc-windows-msvc]');
+    expect(cargoConfig).toContain('+crt-static');
+    expect(peGateScript).toContain('vcruntime');
+    expect(peGateScript).not.toContain('2>&1');
+
+    // DEF-T0M24-002: Official Windows OS ApplicationID (55c92734-d682-4d71-983e-d6ec3f16059f), never transposed 98e3
+    expect(commonModule).toContain('55c92734-d682-4d71-983e-d6ec3f16059f');
+    expect(commonModule).not.toContain('55c92734-d682-4d71-98e3-d6ec3f16059f');
+    expect(commonModule).toContain('Resolve-WindowsOsLicensingStatus');
+    expect(commonModule).not.toContain('2>&1');
+
+    // DEF-T0M24-003: Verifier imports shared module rather than dot-sourcing Invoke-VeyonixWindowsQualification.ps1 -LibraryOnly
+    expect(rg09VerifyScript).toContain('VeyonixQualificationCommon.psm1');
+    expect(rg09VerifyScript).not.toContain('Invoke-VeyonixWindowsQualification.ps1" -LibraryOnly');
 
     // Primary RawSecurityDescriptor binary SID extraction + fail-closed unresolved/unsupported handling
     expect(daclScript).toContain('RawSecurityDescriptor');
@@ -517,15 +545,19 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
     // Execute PowerShell parser + helper/isolation/cleanup tests directly when pwsh is installed
     const pwshProbe = childProcess.spawnSync('pwsh', ['--version'], { encoding: 'utf8' });
     if (pwshProbe.status === 0) {
-      // Parse all 6 PowerShell scripts with PowerShell AST parser
+      // Parse all PowerShell scripts & modules with PowerShell AST parser
       const psFiles = [
         'apps/agent/installer/windows/build-and-sign-msi.ps1',
         'scripts/windows/release/Verify-AuthenticodeAndRelease.ps1',
+        'scripts/windows/release/Test-PeRuntimeImports.ps1',
+        'scripts/windows/release/Test-PeRuntimeImports.Tests.ps1',
+        'scripts/windows/qualification/VeyonixQualificationCommon.psm1',
         'scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1',
         'scripts/windows/qualification/Test-NtfsDacls.ps1',
         'scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1',
         'scripts/windows/qualification/Test-QualificationHarness.ps1',
         'scripts/windows/qualification/Verify-ClientQualificationReports.ps1',
+        'scripts/windows/qualification/Test-VerifierCli.ps1',
       ].map((p) => path.join(REPO_ROOT, p));
 
       for (const psFile of psFiles) {
@@ -556,7 +588,47 @@ describe('VEYONIX-T0M.10 — DEF-026 / DEF-028 / DEF-029 Tooling & Supply-Chain 
       expect(parsed.ok).toBe(true);
       expect(parsed.failed).toBe(0);
       expect(parsed.passed).toBe(parsed.total);
-      expect(parsed.total).toBeGreaterThanOrEqual(15);
+      expect(parsed.total).toBeGreaterThanOrEqual(17);
+
+      const peTestsOut = childProcess.execFileSync(
+        'pwsh',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-File',
+          path.join(REPO_ROOT, 'scripts/windows/release/Test-PeRuntimeImports.Tests.ps1'),
+        ],
+        { encoding: 'utf8' },
+      );
+      const peParsed = JSON.parse(peTestsOut) as {
+        ok: boolean;
+        total: number;
+        passed: number;
+        failed: number;
+      };
+      expect(peParsed.ok).toBe(true);
+      expect(peParsed.failed).toBe(0);
+      expect(peParsed.total).toBeGreaterThanOrEqual(4);
+
+      const cliTestsOut = childProcess.execFileSync(
+        'pwsh',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-File',
+          path.join(REPO_ROOT, 'scripts/windows/qualification/Test-VerifierCli.ps1'),
+        ],
+        { encoding: 'utf8' },
+      );
+      const cliParsed = JSON.parse(cliTestsOut) as {
+        ok: boolean;
+        total: number;
+        passed: number;
+        failed: number;
+      };
+      expect(cliParsed.ok).toBe(true);
+      expect(cliParsed.failed).toBe(0);
+      expect(cliParsed.total).toBeGreaterThanOrEqual(9);
     }
   });
 });

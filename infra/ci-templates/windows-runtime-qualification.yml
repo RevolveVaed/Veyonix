@@ -56,6 +56,20 @@ jobs:
           $ErrorActionPreference = "Stop"
           .\apps\agent\installer\windows\build-and-sign-msi.ps1 -Version "0.1.0" -BuildUnsigned
 
+      - name: Verify packaged MSI PE runtime imports & qualification regression suites (DEF-T0M24-001/002/003)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = (Resolve-Path "apps\agent\dist-windows\veyonix-agent-0.1.0-x64.msi").Path
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\release\Test-PeRuntimeImports.ps1 -MsiPath $msi -OutputReportPath "pe-import-audit-0.1.0.json"
+          if ($LASTEXITCODE -ne 0) { throw "PE import gate failed (exit=$LASTEXITCODE)" }
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\release\Test-PeRuntimeImports.Tests.ps1 -MsiPath $msi
+          if ($LASTEXITCODE -ne 0) { throw "PE import regression suite failed (exit=$LASTEXITCODE)" }
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\qualification\Test-QualificationHarness.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Qualification harness regression suite failed (exit=$LASTEXITCODE)" }
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\qualification\Test-VerifierCli.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Verifier CLI regression suite failed (exit=$LASTEXITCODE)" }
+
       - name: Run Veyonix Windows Qualification Harness (Q01-Q22 on Windows Server via installed binary)
         shell: pwsh
         run: |
@@ -74,4 +88,5 @@ jobs:
           path: |
             windows-server-qualification-report.json
             windows-server-qualification-logs/*.log
+            pe-import-audit-0.1.0.json
           retention-days: 14

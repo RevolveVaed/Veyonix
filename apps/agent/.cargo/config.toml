@@ -1,0 +1,13 @@
+# Veyonix Endpoint Agent — Target-Specific Cargo Configuration
+#
+# DEF-T0M24-001: Statically link the Microsoft Visual C++ C Runtime (CRT) on
+# `x86_64-pc-windows-msvc` so packaged release binaries (`veyonix-agent.exe`
+# and `veyonix-release-signer.exe`) never dynamically import `VCRUNTIME140.dll`
+# or other Visual C++ Redistributable DLLs absent from clean Windows 10/11
+# client installations.
+#
+# Verified against clean Windows 11 Enterprise 26H2 (10.0.26300.9457), where
+# missing `C:\Windows\System32\vcruntime140.dll` otherwise caused loader error
+# 0xC0000135 (STATUS_DLL_NOT_FOUND) and MSI Error 1920 / exit code 1603.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

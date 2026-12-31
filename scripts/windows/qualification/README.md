@@ -5,7 +5,8 @@ Reusable elevated PowerShell qualification suite for Veyonix Endpoint Agent (**D
 ## Standalone Clean-VM Guarantee (T0M11-REV-003)
 
 - **ZERO Rust toolchain, Cargo, Git, or repository source checkout required** on the Windows 10/11 qualification VM.
-- Copy only `scripts/windows/qualification/` and the target `.msi` artifact onto a clean Windows 10/11 VM.
+- Copy the full `scripts/windows/qualification/` directory (including `VeyonixQualificationCommon.psm1`) and the target `.msi` artifact onto a clean Windows 10/11 VM.
+- Packaged Windows release MSIs statically link the MSVC CRT (`+crt-static`) and are gated by `scripts/windows/release/Test-PeRuntimeImports.ps1` so clean Windows 10/11 clients never require Visual C++ Redistributable (`VCRUNTIME140.dll`).
 - All checks (`Q01`–`Q22`) execute directly against the installed `C:\Program Files\Veyonix\Agent\veyonix-agent.exe` binary and its DPAPI+AES-GCM storage.
 - Ephemeral non-RFC8032 Ed25519 fixtures are generated in memory via `veyonix-agent.exe qualify-ephemeral-fixture --confirm-isolated-qualification`; **zero private keys are written to disk or reports**, and production `allow_test_keys = false` remains strictly enforced.
 
