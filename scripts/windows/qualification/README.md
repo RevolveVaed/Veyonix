@@ -38,6 +38,7 @@ After running `Invoke-VeyonixWindowsQualification.ps1` (schema `1.3.0`) on clean
 # Default safe command (blocks automatically if VeyonixAgent is already installed)
 .\scripts\windows\qualification\Invoke-VeyonixWindowsQualification.ps1 `
   -MsiPath .\veyonix-agent-0.1.0-x64.msi `
+  -MissionId "VEYONIX-WINDOWS-QUALIFICATION" `
   -OutputReportPath .\win11-26h2-qualification-report.json `
   -LogDir .\win11-26h2-logs
 

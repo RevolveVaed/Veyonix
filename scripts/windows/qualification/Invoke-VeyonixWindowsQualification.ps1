@@ -54,6 +54,10 @@ param(
   [string]$LogDir = ".\qualification-logs",
 
   [Parameter(Mandatory = $false)]
+  [AllowEmptyString()]
+  [string]$MissionId = "",
+
+  [Parameter(Mandatory = $false)]
   [switch]$LibraryOnly
 )
 
@@ -362,6 +366,189 @@ function Build-QualificationSummary([object[]]$AllChecks, [string]$OsClassificat
   }
 }
 
+function New-SafetyBlockQualificationReport {
+  param(
+    [Parameter(Mandatory = $false)]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$MissionId = "",
+
+    [Parameter(Mandatory = $false)]
+    [bool]$MissionIdSpecified = $false,
+
+    [Parameter(Mandatory = $true)]
+    [object]$OsMeta,
+
+    [Parameter(Mandatory = $true)]
+    [string]$OsClassification,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$ExistingService,
+
+    [Parameter(Mandatory = $false)]
+    [object]$ExistingRegistry = $null,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$ExistingBinary,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ExecutedAtUtc = ""
+  )
+
+  $resolvedMission = Resolve-QualificationMissionId -MissionId $MissionId -WasExplicitlySpecified $MissionIdSpecified
+  $timestamp = if ([string]::IsNullOrWhiteSpace($ExecutedAtUtc)) { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { $ExecutedAtUtc }
+
+  return [ordered]@{
+    schemaVersion         = "1.3.0"
+    mission               = $resolvedMission
+    executedAtUtc         = $timestamp
+    releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
+    safetyControls        = [ordered]@{
+      allowPreClean       = $false
+      preExistingDetected = $true
+      preCleanPerformed   = $false
+      existingService     = $ExistingService
+      existingRegistry    = $ExistingRegistry
+      existingBinary      = $ExistingBinary
+    }
+    osEnvironment         = [ordered]@{
+      caption                          = $OsMeta.Caption
+      version                          = $OsMeta.Version
+      buildNumber                      = $OsMeta.BuildNumber
+      ubr                              = $OsMeta.Ubr
+      fullBuild                        = $OsMeta.FullBuild
+      displayVersion                   = $OsMeta.DisplayVersion
+      editionId                        = $OsMeta.EditionId
+      productType                      = $OsMeta.ProductType
+      osArchitecture                   = $OsMeta.OsArchitecture
+      licensingStatus                  = $OsMeta.LicensingStatus
+      esuAddonLicensed                 = $OsMeta.EsuAddonLicensed
+      supportedClientSku               = $OsMeta.SupportedClientSku
+      supportAssessment                = $OsMeta.SupportAssessment
+      qualificationCategory            = $OsClassification
+      satisfiesWindows10Or11ClientGate = $false
+    }
+    summary               = [ordered]@{
+      totalChecks   = 0
+      passedChecks  = 0
+      failedChecks  = 0
+      skippedChecks = 0
+      blockedChecks = 0
+      verdict       = "BLOCKED_EXISTING_INSTALLATION"
+      detail        = "SAFETY_BLOCK: Existing Veyonix Agent installation detected. Re-run with explicit -AllowPreClean ONLY on a disposable qualification machine."
+    }
+  }
+}
+
+function New-QualificationReport {
+  param(
+    [Parameter(Mandatory = $false)]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$MissionId = "",
+
+    [Parameter(Mandatory = $false)]
+    [bool]$MissionIdSpecified = $false,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$AllowPreCleanFlag,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$PreExistingDetected,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$PreCleanPerformed,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$CleanupGuaranteed,
+
+    [Parameter(Mandatory = $false)]
+    [object]$BodyError = $null,
+
+    [Parameter(Mandatory = $false)]
+    [object]$CleanupError = $null,
+
+    [Parameter(Mandatory = $true)]
+    [object]$OsMeta,
+
+    [Parameter(Mandatory = $true)]
+    [string]$OsClassification,
+
+    [Parameter(Mandatory = $true)]
+    [string]$MsiFilename,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ProductVersion,
+
+    [Parameter(Mandatory = $true)]
+    [string]$UpgradeCode,
+
+    [Parameter(Mandatory = $true)]
+    [string]$MsiSha256,
+
+    [Parameter(Mandatory = $true)]
+    [object]$Summary,
+
+    [Parameter(Mandatory = $true)]
+    [object[]]$Checks,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ExecutedAtUtc = ""
+  )
+
+  $resolvedMission = Resolve-QualificationMissionId -MissionId $MissionId -WasExplicitlySpecified $MissionIdSpecified
+  $timestamp = if ([string]::IsNullOrWhiteSpace($ExecutedAtUtc)) { (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") } else { $ExecutedAtUtc }
+
+  return [ordered]@{
+    schemaVersion         = "1.3.0"
+    mission               = $resolvedMission
+    executedAtUtc         = $timestamp
+    releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
+    safetyControls        = [ordered]@{
+      allowPreClean       = $AllowPreCleanFlag
+      preExistingDetected = $PreExistingDetected
+      preCleanPerformed   = $PreCleanPerformed
+      cleanupGuaranteed   = $CleanupGuaranteed
+      bodyError           = $BodyError
+      cleanupError        = $CleanupError
+    }
+    osEnvironment         = [ordered]@{
+      caption                          = $OsMeta.Caption
+      version                          = $OsMeta.Version
+      buildNumber                      = $OsMeta.BuildNumber
+      ubr                              = $OsMeta.Ubr
+      fullBuild                        = $OsMeta.FullBuild
+      displayVersion                   = $OsMeta.DisplayVersion
+      editionId                        = $OsMeta.EditionId
+      productType                      = $OsMeta.ProductType
+      osArchitecture                   = $OsMeta.OsArchitecture
+      licensingStatus                  = $OsMeta.LicensingStatus
+      esuAddonLicensed                 = $OsMeta.EsuAddonLicensed
+      supportedClientSku               = $OsMeta.SupportedClientSku
+      supportAssessment                = $OsMeta.SupportAssessment
+      qualificationCategory            = $OsClassification
+      satisfiesWindows10Or11ClientGate = ([bool]$Summary.allMandatoryExecutedAndPassed -and [bool]$OsMeta.SupportedClientSku -and ($OsClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT")))
+    }
+    msiArtifact           = [ordered]@{
+      filename       = $MsiFilename
+      productVersion = $ProductVersion
+      upgradeCode    = $UpgradeCode
+      sha256         = $MsiSha256
+    }
+    summary               = [ordered]@{
+      totalChecks           = $Summary.totalChecks
+      passedChecks          = $Summary.passedChecks
+      failedChecks          = $Summary.failedChecks
+      skippedChecks         = $Summary.skippedChecks
+      blockedChecks         = $Summary.blockedChecks
+      missingMandatoryCount = $Summary.missingMandatoryCount
+      duplicateCheckCount   = $Summary.duplicateCheckCount
+      verdict               = $Summary.verdict
+    }
+    checks                = @($Checks)
+  }
+}
+
 function Invoke-QualificationLifecycleWithGuaranteedCleanup(
   [scriptblock]$ExecuteInstall,
   [scriptblock]$ExecuteBody,
@@ -457,6 +644,9 @@ function Read-MsiLogText([string]$LogFile) {
 }
 
 if (-not $LibraryOnly) {
+  $missionIdSpecified = $PSBoundParameters.ContainsKey("MissionId")
+  $ResolvedMissionId = Resolve-QualificationMissionId -MissionId $MissionId -WasExplicitlySpecified $missionIdSpecified
+
   if ([string]::IsNullOrWhiteSpace($MsiPath)) {
     throw "PARAMETER_REQUIRED: -MsiPath is required when running Invoke-VeyonixWindowsQualification.ps1."
   }
@@ -492,46 +682,14 @@ if (-not $LibraryOnly) {
   $preCleanPerformed = $false
 
   if ($preExistingDetected -and -not $AllowPreClean) {
-    $blockReport = [ordered]@{
-      schemaVersion         = "1.3.0"
-      mission               = "VEYONIX-T0M.21"
-      executedAtUtc         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-      releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
-      safetyControls        = [ordered]@{
-        allowPreClean       = $false
-        preExistingDetected = $true
-        preCleanPerformed   = $false
-        existingService     = ($null -ne $existingSvc)
-        existingRegistry    = $existingReg
-        existingBinary      = $existingBin
-      }
-      osEnvironment         = [ordered]@{
-        caption                          = $osMeta.Caption
-        version                          = $osMeta.Version
-        buildNumber                      = $osMeta.BuildNumber
-        ubr                              = $osMeta.Ubr
-        fullBuild                        = $osMeta.FullBuild
-        displayVersion                   = $osMeta.DisplayVersion
-        editionId                        = $osMeta.EditionId
-        productType                      = $osMeta.ProductType
-        osArchitecture                   = $osMeta.OsArchitecture
-        licensingStatus                  = $osMeta.LicensingStatus
-        esuAddonLicensed                 = $osMeta.EsuAddonLicensed
-        supportedClientSku               = $osMeta.SupportedClientSku
-        supportAssessment                = $osMeta.SupportAssessment
-        qualificationCategory            = $osClassification
-        satisfiesWindows10Or11ClientGate = $false
-      }
-      summary               = [ordered]@{
-        totalChecks   = 0
-        passedChecks  = 0
-        failedChecks  = 0
-        skippedChecks = 0
-        blockedChecks = 0
-        verdict       = "BLOCKED_EXISTING_INSTALLATION"
-        detail        = "SAFETY_BLOCK: Existing Veyonix Agent installation detected. Re-run with explicit -AllowPreClean ONLY on a disposable qualification machine."
-      }
-    }
+    $blockReport = New-SafetyBlockQualificationReport `
+      -MissionId $ResolvedMissionId `
+      -MissionIdSpecified $true `
+      -OsMeta $osMeta `
+      -OsClassification $osClassification `
+      -ExistingService ($null -ne $existingSvc) `
+      -ExistingRegistry $existingReg `
+      -ExistingBinary $existingBin
     $blockReport | ConvertTo-Json -Depth 8 | Set-Content -Path $OutputReportPath -Encoding UTF8
     throw "SAFETY_BLOCK: Existing Veyonix Agent installation detected (Service=$($null -ne $existingSvc), Registry=$($null -ne $existingReg), Binary=$existingBin). Pass -AllowPreClean ONLY on disposable qualification VMs."
   }
@@ -758,54 +916,23 @@ if (-not $LibraryOnly) {
   $checksArray = @($orderedChecks.ToArray())
   $summary = Build-QualificationSummary -AllChecks $checksArray -OsClassification $osClassification -SupportedClientSku $osMeta.SupportedClientSku
 
-  $report = [ordered]@{
-    schemaVersion         = "1.3.0"
-    mission               = "VEYONIX-T0M.21"
-    executedAtUtc         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    releaseClassification = "NOT FOR PRODUCTION DEPLOYMENT"
-    safetyControls        = [ordered]@{
-      allowPreClean       = [bool]$AllowPreClean
-      preExistingDetected = $preExistingDetected
-      preCleanPerformed   = $preCleanPerformed
-      cleanupGuaranteed   = [bool]$script:CleanupRan
-      bodyError           = $lifecycleState.BodyError
-      cleanupError        = $lifecycleState.CleanupError
-    }
-    osEnvironment         = [ordered]@{
-      caption                          = $osMeta.Caption
-      version                          = $osMeta.Version
-      buildNumber                      = $osMeta.BuildNumber
-      ubr                              = $osMeta.Ubr
-      fullBuild                        = $osMeta.FullBuild
-      displayVersion                   = $osMeta.DisplayVersion
-      editionId                        = $osMeta.EditionId
-      productType                      = $osMeta.ProductType
-      osArchitecture                   = $osMeta.OsArchitecture
-      licensingStatus                  = $osMeta.LicensingStatus
-      esuAddonLicensed                 = $osMeta.EsuAddonLicensed
-      supportedClientSku               = $osMeta.SupportedClientSku
-      supportAssessment                = $osMeta.SupportAssessment
-      qualificationCategory            = $osClassification
-      satisfiesWindows10Or11ClientGate = ($summary.allMandatoryExecutedAndPassed -and $osMeta.SupportedClientSku -and ($osClassification -in @("WINDOWS_10_CLIENT", "WINDOWS_11_CLIENT")))
-    }
-    msiArtifact           = [ordered]@{
-      filename       = [System.IO.Path]::GetFileName($ResolvedMsi)
-      productVersion = $targetMsiVersion
-      upgradeCode    = $ExpectedUpgradeCode
-      sha256         = $MsiSha256
-    }
-    summary               = [ordered]@{
-      totalChecks           = $summary.totalChecks
-      passedChecks          = $summary.passedChecks
-      failedChecks          = $summary.failedChecks
-      skippedChecks         = $summary.skippedChecks
-      blockedChecks         = $summary.blockedChecks
-      missingMandatoryCount = $summary.missingMandatoryCount
-      duplicateCheckCount   = $summary.duplicateCheckCount
-      verdict               = $summary.verdict
-    }
-    checks                = $checksArray
-  }
+  $report = New-QualificationReport `
+    -MissionId $ResolvedMissionId `
+    -MissionIdSpecified $true `
+    -AllowPreCleanFlag ([bool]$AllowPreClean) `
+    -PreExistingDetected $preExistingDetected `
+    -PreCleanPerformed $preCleanPerformed `
+    -CleanupGuaranteed ([bool]$script:CleanupRan) `
+    -BodyError $lifecycleState.BodyError `
+    -CleanupError $lifecycleState.CleanupError `
+    -OsMeta $osMeta `
+    -OsClassification $osClassification `
+    -MsiFilename ([System.IO.Path]::GetFileName($ResolvedMsi)) `
+    -ProductVersion $targetMsiVersion `
+    -UpgradeCode $ExpectedUpgradeCode `
+    -MsiSha256 $MsiSha256 `
+    -Summary $summary `
+    -Checks $checksArray
 
   $report | ConvertTo-Json -Depth 8 | Set-Content -Path $OutputReportPath -Encoding UTF8
   Write-Host "Qualification report written to: $OutputReportPath (passed=$($summary.passedChecks) failed=$($summary.failedChecks) skipped=$($summary.skippedChecks) blocked=$($summary.blockedChecks) category=$osClassification)"

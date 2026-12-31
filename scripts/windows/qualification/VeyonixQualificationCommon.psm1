@@ -13,6 +13,7 @@ Set-StrictMode -Version Latest
 
 $Script:VeyonixWindowsOsApplicationId = "55c92734-d682-4d71-983e-d6ec3f16059f"
 $Script:VeyonixExpectedUpgradeCode = "{9A6D4E2B-7F18-4C3B-B091-8D2E5E4F1201}"
+$Script:VeyonixDefaultQualificationMissionId = "VEYONIX-WINDOWS-QUALIFICATION"
 $Script:VeyonixMandatoryCheckIds = @(
   "Q01","Q02","Q03","Q04","Q05","Q06","Q07","Q08","Q09","Q10","Q11",
   "Q12","Q13","Q14","Q15","Q16","Q17","Q18","Q19","Q20","Q21","Q22"
@@ -24,6 +25,59 @@ function Get-VeyonixWindowsOsApplicationId {
 
 function Get-VeyonixExpectedUpgradeCode {
   return $Script:VeyonixExpectedUpgradeCode
+}
+
+function Get-VeyonixDefaultQualificationMissionId {
+  return $Script:VeyonixDefaultQualificationMissionId
+}
+
+function Resolve-QualificationMissionId {
+  <#
+  .SYNOPSIS
+    Validates and resolves the qualification mission identifier written to generated reports.
+
+  .DESCRIPTION
+    - When omitted (`-WasExplicitlySpecified $false` and empty value), returns the generic
+      default `"VEYONIX-WINDOWS-QUALIFICATION"`.
+    - When explicitly supplied, rejects null, empty, whitespace-only, out-of-range, or
+      disallowed characters fail-closed (`INVALID_MISSION_ID`).
+  #>
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory = $false)]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$MissionId = "",
+
+    [Parameter(Mandatory = $false)]
+    [bool]$WasExplicitlySpecified = $false
+  )
+
+  if (-not $WasExplicitlySpecified -and [string]::IsNullOrEmpty($MissionId)) {
+    return $Script:VeyonixDefaultQualificationMissionId
+  }
+
+  if ($null -eq $MissionId -or [string]::IsNullOrWhiteSpace($MissionId)) {
+    throw "INVALID_MISSION_ID: -MissionId must be a non-empty identifier (got null, empty, or whitespace)."
+  }
+
+  # Reject control characters (including CR/LF/TAB) before trimming so newline-padded inputs never slip through
+  if ($MissionId -match '[\x00-\x1F\x7F]') {
+    throw "INVALID_MISSION_ID: -MissionId must not contain control or newline characters."
+  }
+
+  $trimmed = $MissionId.Trim()
+  if ($trimmed -ne $MissionId) {
+    throw "INVALID_MISSION_ID: -MissionId must not contain leading or trailing whitespace."
+  }
+  if ($trimmed.Length -lt 2 -or $trimmed.Length -gt 64) {
+    throw "INVALID_MISSION_ID: -MissionId length must be between 2 and 64 characters (got $($trimmed.Length))."
+  }
+  if ($trimmed -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$') {
+    throw "INVALID_MISSION_ID: -MissionId '$trimmed' contains disallowed characters (expected ^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$)."
+  }
+
+  return $trimmed
 }
 
 function Get-VeyonixMandatoryCheckIds {
@@ -453,6 +507,8 @@ function Get-HostOsAuditMetadata {
 Export-ModuleMember -Function @(
   "Get-VeyonixWindowsOsApplicationId",
   "Get-VeyonixExpectedUpgradeCode",
+  "Get-VeyonixDefaultQualificationMissionId",
+  "Resolve-QualificationMissionId",
   "Get-VeyonixMandatoryCheckIds",
   "Convert-LicenseStatusCodeToName",
   "Resolve-WindowsOsLicensingStatus",
