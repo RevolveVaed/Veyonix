@@ -349,6 +349,77 @@ Assert-Case "rg09_client_support_assessment_enforces_dec2026_win10_esu_and_win11
   Assert-True ($unsupSum.verdict -eq "CLIENT_OS_UNSUPPORTED_OR_UNLICENSED") "Unsupported client SKU must not receive CLIENT_RUNTIME_QUALIFIED"
 }
 
+# ── 4c. DEF-T0M24-002 SoftwareLicensingProduct Resolution Regression Tests ───
+Assert-Case "def_t0m24_002_windows_os_application_id_matches_official_microsoft_guid" {
+  Assert-True ((Get-VeyonixWindowsOsApplicationId) -eq "55c92734-d682-4d71-983e-d6ec3f16059f") "Expected official Microsoft Windows OS ApplicationID (983e, not typo 98e3)"
+}
+
+Assert-Case "def_t0m24_002_licensing_resolution_covers_all_8_mandatory_cases" {
+  $winAppId = Get-VeyonixWindowsOsApplicationId
+  $officeAppId = "0ff1ce15-a989-479d-af46-f275c6370663"
+
+  # 1. Valid Enterprise Evaluation licence
+  $evalRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), EnterpriseEval edition"; LicenseStatus = 1; HasPartialProductKey = $true }
+  )
+  Assert-True ($evalRes.LicensingStatus -eq "Licensed" -and (-not $evalRes.EsuAddonLicensed)) "Case 1 failed: valid EnterpriseEval must resolve to Licensed, got '$($evalRes.LicensingStatus)'"
+
+  # 2. Valid commercial Windows licence
+  $commRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Enterprise edition"; LicenseStatus = 1; HasPartialProductKey = $true }
+  )
+  Assert-True ($commRes.LicensingStatus -eq "Licensed") "Case 2 failed: valid commercial Windows must resolve to Licensed"
+
+  # 3. Non-licensed Windows entry (Notification & Unlicensed)
+  $notifRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Professional edition"; LicenseStatus = 5; HasPartialProductKey = $true }
+  )
+  Assert-True ($notifRes.LicensingStatus -eq "Notification") "Case 3a failed: Notification status expected, got '$($notifRes.LicensingStatus)'"
+  $unlicKeyedRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Professional edition"; LicenseStatus = 0; HasPartialProductKey = $true }
+  )
+  Assert-True ($unlicKeyedRes.LicensingStatus -eq "Unlicensed") "Case 3b failed: Unlicensed status expected, got '$($unlicKeyedRes.LicensingStatus)'"
+
+  # 4. Empty CIM result
+  $emptyRes = Resolve-WindowsOsLicensingStatus -Records @()
+  Assert-True ($emptyRes.LicensingStatus -eq "Unknown" -and (-not $emptyRes.EsuAddonLicensed)) "Case 4 failed: empty CIM result must return Unknown"
+
+  # 5. Null PartialProductKey (even if LicenseStatus=1, must NEVER claim Licensed)
+  $nullKeyRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Enterprise edition"; LicenseStatus = 1; PartialProductKey = $null }
+  )
+  Assert-True ($nullKeyRes.LicensingStatus -eq "Unlicensed") "Case 5 failed: null PartialProductKey must never resolve to Licensed, got '$($nullKeyRes.LicensingStatus)'"
+
+  # 6. Multiple returned entries (unkeyed templates + Office SKU + keyed EnterpriseEval + licensed ESU add-on)
+  $multiRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $officeAppId; Name = "Office 21, ProPlus"; LicenseStatus = 1; HasPartialProductKey = $true },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Professional edition"; LicenseStatus = 0; HasPartialProductKey = $false },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Enterprise edition"; LicenseStatus = 0; HasPartialProductKey = $false },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), EnterpriseEval edition"; LicenseStatus = 1; HasPartialProductKey = $true },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Client-ESU-Year2 add-on for Extended Security Updates"; LicenseStatus = 1; HasPartialProductKey = $true }
+  )
+  Assert-True ($multiRes.LicensingStatus -eq "Licensed" -and $multiRes.EsuAddonLicensed) "Case 6 failed: multi-entry active SKU + ESU must resolve cleanly"
+
+  # 7. CIM failure (must fail closed, never convert into Licensed)
+  $failRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Enterprise edition"; LicenseStatus = 1; HasPartialProductKey = $true }
+  ) -QueryFailed $true
+  Assert-True ($failRes.LicensingStatus -eq "QueryFailed" -and (-not $failRes.EsuAddonLicensed)) "Case 7 failed: CIM query exception must fail closed as QueryFailed"
+
+  # 8. Ambiguous Windows product identity (conflicting keyed statuses AND unrecognized/blank product name)
+  $conflictRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Enterprise edition"; LicenseStatus = 1; HasPartialProductKey = $true },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Windows(R), Professional edition"; LicenseStatus = 5; HasPartialProductKey = $true }
+  )
+  Assert-True ($conflictRes.LicensingStatus -eq "Ambiguous") "Case 8a failed: conflicting keyed statuses must fail closed as Ambiguous, got '$($conflictRes.LicensingStatus)'"
+
+  $ambigNameRes = Resolve-WindowsOsLicensingStatus -Records @(
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = "Unrecognized Generic SKU"; LicenseStatus = 1; HasPartialProductKey = $true },
+    [pscustomobject]@{ ApplicationID = $winAppId; Name = ""; LicenseStatus = 1; HasPartialProductKey = $true }
+  )
+  Assert-True ($ambigNameRes.LicensingStatus -eq "Ambiguous") "Case 8b failed: unrecognized/blank product identity must fail closed as Ambiguous, got '$($ambigNameRes.LicensingStatus)'"
+}
+
 Assert-Case "rg09_cross_platform_verifier_accepts_valid_pair_and_fails_closed_on_violations" {
   $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("veyonix-rg09-verify-test-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null

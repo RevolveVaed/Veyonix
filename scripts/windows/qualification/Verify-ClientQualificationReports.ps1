@@ -41,9 +41,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "Invoke-VeyonixWindowsQualification.ps1") -LibraryOnly
+# DEF-T0M24-003: Import shared helpers via an isolated script module instead of
+# dot-sourcing `Invoke-VeyonixWindowsQualification.ps1 -LibraryOnly`, which
+# previously overwrote the caller's `$LibraryOnly` parameter and caused standalone
+# CLI invocations to silently exit 0 without running verification.
+Import-Module (Join-Path $PSScriptRoot "VeyonixQualificationCommon.psm1") -Force -DisableNameChecking
 
-$Script:Rg09ExpectedUpgradeCode = "{9A6D4E2B-7F18-4C3B-B091-8D2E5E4F1201}"
+$Script:Rg09ExpectedSchemaVersion = "1.3.0"
+$Script:Rg09ExpectedUpgradeCode = Get-VeyonixExpectedUpgradeCode
+$Script:Rg09MandatoryCheckIds = Get-VeyonixMandatoryCheckIds
 $Script:Rg09SecretPatterns = @(
   ("BEGIN " + "PRIVATE KEY"),
   "privateKey",
@@ -114,6 +120,11 @@ function Test-SingleClientQualificationReport(
   if ($null -eq $obj -or $obj.PSObject.Properties.Match("osEnvironment").Count -eq 0 -or $obj.PSObject.Properties.Match("summary").Count -eq 0 -or $obj.PSObject.Properties.Match("checks").Count -eq 0 -or $obj.PSObject.Properties.Match("safetyControls").Count -eq 0 -or $obj.PSObject.Properties.Match("msiArtifact").Count -eq 0) {
     $errors.Add("SCHEMA_INCOMPLETE: Report '$ReportPath' is missing required top-level sections.") | Out-Null
     return [pscustomobject][ordered]@{ Passed = $false; Errors = @($errors.ToArray()); Metadata = [pscustomobject]$meta }
+  }
+
+  $schemaVer = if ($obj.PSObject.Properties.Match("schemaVersion").Count -gt 0) { [string]$obj.schemaVersion } else { "" }
+  if ($schemaVer -ne $Script:Rg09ExpectedSchemaVersion) {
+    $errors.Add("SCHEMA_VERSION_MISMATCH: Expected schemaVersion='$($Script:Rg09ExpectedSchemaVersion)', got '$schemaVer'.") | Out-Null
   }
 
   $os = $obj.osEnvironment
@@ -197,7 +208,7 @@ function Test-SingleClientQualificationReport(
       $failedIds.Add("$cid($($c.status))") | Out-Null
     }
   }
-  $missingIds = @($Script:AllMandatoryCheckIds | Where-Object { -not $seen.ContainsKey($_) })
+  $missingIds = @($Script:Rg09MandatoryCheckIds | Where-Object { -not $seen.ContainsKey($_) })
   if ($checksArr.Count -ne 22 -or $missingIds.Count -gt 0 -or $dupIds.Count -gt 0) {
     $errors.Add("INCOMPLETE_CHECKS: count=$($checksArr.Count), missing=[$($missingIds -join ',')], duplicates=[$($dupIds -join ',')].") | Out-Null
   }
@@ -239,7 +250,18 @@ function Invoke-Rg09CrossPlatformVerification(
     [void]$msiHashes.Add($w10Res.Metadata.msiSha256)
   }
 
+  $seenReportKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  if (-not [string]::IsNullOrWhiteSpace($Win10Path) -and (Test-Path -LiteralPath $Win10Path -PathType Leaf)) {
+    [void]$seenReportKeys.Add((Resolve-Path -LiteralPath $Win10Path).Path)
+  }
+
   foreach ($p in $w11List) {
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+      $resolvedW11 = (Resolve-Path -LiteralPath $p).Path
+      if (-not $seenReportKeys.Add($resolvedW11)) {
+        $allErrors.Add("[Win11:$p] DUPLICATE_ENVIRONMENT_REPORT: Report path '$resolvedW11' was supplied more than once.") | Out-Null
+      }
+    }
     $w11Res = Test-SingleClientQualificationReport -ReportPath $p -ExpectedPlatform "WINDOWS_11_CLIENT" -AllowAvdCloudEsu $false
     $matrix.Add($w11Res.Metadata) | Out-Null
     foreach ($e in $w11Res.Errors) { $allErrors.Add("[Win11:$p] $e") | Out-Null }
@@ -273,13 +295,26 @@ function Invoke-Rg09CrossPlatformVerification(
 }
 
 if (-not $LibraryOnly) {
-  $result = Invoke-Rg09CrossPlatformVerification `
-    -Win10Path $Win10ReportPath `
-    -Win11Paths $Win11ReportPaths `
-    -ExpectedSha256 $ExpectedMsiSha256 `
-    -EsuMode $Win10EsuEvidenceMode
-  $result | ConvertTo-Json -Depth 8
-  if (-not $result.rg09Qualified) {
+  try {
+    $result = Invoke-Rg09CrossPlatformVerification `
+      -Win10Path $Win10ReportPath `
+      -Win11Paths $Win11ReportPaths `
+      -ExpectedSha256 $ExpectedMsiSha256 `
+      -EsuMode $Win10EsuEvidenceMode
+    $result | ConvertTo-Json -Depth 8
+    if (-not $result.rg09Qualified) {
+      exit 1
+    }
+    exit 0
+  } catch {
+    [ordered]@{
+      schemaVersion = "1.0.0"
+      mission       = "VEYONIX-T0M.21"
+      rg09Qualified = $false
+      verdict       = "RG09_VERIFIER_ERROR_FAIL_CLOSED"
+      errorCount    = 1
+      errors        = @("UNHANDLED_EXCEPTION: $($_.Exception.Message)")
+    } | ConvertTo-Json -Depth 4
     exit 1
   }
 }
