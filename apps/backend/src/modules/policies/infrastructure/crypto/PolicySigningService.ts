@@ -1,12 +1,15 @@
 /**
- * Isolated Backend Policy Signing Service (VEYONIX-T0M.8)
+ * Isolated Backend Policy Signing Service (VEYONIX-T0M.8 / T0M.31)
  *
  * Security invariants:
- * - Private signing keys live ONLY inside this isolated service and are NEVER exposed
+ * - Delegates all Ed25519 signing operations asynchronously to an injected
+ *   `Ed25519SigningProvider` (`LocalEnvEd25519Provider`, `ExternalKmsEd25519Provider`,
+ *   or `UnconfiguredEd25519Provider`).
+ * - Private signing keys NEVER escape the provider boundary and are NEVER exposed
  *   through API responses, structured logs, inspect/JSON serialization, or DB records.
- * - Strictly separated from device Ed25519 keys and agent release-signing keys.
- * - Fails CLOSED with HTTP 503 (`POLICY_SIGNING_UNAVAILABLE`) whenever the signing key
- *   is absent, invalid, or revoked. NEVER falls back to unsigned policy delivery.
+ * - Fails CLOSED with HTTP 503 (`POLICY_SIGNING_UNAVAILABLE` or specific sanitized
+ *   signing-provider codes on timeout/cancellation/closed/self-verification failure).
+ *   NEVER falls back to unsigned policy delivery or local software signing.
  */
 import * as util from 'node:util';
 import { uuidv7 } from 'uuidv7';
@@ -17,15 +20,20 @@ import type {
 } from '@veyonix/shared-types';
 import { AppError } from '@shared/errors/AppError';
 import {
-  computePolicyConfigurationHash,
-  isTestOrDevKeyId,
-  loadEd25519PrivateKeyFromFile,
-  parseEd25519PrivateKey,
-  signPolicyEnvelope,
-  validatePolicyKeyId,
-  type ParsedEd25519SigningKey,
+  assembleSignedPolicyEnvelope,
+  preparePolicyEnvelopeForSigning,
 } from './PolicyEnvelopeCrypto';
-import type { SigningProviderHealth } from './SigningProvider';
+import {
+  ExternalKmsEd25519Provider,
+  LocalEnvEd25519Provider,
+  SigningProviderPayloadLimitError,
+  SigningProviderUnavailableError,
+  type Ed25519SigningProvider,
+  type SigningHealthCheckOptions,
+  type SigningProviderHealth,
+  type SigningProviderKind,
+  type SigningRequestOptions,
+} from './SigningProvider';
 
 export class PolicySigningUnavailableError extends AppError {
   constructor(message = 'Policy signing service is unavailable; refusing unsigned delivery.') {
@@ -51,8 +59,16 @@ export interface PolicySigningServiceConfig {
   disallowedPeerKeyIds?: string[];
 }
 
+export interface PolicySigningServiceProviderOptions {
+  provider: Ed25519SigningProvider;
+  configured?: boolean;
+  readinessMandatory?: boolean;
+}
+
 export interface PolicySigningPublicMetadata {
   available: boolean;
+  providerKind?: SigningProviderKind;
+  hardwareBacked?: boolean;
   keyId: string | null;
   publicKeyHex: string | null;
   keyFingerprint: string | null;
@@ -84,61 +100,78 @@ export interface SignOrgPolicyInput {
   rollback?: PolicyRollbackAuthorization;
 }
 
-interface ActiveKeySlot {
-  keyId: string;
-  signingKey: ParsedEd25519SigningKey;
+const PASSTHROUGH_SIGNING_CODES = new Set<string>([
+  'SIGNING_PROVIDER_TIMEOUT',
+  'SIGNING_PROVIDER_CANCELLED',
+  'SIGNING_PROVIDER_CLOSED',
+  'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
+  'SIGNING_PROVIDER_KEY_MISMATCH',
+  'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+]);
+
+function isProviderOptions(
+  input: PolicySigningServiceConfig | PolicySigningServiceProviderOptions,
+): input is PolicySigningServiceProviderOptions {
+  return 'provider' in input && input.provider !== undefined;
 }
 
 export class PolicySigningService {
-  private activeSlot: ActiveKeySlot | null = null;
-  private readonly revokedKeyIds: Set<string>;
-  private readonly allowTestKeys: boolean;
-  private disallowedPeerFingerprint: string | null;
-  private readonly disallowedPeerKeyIds: Set<string>;
-  private unavailableReason: string | null = null;
+  private readonly provider: Ed25519SigningProvider;
+  private readonly configured: boolean;
+  private readonly readinessMandatory: boolean;
+  private closed = false;
 
-  constructor(config: PolicySigningServiceConfig = {}) {
-    this.revokedKeyIds = new Set(
-      (config.revokedKeyIds ?? []).map((id) => id.trim()).filter(Boolean),
-    );
-    this.allowTestKeys = config.allowTestKeys ?? false;
-    this.disallowedPeerFingerprint = config.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
-    this.disallowedPeerKeyIds = new Set(
-      (config.disallowedPeerKeyIds ?? []).map((id) => id.trim()).filter(Boolean),
-    );
+  constructor(
+    configOrOptions: PolicySigningServiceConfig | PolicySigningServiceProviderOptions = {},
+  ) {
+    if (isProviderOptions(configOrOptions)) {
+      if (configOrOptions.provider.role !== 'POLICY_SIGNING') {
+        throw new Error(
+          `PolicySigningService requires a POLICY_SIGNING provider (got '${configOrOptions.provider.role}').`,
+        );
+      }
+      this.provider = configOrOptions.provider;
+      this.configured = configOrOptions.configured ?? true;
+      this.readinessMandatory = configOrOptions.readinessMandatory ?? this.configured;
+      return;
+    }
 
-    const keyId = config.keyId?.trim();
+    const config = configOrOptions;
+    const hasKeyId = Boolean(config.keyId?.trim());
     const hasKeyMaterial = Boolean(
       config.privateKeyHex?.trim() || config.privateKeyPem?.trim() || config.privateKeyFile?.trim(),
     );
+    this.configured = hasKeyId || hasKeyMaterial;
+    this.readinessMandatory = this.configured;
 
-    if (!keyId && !hasKeyMaterial) {
-      this.unavailableReason = 'Policy signing key is not configured.';
-      return;
-    }
+    this.provider = new LocalEnvEd25519Provider({
+      role: 'POLICY_SIGNING',
+      keyId: config.keyId,
+      privateKeyHex: config.privateKeyHex,
+      privateKeyPem: config.privateKeyPem,
+      privateKeyFile: config.privateKeyFile,
+      revokedKeyIds: config.revokedKeyIds,
+      allowTestKeys: config.allowTestKeys,
+      disallowedPeerFingerprint: config.disallowedPeerFingerprint,
+      disallowedPeerKeyIds: config.disallowedPeerKeyIds,
+    });
+  }
 
-    if (!keyId || !hasKeyMaterial) {
-      this.unavailableReason = 'Incomplete policy signing key configuration.';
-      return;
-    }
+  public getProviderKind(): SigningProviderKind {
+    return this.provider.kind;
+  }
 
-    try {
-      this.configureKey({
-        keyId,
-        privateKeyHex: config.privateKeyHex,
-        privateKeyPem: config.privateKeyPem,
-        privateKeyFile: config.privateKeyFile,
-      });
-    } catch (err) {
-      this.activeSlot = null;
-      this.unavailableReason =
-        err instanceof Error ? err.message : 'Failed to initialize policy signing key.';
-    }
+  public isConfigured(): boolean {
+    return this.configured;
+  }
+
+  public isReadinessMandatory(): boolean {
+    return this.readinessMandatory;
   }
 
   /**
-   * Explicitly configures or rotates the active policy-signing keypair.
-   * Rejects revoked key IDs and test keys when `allowTestKeys` is false.
+   * Explicitly configures or rotates the active local development policy-signing keypair.
+   * Strictly prohibited when backed by an external KMS/HSM provider (refuses local fallback).
    */
   public configureKey(params: {
     keyId: string;
@@ -146,191 +179,147 @@ export class PolicySigningService {
     privateKeyPem?: string;
     privateKeyFile?: string;
   }): void {
-    const keyId = params.keyId.trim();
-    validatePolicyKeyId(keyId);
-
-    if (this.revokedKeyIds.has(keyId)) {
-      throw new Error(`Refusing to activate revoked policy signing key '${keyId}'.`);
-    }
-    if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
+    if (!(this.provider instanceof LocalEnvEd25519Provider)) {
       throw new Error(
-        `Refusing to activate development/test-only policy signing key '${keyId}' in production.`,
+        `Refusing local software key injection into non-local POLICY_SIGNING provider '${this.provider.kind}'.`,
       );
     }
-    if (this.disallowedPeerKeyIds.has(keyId)) {
-      throw new Error(
-        `Refusing to activate policy signing key '${keyId}': key identifier is reserved for an incompatible role.`,
-      );
-    }
-
-    let parsed: ParsedEd25519SigningKey;
-    if (params.privateKeyHex?.trim()) {
-      parsed = parseEd25519PrivateKey(params.privateKeyHex);
-    } else if (params.privateKeyPem?.trim()) {
-      parsed = parseEd25519PrivateKey(params.privateKeyPem);
-    } else if (params.privateKeyFile?.trim()) {
-      parsed = loadEd25519PrivateKeyFromFile(params.privateKeyFile.trim());
-    } else {
-      throw new Error('No policy signing private key material supplied.');
-    }
-
-    if (!this.allowTestKeys && parsed.isRfc8032TestSeed) {
-      throw new Error('Refusing to use RFC 8032 test seed as a production policy signing key.');
-    }
-    if (
-      this.disallowedPeerFingerprint &&
-      parsed.keyFingerprint.toLowerCase() === this.disallowedPeerFingerprint
-    ) {
-      throw new Error(
-        'Policy signing key MUST be cryptographically distinct from the peer TRUST_ANCHOR signing role key.',
-      );
-    }
-
-    this.activeSlot = { keyId, signingKey: parsed };
-    this.unavailableReason = null;
+    this.provider.rotateKey(params);
   }
 
   /**
    * Registers peer-role (e.g. TRUST_ANCHOR or offline ceremony) key identifiers and
    * public-key fingerprints that are strictly disallowed for POLICY_SIGNING.
-   * Immediately transitions to fail-closed unavailable if the active key violates separation.
    */
   public enforcePeerRoleSeparation(params: {
     peerKeyId?: string | null;
     peerKeyFingerprint?: string | null;
   }): void {
-    const peerKeyId = params.peerKeyId?.trim();
-    const peerFp = params.peerKeyFingerprint?.trim().toLowerCase() ?? null;
-    if (peerKeyId) {
-      this.disallowedPeerKeyIds.add(peerKeyId);
-    }
-    if (peerFp) {
-      this.disallowedPeerFingerprint = peerFp;
-    }
-    if (this.activeSlot) {
-      if (
-        (peerKeyId && this.activeSlot.keyId === peerKeyId) ||
-        (peerFp && this.activeSlot.signingKey.keyFingerprint.toLowerCase() === peerFp)
-      ) {
-        this.activeSlot = null;
-        this.unavailableReason =
-          'Policy signing key violated cross-role separation against TRUST_ANCHOR key; fail-closed.';
-      }
+    if (
+      this.provider instanceof LocalEnvEd25519Provider ||
+      this.provider instanceof ExternalKmsEd25519Provider
+    ) {
+      this.provider.enforcePeerRoleSeparation(params);
     }
   }
 
   /**
    * Revokes a key ID immediately. If the revoked ID matches the active signing key,
-   * the service transitions immediately to fail-closed unavailable state.
+   * the underlying provider transitions immediately to fail-closed unavailable state.
    */
   public revokeKeyId(keyId: string): void {
-    const normalized = keyId.trim();
-    if (!normalized) return;
-    this.revokedKeyIds.add(normalized);
-    if (this.activeSlot && this.activeSlot.keyId === normalized) {
-      this.activeSlot = null;
-      this.unavailableReason = `Active policy signing key '${normalized}' has been revoked.`;
-    }
+    this.provider.revokeKeyId(keyId);
   }
 
   /**
-   * Disables signing cleanly (e.g., for fail-closed outage testing).
+   * Disables local signing cleanly (e.g., for fail-closed outage testing in dev/test).
    */
   public clearActiveKey(reason = 'Policy signing key cleared.'): void {
-    this.activeSlot = null;
-    this.unavailableReason = reason;
+    if (this.provider instanceof LocalEnvEd25519Provider) {
+      this.provider.clearKey(reason);
+      return;
+    }
+    const activeId = this.provider.getKeyId();
+    if (activeId) {
+      this.provider.revokeKeyId(activeId);
+    }
   }
 
   public isAvailable(): boolean {
-    return this.activeSlot !== null && !this.revokedKeyIds.has(this.activeSlot.keyId);
+    return !this.closed && this.provider.isAvailable();
   }
 
   public getPublicMetadata(): PolicySigningPublicMetadata {
-    if (!this.activeSlot || !this.isAvailable()) {
+    const available = this.isAvailable();
+    if (!available) {
       return {
         available: false,
+        providerKind: this.provider.kind,
+        hardwareBacked: this.provider.hardwareBacked,
         keyId: null,
         publicKeyHex: null,
         keyFingerprint: null,
-        revokedKeyIds: Array.from(this.revokedKeyIds),
+        revokedKeyIds: this.provider.getRevokedKeyIds(),
       };
     }
     return {
       available: true,
-      keyId: this.activeSlot.keyId,
-      publicKeyHex: this.activeSlot.signingKey.publicKeyHex,
-      keyFingerprint: this.activeSlot.signingKey.keyFingerprint,
-      revokedKeyIds: Array.from(this.revokedKeyIds),
+      providerKind: this.provider.kind,
+      hardwareBacked: this.provider.hardwareBacked,
+      keyId: this.provider.getKeyId(),
+      publicKeyHex: this.provider.getPublicKeyHex(),
+      keyFingerprint: this.provider.getKeyFingerprint(),
+      revokedKeyIds: this.provider.getRevokedKeyIds(),
     };
   }
 
-  public async getProviderHealth(): Promise<SigningProviderHealth> {
-    const meta = this.getPublicMetadata();
-    return {
-      providerKind: 'LOCAL_DEV_ENV',
-      role: 'POLICY_SIGNING',
-      algorithm: 'Ed25519',
-      hardwareBacked: false,
-      available: meta.available,
-      status: meta.available ? 'HEALTHY' : 'UNAVAILABLE',
-      keyId: meta.keyId,
-      publicKeyHex: meta.publicKeyHex,
-      keyFingerprint: meta.keyFingerprint,
-      maxRawPayloadBytes: null,
-      revokedKeyIds: meta.revokedKeyIds,
-      detail: meta.available
-        ? 'Environment/mounted-file Ed25519 policy signer active (production KMS/HSM adapter pending external custody provisioning).'
-        : (this.unavailableReason ?? 'Policy signing key unavailable.'),
-      checkedAt: new Date().toISOString(),
-    };
+  public async getProviderHealth(
+    options?: SigningHealthCheckOptions,
+  ): Promise<SigningProviderHealth> {
+    return this.provider.healthCheck(options);
   }
 
-  private requireActiveSlot(): ActiveKeySlot {
-    if (!this.activeSlot || this.revokedKeyIds.has(this.activeSlot.keyId)) {
-      throw new PolicySigningUnavailableError(
-        this.unavailableReason
-          ? `Policy signing unavailable: ${this.unavailableReason}`
-          : 'Policy signing service is unavailable; refusing unsigned delivery.',
+  public async signDevicePolicy(
+    input: SignDevicePolicyInput,
+    options?: SigningRequestOptions,
+  ): Promise<{
+    envelope: SignedPolicyEnvelope;
+    policyHash: string;
+  }> {
+    return this.signScopedPolicy(
+      {
+        ...input,
+        scope: 'DEVICE',
+      },
+      options,
+    );
+  }
+
+  public async signOrganizationPolicy(
+    input: SignOrgPolicyInput,
+    options?: SigningRequestOptions,
+  ): Promise<{
+    envelope: SignedPolicyEnvelope;
+    policyHash: string;
+  }> {
+    return this.signScopedPolicy(
+      {
+        ...input,
+        scope: 'ORGANIZATION',
+        deviceId: undefined,
+      },
+      options,
+    );
+  }
+
+  private async signScopedPolicy(
+    params: {
+      policyId: string;
+      policyVersion: number;
+      sequence: number;
+      organizationId: string;
+      scope: PolicyAudienceScope;
+      deviceId?: string;
+      configuration: Record<string, unknown>;
+      compiledAt: Date | string;
+      envelopeId?: string;
+      issuedAt?: Date | string;
+      rollback?: PolicyRollbackAuthorization;
+    },
+    options?: SigningRequestOptions,
+  ): Promise<{ envelope: SignedPolicyEnvelope; policyHash: string }> {
+    if (options?.signal?.aborted) {
+      throw new SigningProviderUnavailableError(
+        'Policy signing request cancelled by caller.',
+        'SIGNING_PROVIDER_CANCELLED',
       );
     }
-    return this.activeSlot;
-  }
-
-  public signDevicePolicy(input: SignDevicePolicyInput): {
-    envelope: SignedPolicyEnvelope;
-    policyHash: string;
-  } {
-    return this.signScopedPolicy({
-      ...input,
-      scope: 'DEVICE',
-    });
-  }
-
-  public signOrganizationPolicy(input: SignOrgPolicyInput): {
-    envelope: SignedPolicyEnvelope;
-    policyHash: string;
-  } {
-    return this.signScopedPolicy({
-      ...input,
-      scope: 'ORGANIZATION',
-      deviceId: undefined,
-    });
-  }
-
-  private signScopedPolicy(params: {
-    policyId: string;
-    policyVersion: number;
-    sequence: number;
-    organizationId: string;
-    scope: PolicyAudienceScope;
-    deviceId?: string;
-    configuration: Record<string, unknown>;
-    compiledAt: Date | string;
-    envelopeId?: string;
-    issuedAt?: Date | string;
-    rollback?: PolicyRollbackAuthorization;
-  }): { envelope: SignedPolicyEnvelope; policyHash: string } {
-    const slot = this.requireActiveSlot();
+    if (this.closed) {
+      throw new SigningProviderUnavailableError(
+        'Policy signing service has been closed; refusing unsigned delivery.',
+        'SIGNING_PROVIDER_CLOSED',
+      );
+    }
 
     const compiledAtIso =
       params.compiledAt instanceof Date ? params.compiledAt.toISOString() : params.compiledAt;
@@ -338,25 +327,76 @@ export class PolicySigningService {
       params.issuedAt instanceof Date
         ? params.issuedAt.toISOString()
         : (params.issuedAt ?? new Date().toISOString());
+    const envelopeId = params.envelopeId ?? uuidv7();
 
-    const policyHash = computePolicyConfigurationHash(params.configuration);
-    const envelope = signPolicyEnvelope({
-      keyId: slot.keyId,
-      signingKey: slot.signingKey,
-      envelopeId: params.envelopeId ?? uuidv7(),
-      policyId: params.policyId,
-      policyVersion: params.policyVersion,
-      sequence: params.sequence,
-      organizationId: params.organizationId,
-      scope: params.scope,
-      deviceId: params.deviceId,
-      configuration: params.configuration,
-      compiledAt: compiledAtIso,
-      issuedAt: issuedAtIso,
-      rollback: params.rollback,
-    });
+    // Bounded 1-retry guard: if an atomic external key rotation swaps the active keyId
+    // between reading `provider.getKeyId()` and `provider.signRawMessage(...)`, re-prepare
+    // the transcript with the post-rotation keyId so signed transcript keyId and envelope.keyId
+    // can NEVER disagree.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const candidateKeyId = this.provider.getKeyId();
+      if (!candidateKeyId || !this.provider.isAvailable()) {
+        throw new PolicySigningUnavailableError(
+          'Policy signing service is unavailable; refusing unsigned delivery.',
+        );
+      }
 
-    return { envelope, policyHash };
+      const prepared = preparePolicyEnvelopeForSigning({
+        keyId: candidateKeyId,
+        envelopeId,
+        policyId: params.policyId,
+        policyVersion: params.policyVersion,
+        sequence: params.sequence,
+        organizationId: params.organizationId,
+        scope: params.scope,
+        deviceId: params.deviceId,
+        configuration: params.configuration,
+        compiledAt: compiledAtIso,
+        issuedAt: issuedAtIso,
+        rollback: params.rollback,
+      });
+
+      let sigResult;
+      try {
+        sigResult = await this.provider.signRawMessage(prepared.signingMessage, options);
+      } catch (err) {
+        if (err instanceof SigningProviderPayloadLimitError) {
+          throw err;
+        }
+        if (err instanceof SigningProviderUnavailableError) {
+          if (PASSTHROUGH_SIGNING_CODES.has(err.code)) {
+            throw err;
+          }
+          throw new PolicySigningUnavailableError(
+            'Policy signing service is unavailable; refusing unsigned delivery.',
+          );
+        }
+        throw new PolicySigningUnavailableError(
+          'Policy signing service is unavailable; refusing unsigned delivery.',
+        );
+      }
+
+      if (sigResult.keyId === prepared.keyId) {
+        const envelope = assembleSignedPolicyEnvelope({
+          keyId: sigResult.keyId,
+          payloadCanonical: prepared.payloadCanonical,
+          signatureHex: sigResult.signatureHex,
+        });
+        return { envelope, policyHash: prepared.policyHash };
+      }
+      // Concurrent rotation observed between prepare and sign — retry once with the updated active keyId
+    }
+
+    throw new SigningProviderUnavailableError(
+      'Active policy signing key rotated concurrently during signing; refusing inconsistent envelope.',
+      'SIGNING_PROVIDER_KEY_MISMATCH',
+    );
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.provider.close();
   }
 
   public toJSON(): PolicySigningPublicMetadata {
@@ -365,6 +405,6 @@ export class PolicySigningService {
 
   public [util.inspect.custom](): string {
     const meta = this.getPublicMetadata();
-    return `PolicySigningService { available: ${meta.available}, keyId: ${JSON.stringify(meta.keyId)}, keyFingerprint: ${JSON.stringify(meta.keyFingerprint)}, privateKey: "[REDACTED]" }`;
+    return `PolicySigningService { providerKind: ${this.provider.kind}, available: ${meta.available}, keyId: ${JSON.stringify(meta.keyId)}, keyFingerprint: ${JSON.stringify(meta.keyFingerprint)}, privateKey: "[REDACTED]" }`;
   }
 }

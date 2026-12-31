@@ -192,7 +192,7 @@ export const envSchema = z
     SMTP_USER: z.string().optional(),
     SMTP_PASS: z.string().optional(),
 
-    // Policy Signing (VEYONIX-T0M.8 / T0M.30 — separate trust domain from device auth & release signing)
+    // Policy Signing (VEYONIX-T0M.8 / T0M.30 / T0M.31 — separate trust domain from device auth & release signing)
     POLICY_SIGNING_PROVIDER: z
       .enum(['LOCAL_DEV_ENV', 'PKCS11_HSM', 'AWS_KMS', 'GCP_CLOUD_KMS'])
       .optional(),
@@ -200,6 +200,7 @@ export const envSchema = z
       .string()
       .regex(/^[A-Za-z0-9._-]{1,128}$/, 'POLICY_SIGNING_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
       .optional(),
+    POLICY_SIGNING_EXTERNAL_KEY_REF: z.string().min(1).max(512).optional(),
     POLICY_SIGNING_PRIVATE_KEY_HEX: z
       .string()
       .regex(/^[0-9a-fA-F]{64}$/, 'POLICY_SIGNING_PRIVATE_KEY_HEX must be 64 hex characters')
@@ -207,13 +208,16 @@ export const envSchema = z
     POLICY_SIGNING_PRIVATE_KEY_PEM: z.string().min(32).optional(),
     POLICY_SIGNING_PRIVATE_KEY_FILE: z.string().min(1).optional(),
     POLICY_SIGNING_REVOKED_KEY_IDS: z.string().optional(),
+    POLICY_SIGNING_REQUIRED: envBoolean(false),
+    SIGNING_PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
 
-    // Trust Anchor Signing (VEYONIX-T0M.9 / T0M.30 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
+    // Trust Anchor Signing (VEYONIX-T0M.9 / T0M.30 / T0M.31 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
     TRUST_ANCHOR_PROVIDER: z.enum(['LOCAL_DEV_ENV', 'OFFLINE_CEREMONY', 'PKCS11_HSM']).optional(),
     TRUST_ANCHOR_KEY_ID: z
       .string()
       .regex(/^[A-Za-z0-9._-]{1,128}$/, 'TRUST_ANCHOR_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
       .optional(),
+    TRUST_ANCHOR_EXTERNAL_KEY_REF: z.string().min(1).max(512).optional(),
     TRUST_ANCHOR_PUBLIC_KEY_HEX: z
       .string()
       .regex(/^[0-9a-fA-F]{64}$/, 'TRUST_ANCHOR_PUBLIC_KEY_HEX must be 64 hex characters')

@@ -274,10 +274,10 @@ describe('VEYONIX-T0M.9 — Shared Cross-Language Trust Bundle Vectors (VEYONIX-
 });
 
 describe('VEYONIX-T0M.9 — TrustBundleSigningService & Production Config Guards', () => {
-  it('fails closed when unconfigured/revoked, enforces key separation, and redacts private keys', () => {
+  it('fails closed when unconfigured/revoked, enforces key separation, and redacts private keys', async () => {
     const empty = new TrustBundleSigningService({});
     expect(empty.isAvailable()).toBe(false);
-    expect(() =>
+    await expect(
       empty.signBundle({
         bundleId: 'b1',
         bundleVersion: 1,
@@ -288,7 +288,7 @@ describe('VEYONIX-T0M.9 — TrustBundleSigningService & Production Config Guards
         policySigningKeys: [],
         revokedPolicyKeyIds: [],
       }),
-    ).toThrow(TrustBundleSigningUnavailableError);
+    ).rejects.toThrow(TrustBundleSigningUnavailableError);
 
     // Rejects sharing key fingerprint with operational PolicySigningService
     const policyKey = parseEd25519PrivateKey(RFC8032_TV1);

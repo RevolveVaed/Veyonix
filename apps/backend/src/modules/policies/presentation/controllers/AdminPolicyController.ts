@@ -7,6 +7,7 @@ import type {
   PolicyTargetType,
 } from '@/generated/prisma/client';
 import { z } from 'zod';
+import { uuidv7 } from 'uuidv7';
 import { withOrgContextForOrg } from '@/bootstrap/prisma';
 import { dispatchPolicySync } from '@/queues';
 import type { PrismaPolicyRepository } from '../../infrastructure/prisma/PrismaPolicyRepository';
@@ -39,6 +40,7 @@ import {
   PolicySigningUnavailableError,
   type PolicySigningService,
 } from '../../infrastructure/crypto/PolicySigningService';
+import { createRequestSigningSignal } from '../../infrastructure/crypto/request-abort-signal';
 import type {
   CompiledPolicyRollbackMetadata,
   PolicyRollbackAuthorization,
@@ -139,6 +141,12 @@ export interface AdminPolicyControllerDeps {
   membershipRepository: IMembershipRepository;
   auditLogger: IAuditLogger;
   hierarchicalAuth?: HierarchicalAuthorizationService;
+  /**
+   * Maximum bounded CAS re-prepare + re-sign retries when a concurrent policy mutation
+   * changes state between Stage 1 preparation and Stage 3 commit (default: 1).
+   * Stale pre-signed envelopes are ALWAYS discarded and NEVER persisted.
+   */
+  casMaxRetries?: number;
 }
 
 export class AdminPolicyController {
@@ -179,25 +187,33 @@ export class AdminPolicyController {
   }
 
   /**
-   * Resolves and compiles affected devices for ALL 6 target types (TENANT, ORGANIZATION,
-   * SITE, GROUP, USER, DEVICE) inside the active RLS transaction WITHOUT touching Redis.
-   * Cache updates happen strictly AFTER the PostgreSQL transaction commits.
+   * Resolves all target devices matching a policy's assignments (across all 6 target types)
+   * inside an active RLS transaction without performing any writes.
    */
-  private async recompilePolicyTargetsInTx(
+  private async resolvePolicyTargetDevicesInTx(
     tx: Prisma.TransactionClient,
     policyId: string,
     organizationId: string,
     tenantId: string,
     extraTarget?: { targetType: PolicyTargetType; targetId: string },
-    rollbackContext?: RecompileRollbackContext,
-  ): Promise<RecompileBatchResult> {
+  ): Promise<{
+    policyAssignments: Array<{ targetType: PolicyTargetType; targetId: string }>;
+    targetDevices: Array<{
+      id: string;
+      organizationId: string;
+      tenantId: string | null;
+      siteId: string | null;
+      groupMemberships: Array<{ groupId: string }>;
+      assignments: Array<{ userId: string | null }>;
+    }>;
+  }> {
     const policyAssignments = await tx.policyAssignment.findMany({
       where: { policyId, organizationId },
       select: { targetType: true, targetId: true },
     });
     const targets = extraTarget ? [...policyAssignments, extraTarget] : policyAssignments;
     if (targets.length === 0) {
-      return { compiledPolicies: [], asyncDeviceIds: [], policyId };
+      return { policyAssignments, targetDevices: [] };
     }
 
     const deviceOrFilters: Prisma.DeviceWhereInput[] = [];
@@ -252,7 +268,7 @@ export class AdminPolicyController {
         });
       }
       if (deviceOrFilters.length === 0) {
-        return { compiledPolicies: [], asyncDeviceIds: [], policyId };
+        return { policyAssignments, targetDevices: [] };
       }
     }
 
@@ -278,6 +294,71 @@ export class AdminPolicyController {
         },
       },
     });
+
+    return { policyAssignments, targetDevices };
+  }
+
+  private computeRollbackAssignmentsSnapshotHash(params: {
+    policyAssignments: Array<{ targetType: PolicyTargetType; targetId: string }>;
+    targetDevices: Array<{
+      id: string;
+      organizationId: string;
+      tenantId: string | null;
+      siteId: string | null;
+      groupMemberships: Array<{ groupId: string }>;
+      assignments: Array<{ userId: string | null }>;
+    }>;
+    allActiveAssignments: PolicyAssignmentWithLatestVersion[];
+  }): string {
+    const canonicalSnapshot = {
+      policyAssignments: [...params.policyAssignments]
+        .map((a) => ({ targetType: a.targetType, targetId: a.targetId }))
+        .sort((a, b) =>
+          `${a.targetType}:${a.targetId}`.localeCompare(`${b.targetType}:${b.targetId}`),
+        ),
+      targetDevices: params.targetDevices.map((d) => ({
+        id: d.id,
+        organizationId: d.organizationId,
+        tenantId: d.tenantId,
+        siteId: d.siteId,
+        groupIds: d.groupMemberships.map((m) => m.groupId).sort(),
+        assignedUserId: d.assignments[0]?.userId ?? null,
+      })),
+      allActiveAssignments: [...params.allActiveAssignments]
+        .map((a) => ({
+          id: a.id,
+          policyId: a.policyId,
+          targetType: a.targetType,
+          targetId: a.targetId,
+          priority: a.priority,
+          latestVersionId: a.policy.versions[0]?.id ?? null,
+          latestVersionNumber: a.policy.versions[0]?.versionNumber ?? null,
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    };
+    return crypto.createHash('sha256').update(stableJsonStringify(canonicalSnapshot)).digest('hex');
+  }
+
+  /**
+   * Resolves and compiles affected devices for ALL 6 target types (TENANT, ORGANIZATION,
+   * SITE, GROUP, USER, DEVICE) inside the active RLS transaction WITHOUT touching Redis.
+   * Cache updates happen strictly AFTER the PostgreSQL transaction commits.
+   */
+  private async recompilePolicyTargetsInTx(
+    tx: Prisma.TransactionClient,
+    policyId: string,
+    organizationId: string,
+    tenantId: string,
+    extraTarget?: { targetType: PolicyTargetType; targetId: string },
+    rollbackContext?: RecompileRollbackContext,
+  ): Promise<RecompileBatchResult> {
+    const { targetDevices } = await this.resolvePolicyTargetDevicesInTx(
+      tx,
+      policyId,
+      organizationId,
+      tenantId,
+      extraTarget,
+    );
 
     if (targetDevices.length === 0) {
       return { compiledPolicies: [], asyncDeviceIds: [], policyId };
@@ -907,12 +988,19 @@ export class AdminPolicyController {
   }
 
   /**
-   * POST /api/v1/policies/:id/rollback (DEF-021)
+   * POST /api/v1/policies/:id/rollback (DEF-021 / T0M.31 Transaction-Decoupled Async Signing)
    *
-   * Performs a non-destructive, transactionally safe, audited administrative rollback
-   * to a historical policy version. Preserves monotonic anti-replay sequences, verifies
-   * Ed25519 signing BEFORE PostgreSQL commit (zero partial writes on signing failure),
-   * enforces idempotency keys, and records immutable rollback + audit entries.
+   * Executes a non-destructive, transactionally safe, audited administrative rollback using
+   * a 3-stage boundary so external KMS/HSM signing NEVER runs inside a PostgreSQL transaction
+   * or while holding `pg_advisory_xact_lock`:
+   *   1. Stage 1 (Short Tx 1): Validate RBAC, idempotency, target version, and compile candidate
+   *      device configurations + snapshot preconditions in memory, then release Tx 1 & locks.
+   *   2. Stage 2 (Outside DB Tx): Asynchronously sign candidate envelopes via `PolicySigningService`
+   *      with caller `AbortSignal` propagation and per-call timeout enforcement.
+   *   3. Stage 3 (Short Atomic CAS Tx 2): Re-acquire advisory locks, re-verify idempotency,
+   *      version/assignment/device-sequence CAS preconditions, and key non-revocation; persist
+   *      `PolicyVersion`, `CompiledPolicy`, `PolicyRollback`, and `AuditLog` atomically — or
+   *      discard stale pre-signed envelopes cleanly (`409 POLICY_ROLLBACK_CONFLICT`).
    */
   async rollbackPolicy(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     if (!request.user) {
@@ -955,291 +1043,633 @@ export class AdminPolicyController {
       );
     }
     const signingService = this.deps.policySigningService;
+    const maxAttempts = Math.max(1, (this.deps.casMaxRetries ?? 1) + 1);
 
-    const txResult = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
-      const existing = await tx.policy.findFirst({
-        where: { id, organizationId: orgId, deletedAt: null },
-        select: { id: true, name: true, organizationId: true, tenantId: true, status: true },
-      });
-      if (!existing) {
-        throw new PolicyNotFoundError(id);
-      }
-
-      const initialVersion = await tx.policyVersion.findFirst({
-        where: { policyId: existing.id },
-        orderBy: { versionNumber: 'asc' },
-        select: { createdBy: true },
-      });
-      await this.assertCanMutatePolicy(tx, request.user!.id, orgId, {
-        id: existing.id,
-        createdBy: initialVersion?.createdBy ?? null,
-      });
-
-      // Acquire the EXACT same advisory lock as createVersion() to prevent concurrent
-      // policy update vs rollback sequence/version races.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`policy-version:${existing.id}`}, 0))`;
-
-      // Resolve target historical policy version strictly inside this policy
-      const targetVersion = await tx.policyVersion.findFirst({
-        where: {
-          policyId: existing.id,
-          ...(dto.targetVersionId ? { id: dto.targetVersionId } : {}),
-          ...(dto.targetVersionNumber !== undefined
-            ? { versionNumber: dto.targetVersionNumber }
-            : {}),
-        },
-      });
-      if (!targetVersion) {
-        throw new PolicyDomainError(
-          'POLICY_VERSION_NOT_FOUND',
-          'Target policy version was not found for this policy.',
-          404,
-        );
-      }
-
-      const requestHash = crypto
-        .createHash('sha256')
-        .update(
-          canonicalJsonStringify({
-            policyId: existing.id,
-            targetVersionId: targetVersion.id,
-            targetVersionNumber: targetVersion.versionNumber,
-            reason: dto.reason,
-          }),
-        )
-        .digest('hex');
-
-      // Explicit idempotency replay / conflict check
-      if (idempotencyKey) {
-        const priorRollback = await tx.policyRollback.findUnique({
-          where: {
-            organizationId_idempotencyKey: {
-              organizationId: orgId,
-              idempotencyKey,
-            },
-          },
-        });
-        if (priorRollback) {
-          if (priorRollback.requestHash !== requestHash) {
-            throw new PolicyDomainError(
-              'ROLLBACK_IDEMPOTENCY_CONFLICT',
-              'Idempotency key was already used for a different rollback target or reason.',
-              409,
-            );
-          }
-          return {
-            idempotentReplay: true as const,
-            rollbackRecord: priorRollback,
-            signedEnvelopes: [] as Array<{
-              deviceId: string;
-              sequence: number;
-              policyVersion: number;
-              policyHash: string;
-              envelope: SignedPolicyEnvelope;
-            }>,
-            cacheBatch: { compiledPolicies: [], asyncDeviceIds: [], policyId: existing.id },
-          };
-        }
-      }
-
-      const latestVersion = await tx.policyVersion.findFirst({
-        where: { policyId: existing.id },
-        orderBy: { versionNumber: 'desc' },
-      });
-      if (!latestVersion) {
-        throw new PolicyDomainError(
-          'POLICY_VERSION_NOT_FOUND',
-          'Policy has no existing version history to roll back from.',
-          404,
-        );
-      }
-
-      if (targetVersion.versionNumber >= latestVersion.versionNumber) {
-        throw new PolicyDomainError(
-          'INVALID_ROLLBACK_TARGET',
-          `Rollback target version (${targetVersion.versionNumber}) must be strictly older than current version (${latestVersion.versionNumber}).`,
-          400,
-        );
-      }
-
-      const resultingVersionNumber = latestVersion.versionNumber + 1;
-      const rollbackId = crypto.randomUUID();
-      const rolledBackAt = new Date().toISOString();
-
-      // Non-destructive rollback: append a new PolicyVersion copying the historical configuration
-      const resultingVersion = await tx.policyVersion.create({
-        data: {
-          policyId: existing.id,
-          versionNumber: resultingVersionNumber,
-          configuration: targetVersion.configuration as Prisma.InputJsonValue,
-          createdBy: request.user!.id,
-          isRollback: true,
-          rollbackFromVersionNumber: latestVersion.versionNumber,
-          rollbackTargetVersionNumber: targetVersion.versionNumber,
-          rollbackTargetVersionId: targetVersion.id,
-          rollbackReason: dto.reason,
-        },
-      });
-
-      await tx.policy.update({
-        where: { id: existing.id },
-        data: { updatedAt: new Date() },
-      });
-
-      const batch = await this.recompilePolicyTargetsInTx(
-        tx,
-        existing.id,
-        orgId,
-        rlsCtx.tenantId,
-        undefined,
-        {
-          rollbackId,
-          policyId: existing.id,
-          targetPolicyVersion: targetVersion.versionNumber,
-          previousPolicyVersion: latestVersion.versionNumber,
-          targetVersionId: targetVersion.id,
-          reason: dto.reason,
-          actorId: request.user!.id,
-          rolledBackAt,
-        },
-      );
-
-      // Pre-commit cryptographic signing gate (DEF-021):
-      // Sign all resulting compiled policies (or an org-scoped verification envelope when
-      // 0 devices are currently assigned) INSIDE the transaction so any signing failure
-      // aborts the entire PostgreSQL transaction with zero partial state changes.
-      const signedEnvelopes: Array<{
-        deviceId: string;
-        sequence: number;
-        policyVersion: number;
-        policyHash: string;
-        envelope: SignedPolicyEnvelope;
-      }> = [];
-      let envelopeKeyId: string | null = null;
-
-      const rollbackAuth: PolicyRollbackAuthorization = {
-        targetPolicyVersion: targetVersion.versionNumber,
-        reason: dto.reason,
-      };
-
-      if (batch.compiledPolicies.length > 0) {
-        for (const compiled of batch.compiledPolicies) {
-          const configObj = (compiled.configuration ?? {}) as Record<string, unknown>;
-          const compiledAtIso =
-            compiled.compiledAt instanceof Date
-              ? compiled.compiledAt.toISOString()
-              : new Date(compiled.compiledAt).toISOString();
-          const signed = signingService.signDevicePolicy({
-            policyId: compiled.id,
-            policyVersion: compiled.effectivePolicyVersion ?? targetVersion.versionNumber,
-            sequence: compiled.version,
-            organizationId: orgId,
-            deviceId: compiled.deviceId,
-            configuration: configObj,
-            compiledAt: compiledAtIso,
-            rollback: rollbackAuth,
-          });
-          envelopeKeyId = signed.envelope.keyId;
-          signedEnvelopes.push({
-            deviceId: compiled.deviceId,
-            sequence: compiled.version,
-            policyVersion: compiled.effectivePolicyVersion ?? targetVersion.versionNumber,
-            policyHash: signed.policyHash,
-            envelope: signed.envelope,
-          });
-        }
-      } else {
-        const targetConfig = (targetVersion.configuration ?? {}) as Record<string, unknown>;
-        const orgSigned = signingService.signOrganizationPolicy({
-          policyId: existing.id,
-          policyVersion: targetVersion.versionNumber,
-          sequence: resultingVersionNumber,
-          organizationId: orgId,
-          configuration: targetConfig,
-          compiledAt: rolledBackAt,
-          rollback: rollbackAuth,
-        });
-        envelopeKeyId = orgSigned.envelope.keyId;
-      }
-
-      if (!envelopeKeyId) {
-        throw new PolicySigningUnavailableError();
-      }
-
-      const maxCompiledSequence = batch.compiledPolicies.reduce(
-        (max, c) => Math.max(max, c.version),
-        resultingVersionNumber,
-      );
-      const affectedDeviceCount = batch.compiledPolicies.length + batch.asyncDeviceIds.length;
-
-      const rollbackRecord = await tx.policyRollback.create({
-        data: {
-          id: rollbackId,
-          tenantId: rlsCtx.tenantId,
-          organizationId: orgId,
-          policyId: existing.id,
-          actorId: request.user!.id,
-          previousVersionNumber: latestVersion.versionNumber,
-          targetVersionNumber: targetVersion.versionNumber,
-          targetVersionId: targetVersion.id,
-          resultingVersionNumber,
-          resultingVersionId: resultingVersion.id,
-          affectedDeviceCount,
-          maxCompiledSequence,
-          reason: dto.reason,
-          idempotencyKey,
-          requestHash,
-          envelopeKeyId,
-        },
-      });
-
-      const targetConfigHash = computePolicyConfigurationHash(
-        (targetVersion.configuration ?? {}) as Record<string, unknown>,
-      );
-
-      await this.deps.auditLogger.log({
-        action: 'POLICY_ROLLED_BACK',
-        actorId: request.user!.id,
-        targetId: existing.id,
-        organizationId: orgId,
-        source: 'WEB',
-        severity: 'WARNING',
-        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-        ipAddress: request.ip,
-        details: {
-          rollbackId: rollbackRecord.id,
-          policyId: existing.id,
-          previousVersionNumber: latestVersion.versionNumber,
-          targetVersionNumber: targetVersion.versionNumber,
-          targetVersionId: targetVersion.id,
-          resultingVersionNumber,
-          resultingVersionId: resultingVersion.id,
-          targetConfigurationSha256: targetConfigHash,
-          affectedDeviceCount,
-          maxCompiledSequence,
-          envelopeKeyId,
-          reason: dto.reason,
-        },
-      });
-
-      return {
-        idempotentReplay: false as const,
-        rollbackRecord,
-        signedEnvelopes,
-        cacheBatch: batch,
-      };
-    });
-
-    if (!txResult.idempotentReplay) {
-      await this.publishPostCommitCache(orgId, txResult.cacheBatch);
+    interface StagedDeviceCandidate {
+      compiledPolicyId: string;
+      deviceId: string;
+      organizationId: string;
+      tenantId: string;
+      compiledConfig: Record<string, unknown>;
+      policyHash: string;
+      nextSequence: number;
+      effectivePolicyVersion: number;
+      expectedPreviousCompiledId: string | null;
+      expectedPreviousSequence: number;
+      compiledAtDate: Date;
+      compiledAtIso: string;
+      rollbackMetadata: CompiledPolicyRollbackMetadata;
     }
 
-    const rec = txResult.rollbackRecord;
-    await reply.status(txResult.idempotentReplay ? 200 : 201).send({
+    type SignedRollbackEnvelope = {
+      deviceId: string;
+      sequence: number;
+      policyVersion: number;
+      policyHash: string;
+      envelope: SignedPolicyEnvelope;
+    };
+
+    const signingSignal = createRequestSigningSignal(request, reply);
+    let finalResult:
+      | {
+          idempotentReplay: true;
+          rollbackRecord: Awaited<ReturnType<PrismaClient['policyRollback']['create']>>;
+          signedEnvelopes: SignedRollbackEnvelope[];
+          cacheBatch: RecompileBatchResult;
+        }
+      | {
+          idempotentReplay: false;
+          rollbackRecord: Awaited<ReturnType<PrismaClient['policyRollback']['create']>>;
+          signedEnvelopes: SignedRollbackEnvelope[];
+          cacheBatch: RecompileBatchResult;
+        }
+      | null = null;
+
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        // ── STAGE 1: Short Read-Only Preparation Transaction (Tx 1) ────────────
+        const staged = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
+          const existing = await tx.policy.findFirst({
+            where: { id, organizationId: orgId, deletedAt: null },
+            select: { id: true, name: true, organizationId: true, tenantId: true, status: true },
+          });
+          if (!existing) {
+            throw new PolicyNotFoundError(id);
+          }
+
+          const initialVersion = await tx.policyVersion.findFirst({
+            where: { policyId: existing.id },
+            orderBy: { versionNumber: 'asc' },
+            select: { createdBy: true },
+          });
+          await this.assertCanMutatePolicy(tx, request.user!.id, orgId, {
+            id: existing.id,
+            createdBy: initialVersion?.createdBy ?? null,
+          });
+
+          // Brief read-snapshot lock — released immediately when Tx 1 exits BEFORE any signing I/O
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`policy-version:${existing.id}`}, 0))`;
+
+          const targetVersion = await tx.policyVersion.findFirst({
+            where: {
+              policyId: existing.id,
+              ...(dto.targetVersionId ? { id: dto.targetVersionId } : {}),
+              ...(dto.targetVersionNumber !== undefined
+                ? { versionNumber: dto.targetVersionNumber }
+                : {}),
+            },
+          });
+          if (!targetVersion) {
+            throw new PolicyDomainError(
+              'POLICY_VERSION_NOT_FOUND',
+              'Target policy version was not found for this policy.',
+              404,
+            );
+          }
+
+          const requestHash = crypto
+            .createHash('sha256')
+            .update(
+              canonicalJsonStringify({
+                policyId: existing.id,
+                targetVersionId: targetVersion.id,
+                targetVersionNumber: targetVersion.versionNumber,
+                reason: dto.reason,
+              }),
+            )
+            .digest('hex');
+
+          if (idempotencyKey) {
+            const priorRollback = await tx.policyRollback.findUnique({
+              where: {
+                organizationId_idempotencyKey: {
+                  organizationId: orgId,
+                  idempotencyKey,
+                },
+              },
+            });
+            if (priorRollback) {
+              if (priorRollback.requestHash !== requestHash) {
+                throw new PolicyDomainError(
+                  'ROLLBACK_IDEMPOTENCY_CONFLICT',
+                  'Idempotency key was already used for a different rollback target or reason.',
+                  409,
+                );
+              }
+              return {
+                kind: 'REPLAY' as const,
+                rollbackRecord: priorRollback,
+                policyId: existing.id,
+              };
+            }
+          }
+
+          const latestVersion = await tx.policyVersion.findFirst({
+            where: { policyId: existing.id },
+            orderBy: { versionNumber: 'desc' },
+          });
+          if (!latestVersion) {
+            throw new PolicyDomainError(
+              'POLICY_VERSION_NOT_FOUND',
+              'Policy has no existing version history to roll back from.',
+              404,
+            );
+          }
+
+          if (targetVersion.versionNumber >= latestVersion.versionNumber) {
+            throw new PolicyDomainError(
+              'INVALID_ROLLBACK_TARGET',
+              `Rollback target version (${targetVersion.versionNumber}) must be strictly older than current version (${latestVersion.versionNumber}).`,
+              400,
+            );
+          }
+
+          const resultingVersionNumber = latestVersion.versionNumber + 1;
+          const resultingVersionId = uuidv7();
+          const rollbackId = crypto.randomUUID();
+          const rolledBackAtDate = new Date();
+          const rolledBackAt = rolledBackAtDate.toISOString();
+
+          const { policyAssignments, targetDevices } = await this.resolvePolicyTargetDevicesInTx(
+            tx,
+            existing.id,
+            orgId,
+            rlsCtx.tenantId,
+          );
+
+          const allActiveAssignments =
+            targetDevices.length > 0 && targetDevices.length <= MAX_SYNC_RECOMPILE_DEVICES
+              ? await this.deps.policyAssignmentRepository.findAllActiveForOrganization(orgId)
+              : [];
+
+          const assignmentsSnapshotHash = this.computeRollbackAssignmentsSnapshotHash({
+            policyAssignments,
+            targetDevices,
+            allActiveAssignments,
+          });
+
+          const asyncDeviceIds =
+            targetDevices.length > MAX_SYNC_RECOMPILE_DEVICES ? targetDevices.map((d) => d.id) : [];
+
+          const candidateDevices: StagedDeviceCandidate[] = [];
+
+          if (targetDevices.length > 0 && targetDevices.length <= MAX_SYNC_RECOMPILE_DEVICES) {
+            const rollbackMetadata: CompiledPolicyRollbackMetadata = {
+              rollbackId,
+              policyId: existing.id,
+              targetPolicyVersion: targetVersion.versionNumber,
+              previousPolicyVersion: latestVersion.versionNumber,
+              targetVersionId: targetVersion.id,
+              reason: dto.reason,
+              actorId: request.user!.id,
+              rolledBackAt,
+            };
+
+            for (const dev of targetDevices) {
+              const devScope = {
+                id: dev.id,
+                organizationId: dev.organizationId,
+                tenantId: dev.tenantId ?? rlsCtx.tenantId,
+                siteId: dev.siteId,
+                groupIds: new Set(dev.groupMemberships.map((m) => m.groupId)),
+                assignedUserId: dev.assignments[0]?.userId ?? null,
+              };
+
+              const applicable: ApplicablePolicy[] = [];
+              for (const assignment of allActiveAssignments) {
+                if (!this.assignmentMatchesDevice(assignment, devScope)) continue;
+                const isRolledBackPolicy = assignment.policyId === existing.id;
+                const effectiveVersion = isRolledBackPolicy
+                  ? {
+                      id: resultingVersionId,
+                      policyId: existing.id,
+                      versionNumber: resultingVersionNumber,
+                      payload: (targetVersion.configuration as Record<string, unknown>) ?? {},
+                      createdBy: request.user!.id,
+                      createdAt: rolledBackAtDate,
+                    }
+                  : assignment.policy.versions[0]
+                    ? {
+                        id: assignment.policy.versions[0].id,
+                        policyId: assignment.policy.versions[0].policyId,
+                        versionNumber: assignment.policy.versions[0].versionNumber,
+                        payload:
+                          (assignment.policy.versions[0].configuration as Record<
+                            string,
+                            unknown
+                          >) ?? {},
+                        createdBy: assignment.policy.versions[0].createdBy,
+                        createdAt: assignment.policy.versions[0].createdAt,
+                      }
+                    : null;
+
+                if (!effectiveVersion) continue;
+                applicable.push({
+                  assignment: {
+                    id: assignment.id,
+                    policyId: assignment.policyId,
+                    targetType: mapPrismaTargetType(assignment.targetType),
+                    targetId: assignment.targetId,
+                    priority: assignment.priority,
+                    createdAt: assignment.createdAt,
+                  },
+                  version: effectiveVersion,
+                });
+              }
+
+              const compiledConfig = this.deps.policyCompilerService.compile(applicable);
+              const canonical = stableJsonStringify(compiledConfig);
+              const policyHash = crypto.createHash('sha256').update(canonical).digest('hex');
+              const previous = await this.deps.compiledPolicyRepository.findByDeviceId(dev.id);
+              const nextSequence = (previous?.version ?? 0) + 1;
+
+              candidateDevices.push({
+                compiledPolicyId: uuidv7(),
+                deviceId: dev.id,
+                organizationId: dev.organizationId,
+                tenantId: dev.tenantId ?? rlsCtx.tenantId,
+                compiledConfig,
+                policyHash,
+                nextSequence,
+                effectivePolicyVersion: targetVersion.versionNumber,
+                expectedPreviousCompiledId: previous?.id ?? null,
+                expectedPreviousSequence: previous?.version ?? 0,
+                compiledAtDate: rolledBackAtDate,
+                compiledAtIso: rolledBackAt,
+                rollbackMetadata,
+              });
+            }
+          }
+
+          return {
+            kind: 'PLAN' as const,
+            tenantId: rlsCtx.tenantId,
+            policyId: existing.id,
+            requestHash,
+            rollbackId,
+            rolledBackAtDate,
+            rolledBackAt,
+            expectedLatestVersionId: latestVersion.id,
+            expectedLatestVersionNumber: latestVersion.versionNumber,
+            targetVersionId: targetVersion.id,
+            targetVersionNumber: targetVersion.versionNumber,
+            targetConfiguration: (targetVersion.configuration ?? {}) as Record<string, unknown>,
+            resultingVersionId,
+            resultingVersionNumber,
+            assignmentsSnapshotHash,
+            candidateDevices,
+            asyncDeviceIds,
+          };
+        });
+
+        if (staged.kind === 'REPLAY') {
+          finalResult = {
+            idempotentReplay: true,
+            rollbackRecord: staged.rollbackRecord,
+            signedEnvelopes: [],
+            cacheBatch: { compiledPolicies: [], asyncDeviceIds: [], policyId: staged.policyId },
+          };
+          break;
+        }
+
+        // ── STAGE 2: External Asynchronous Signing (OUTSIDE DB Tx & ZERO Locks) ─
+        const signedEnvelopes: SignedRollbackEnvelope[] = [];
+        const usedKeyIds = new Set<string>();
+        let envelopeKeyId: string | null = null;
+
+        const rollbackAuth: PolicyRollbackAuthorization = {
+          targetPolicyVersion: staged.targetVersionNumber,
+          reason: dto.reason,
+        };
+
+        if (staged.candidateDevices.length > 0) {
+          for (const candidate of staged.candidateDevices) {
+            const signed = await signingService.signDevicePolicy(
+              {
+                policyId: candidate.compiledPolicyId,
+                policyVersion: candidate.effectivePolicyVersion,
+                sequence: candidate.nextSequence,
+                organizationId: orgId,
+                deviceId: candidate.deviceId,
+                configuration: candidate.compiledConfig,
+                compiledAt: candidate.compiledAtIso,
+                rollback: rollbackAuth,
+              },
+              {
+                signal: signingSignal.signal,
+                correlationId: signingSignal.correlationId,
+              },
+            );
+            envelopeKeyId = signed.envelope.keyId;
+            usedKeyIds.add(signed.envelope.keyId);
+            signedEnvelopes.push({
+              deviceId: candidate.deviceId,
+              sequence: candidate.nextSequence,
+              policyVersion: candidate.effectivePolicyVersion,
+              policyHash: signed.policyHash,
+              envelope: signed.envelope,
+            });
+          }
+        } else {
+          const orgSigned = await signingService.signOrganizationPolicy(
+            {
+              policyId: staged.policyId,
+              policyVersion: staged.targetVersionNumber,
+              sequence: staged.resultingVersionNumber,
+              organizationId: orgId,
+              configuration: staged.targetConfiguration,
+              compiledAt: staged.rolledBackAt,
+              rollback: rollbackAuth,
+            },
+            {
+              signal: signingSignal.signal,
+              correlationId: signingSignal.correlationId,
+            },
+          );
+          envelopeKeyId = orgSigned.envelope.keyId;
+          usedKeyIds.add(orgSigned.envelope.keyId);
+        }
+
+        if (!envelopeKeyId) {
+          throw new PolicySigningUnavailableError();
+        }
+
+        // ── STAGE 3: Short Atomic CAS Commit Transaction (Tx 2) ────────────────
+        const commitOutcome = await withOrgContextForOrg(
+          this.deps.prisma,
+          orgId,
+          async (tx, rlsCtx) => {
+            const existing = await tx.policy.findFirst({
+              where: { id, organizationId: orgId, deletedAt: null },
+              select: { id: true, organizationId: true, tenantId: true, status: true },
+            });
+            if (!existing) {
+              throw new PolicyNotFoundError(id);
+            }
+
+            // Re-acquire policy-version advisory lock for atomic CAS validation + writes
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`policy-version:${existing.id}`}, 0))`;
+
+            // Re-check idempotency inside Tx 2 to handle duplicate concurrent requests atomically
+            if (idempotencyKey) {
+              const priorRollback = await tx.policyRollback.findUnique({
+                where: {
+                  organizationId_idempotencyKey: {
+                    organizationId: orgId,
+                    idempotencyKey,
+                  },
+                },
+              });
+              if (priorRollback) {
+                if (priorRollback.requestHash !== staged.requestHash) {
+                  throw new PolicyDomainError(
+                    'ROLLBACK_IDEMPOTENCY_CONFLICT',
+                    'Idempotency key was already used for a different rollback target or reason.',
+                    409,
+                  );
+                }
+                return {
+                  outcome: 'REPLAY' as const,
+                  rollbackRecord: priorRollback,
+                };
+              }
+            }
+
+            // CAS 1: Verify policy latest version did not change while signing outside Tx
+            const currentLatest = await tx.policyVersion.findFirst({
+              where: { policyId: existing.id },
+              orderBy: { versionNumber: 'desc' },
+            });
+            if (
+              !currentLatest ||
+              currentLatest.id !== staged.expectedLatestVersionId ||
+              currentLatest.versionNumber !== staged.expectedLatestVersionNumber
+            ) {
+              return {
+                outcome: 'CONFLICT' as const,
+                reason: 'Policy version advanced concurrently',
+              };
+            }
+
+            // CAS 2: Verify target devices & active org policy assignments snapshot did not drift
+            const { policyAssignments: currentAssignments, targetDevices: currentDevices } =
+              await this.resolvePolicyTargetDevicesInTx(tx, existing.id, orgId, rlsCtx.tenantId);
+
+            const currentActiveAssignments =
+              currentDevices.length > 0 && currentDevices.length <= MAX_SYNC_RECOMPILE_DEVICES
+                ? await this.deps.policyAssignmentRepository.findAllActiveForOrganization(orgId)
+                : [];
+            const currentSnapshotHash = this.computeRollbackAssignmentsSnapshotHash({
+              policyAssignments: currentAssignments,
+              targetDevices: currentDevices,
+              allActiveAssignments: currentActiveAssignments,
+            });
+            if (currentSnapshotHash !== staged.assignmentsSnapshotHash) {
+              return {
+                outcome: 'CONFLICT' as const,
+                reason: 'Target devices or active policy assignments changed concurrently',
+              };
+            }
+
+            // CAS 3: Acquire deterministic sorted per-device advisory locks & verify sequence continuity
+            for (const candidate of staged.candidateDevices) {
+              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`device-policy:${candidate.deviceId}`}, 0))`;
+              const currentPrev = await this.deps.compiledPolicyRepository.findByDeviceId(
+                candidate.deviceId,
+              );
+              if (
+                (currentPrev?.id ?? null) !== candidate.expectedPreviousCompiledId ||
+                (currentPrev?.version ?? 0) !== candidate.expectedPreviousSequence
+              ) {
+                return {
+                  outcome: 'CONFLICT' as const,
+                  reason: `Device compiled policy sequence advanced concurrently for ${candidate.deviceId}`,
+                };
+              }
+            }
+
+            // Revocation-race guard: refuse commit if any signing key used in Stage 2 was revoked mid-flight
+            const inMemoryRevoked = new Set(signingService.getPublicMetadata().revokedKeyIds);
+            for (const kid of usedKeyIds) {
+              if (inMemoryRevoked.has(kid)) {
+                throw new PolicySigningUnavailableError(
+                  'Policy signing key was revoked while rollback signing was in flight; rollback aborted without state mutation.',
+                );
+              }
+            }
+            if (typeof tx.policyTrustKey?.findFirst === 'function') {
+              const revokedInDb = await tx.policyTrustKey.findFirst({
+                where: {
+                  organizationId: orgId,
+                  role: 'POLICY_SIGNING',
+                  keyId: { in: Array.from(usedKeyIds) },
+                  status: 'REVOKED',
+                },
+                select: { keyId: true },
+              });
+              if (revokedInDb) {
+                throw new PolicySigningUnavailableError(
+                  'Policy signing key was revoked in trust inventory while rollback signing was in flight; rollback aborted.',
+                );
+              }
+            }
+
+            // All CAS and revocation preconditions verified — persist atomically!
+            const resultingVersion = await tx.policyVersion.create({
+              data: {
+                id: staged.resultingVersionId,
+                policyId: existing.id,
+                versionNumber: staged.resultingVersionNumber,
+                configuration: staged.targetConfiguration as Prisma.InputJsonValue,
+                createdBy: request.user!.id,
+                isRollback: true,
+                rollbackFromVersionNumber: staged.expectedLatestVersionNumber,
+                rollbackTargetVersionNumber: staged.targetVersionNumber,
+                rollbackTargetVersionId: staged.targetVersionId,
+                rollbackReason: dto.reason,
+              },
+            });
+
+            await tx.policy.update({
+              where: { id: existing.id },
+              data: { updatedAt: new Date() },
+            });
+
+            const persistedCompiled: CompiledPolicy[] = [];
+            for (const candidate of staged.candidateDevices) {
+              const saved = await this.deps.compiledPolicyRepository.create({
+                id: candidate.compiledPolicyId,
+                deviceId: candidate.deviceId,
+                organizationId: candidate.organizationId,
+                tenantId: candidate.tenantId,
+                policyHash: candidate.policyHash,
+                payloadSha256: candidate.policyHash,
+                configuration: candidate.compiledConfig as Prisma.InputJsonValue,
+                version: candidate.nextSequence,
+                effectivePolicyVersion: candidate.effectivePolicyVersion,
+                compiledAt: candidate.compiledAtDate,
+                rollbackMetadata: candidate.rollbackMetadata as unknown as Prisma.InputJsonValue,
+              });
+              persistedCompiled.push(saved);
+            }
+
+            const maxCompiledSequence = persistedCompiled.reduce(
+              (max, c) => Math.max(max, c.version),
+              staged.resultingVersionNumber,
+            );
+            const affectedDeviceCount = persistedCompiled.length + staged.asyncDeviceIds.length;
+
+            const rollbackRecord = await tx.policyRollback.create({
+              data: {
+                id: staged.rollbackId,
+                tenantId: rlsCtx.tenantId,
+                organizationId: orgId,
+                policyId: existing.id,
+                actorId: request.user!.id,
+                previousVersionNumber: staged.expectedLatestVersionNumber,
+                targetVersionNumber: staged.targetVersionNumber,
+                targetVersionId: staged.targetVersionId,
+                resultingVersionNumber: staged.resultingVersionNumber,
+                resultingVersionId: resultingVersion.id,
+                affectedDeviceCount,
+                maxCompiledSequence,
+                reason: dto.reason,
+                idempotencyKey,
+                requestHash: staged.requestHash,
+                envelopeKeyId,
+              },
+            });
+
+            const targetConfigHash = computePolicyConfigurationHash(staged.targetConfiguration);
+
+            await this.deps.auditLogger.log({
+              action: 'POLICY_ROLLED_BACK',
+              actorId: request.user!.id,
+              targetId: existing.id,
+              organizationId: orgId,
+              source: 'WEB',
+              severity: 'WARNING',
+              correlationId: (request.headers['x-correlation-id'] as string) ?? null,
+              ipAddress: request.ip,
+              details: {
+                rollbackId: rollbackRecord.id,
+                policyId: existing.id,
+                previousVersionNumber: staged.expectedLatestVersionNumber,
+                targetVersionNumber: staged.targetVersionNumber,
+                targetVersionId: staged.targetVersionId,
+                resultingVersionNumber: staged.resultingVersionNumber,
+                resultingVersionId: resultingVersion.id,
+                targetConfigurationSha256: targetConfigHash,
+                affectedDeviceCount,
+                maxCompiledSequence,
+                envelopeKeyId,
+                reason: dto.reason,
+              },
+            });
+
+            return {
+              outcome: 'COMMITTED' as const,
+              rollbackRecord,
+              cacheBatch: {
+                compiledPolicies: persistedCompiled,
+                asyncDeviceIds: staged.asyncDeviceIds,
+                policyId: existing.id,
+              },
+            };
+          },
+        );
+
+        if (commitOutcome.outcome === 'REPLAY') {
+          finalResult = {
+            idempotentReplay: true,
+            rollbackRecord: commitOutcome.rollbackRecord,
+            signedEnvelopes: [],
+            cacheBatch: { compiledPolicies: [], asyncDeviceIds: [], policyId: staged.policyId },
+          };
+          break;
+        }
+
+        if (commitOutcome.outcome === 'COMMITTED') {
+          finalResult = {
+            idempotentReplay: false,
+            rollbackRecord: commitOutcome.rollbackRecord,
+            signedEnvelopes,
+            cacheBatch: commitOutcome.cacheBatch,
+          };
+          break;
+        }
+
+        // CAS CONFLICT: Stale pre-signed envelopes are discarded (NEVER committed).
+        if (attempt >= maxAttempts) {
+          throw new PolicyDomainError(
+            'POLICY_ROLLBACK_CONFLICT',
+            'Policy state changed concurrently while signing rollback; stale pre-signed envelopes were rejected. Please retry.',
+            409,
+          );
+        }
+      }
+    } finally {
+      signingSignal.cleanup();
+    }
+
+    if (!finalResult) {
+      throw new PolicyDomainError(
+        'POLICY_ROLLBACK_CONFLICT',
+        'Policy rollback could not be committed due to concurrent modifications.',
+        409,
+      );
+    }
+
+    if (!finalResult.idempotentReplay) {
+      await this.publishPostCommitCache(orgId, finalResult.cacheBatch);
+    }
+
+    const rec = finalResult.rollbackRecord;
+    await reply.status(finalResult.idempotentReplay ? 200 : 201).send({
       success: true,
       data: {
         rollbackId: rec.id,
-        idempotentReplay: txResult.idempotentReplay,
+        idempotentReplay: finalResult.idempotentReplay,
         policyId: rec.policyId,
         organizationId: rec.organizationId,
         actorId: rec.actorId,
@@ -1252,7 +1682,7 @@ export class AdminPolicyController {
         affectedDeviceCount: rec.affectedDeviceCount,
         maxCompiledSequence: rec.maxCompiledSequence,
         envelopeKeyId: rec.envelopeKeyId,
-        signedEnvelopes: txResult.signedEnvelopes,
+        signedEnvelopes: finalResult.signedEnvelopes,
         createdAt: rec.createdAt.toISOString(),
       },
     });

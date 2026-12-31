@@ -178,7 +178,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     expect(a).toBe(b);
   });
 
-  it('rejects tampered payload, invalid signature, malformed signature, wrong org/device, unknown/revoked keys, unsupported version, replay, and unauthorized rollback', () => {
+  it('rejects tampered payload, invalid signature, malformed signature, wrong org/device, unknown/revoked keys, unsupported version, replay, and unauthorized rollback', async () => {
     const ts = makeTrustStore();
     const svc = new PolicySigningService({
       keyId: 'policy-signing-test-v1',
@@ -186,7 +186,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
       allowTestKeys: true,
     });
 
-    const { envelope: env1 } = svc.signDevicePolicy({
+    const { envelope: env1 } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 3,
       sequence: 3,
@@ -278,7 +278,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     );
 
     // 6. Modified organizationId (signed for different org)
-    const { envelope: otherOrgEnv } = svc.signDevicePolicy({
+    const { envelope: otherOrgEnv } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 4,
       sequence: 4,
@@ -294,7 +294,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     );
 
     // 7. Modified device audience (signed for different device)
-    const { envelope: otherDevEnv } = svc.signDevicePolicy({
+    const { envelope: otherDevEnv } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 4,
       sequence: 4,
@@ -315,7 +315,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
       privateKeyHex: TEST_SEED_V1,
       allowTestKeys: true,
     });
-    const { envelope: unkEnv } = unkSvc.signDevicePolicy({
+    const { envelope: unkEnv } = await unkSvc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 4,
       sequence: 4,
@@ -335,7 +335,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
       privateKeyHex: TEST_SEED_REVOKED,
       allowTestKeys: true,
     });
-    const { envelope: revEnv } = revSvc.signDevicePolicy({
+    const { envelope: revEnv } = await revSvc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 4,
       sequence: 4,
@@ -350,7 +350,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     );
 
     // 10. Replay of older envelope (sequence 1 < 3)
-    const { envelope: staleEnv } = svc.signDevicePolicy({
+    const { envelope: staleEnv } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 1,
       sequence: 1,
@@ -365,7 +365,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     );
 
     // 11. Unauthorized rollback (sequence 4 > 3, policyVersion 1 < 3 without rollback auth)
-    const { envelope: unauthRb } = svc.signDevicePolicy({
+    const { envelope: unauthRb } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 1,
       sequence: 4,
@@ -380,7 +380,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     );
 
     // 12. Authorized administrative rollback succeeds cleanly
-    const { envelope: authRb } = svc.signDevicePolicy({
+    const { envelope: authRb } = await svc.signDevicePolicy({
       policyId: 'pol-1',
       policyVersion: 1,
       sequence: 4,
@@ -406,11 +406,11 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     expect(verifiedRb.payload.sequence).toBe(4);
   });
 
-  it('redacts private key material, fails closed when unavailable/revoked, and supports key rotation', () => {
+  it('redacts private key material, fails closed when unavailable/revoked, and supports key rotation', async () => {
     // Unconfigured service fails closed with HTTP 503
     const unconfigured = new PolicySigningService({});
     expect(unconfigured.isAvailable()).toBe(false);
-    expect(() =>
+    await expect(
       unconfigured.signDevicePolicy({
         policyId: 'pol-1',
         policyVersion: 1,
@@ -420,7 +420,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
         configuration: {},
         compiledAt: new Date(),
       }),
-    ).toThrowError(PolicySigningUnavailableError);
+    ).rejects.toThrowError(PolicySigningUnavailableError);
 
     // Configured service redacts private key in JSON & util.inspect
     const svc = new PolicySigningService({
@@ -442,7 +442,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
     // Revoking active key transitions immediately to fail-closed unavailable
     svc.revokeKeyId('policy-signing-test-v2');
     expect(svc.isAvailable()).toBe(false);
-    expect(() =>
+    await expect(
       svc.signDevicePolicy({
         policyId: 'pol-1',
         policyVersion: 2,
@@ -452,7 +452,7 @@ describe('VEYONIX-T0M.8 — Signed Policy Envelope Protocol & Cross-Language Vec
         configuration: {},
         compiledAt: new Date(),
       }),
-    ).toThrowError(PolicySigningUnavailableError);
+    ).rejects.toThrowError(PolicySigningUnavailableError);
   });
 
   it('blocks test-only policy signing keys and RFC 8032 test seeds in production/staging env validation', () => {

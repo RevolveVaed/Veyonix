@@ -71,9 +71,7 @@ import { PrismaPolicyAssignmentRepository } from '@modules/policies/infrastructu
 import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure/prisma/PrismaCompiledPolicyRepository';
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
 import { RedisTrustBundleCache } from '@modules/policies/infrastructure/redis/RedisTrustBundleCache';
-import { PolicySigningService } from '@modules/policies/infrastructure/crypto/PolicySigningService';
-import { TrustBundleSigningService } from '@modules/policies/infrastructure/crypto/TrustBundleSigningService';
-import { computePublicKeyFingerprint } from '@modules/policies/infrastructure/crypto/TrustBundleCrypto';
+import { initializeSigningRuntime } from '@modules/policies/infrastructure/crypto/SigningProviderFactory';
 import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
 import { TrustLifecycleController } from '@modules/policies/presentation/controllers/TrustLifecycleController';
@@ -137,6 +135,12 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
 
   redis.on('connect', () => app.log.info('✅ Redis connected'));
   redis.on('error', (err: Error) => app.log.error(err, '❌ Redis error'));
+
+  // Eagerly construct, initialize, and cross-validate Ed25519 signing providers before serving traffic (T0M.31)
+  const signingRuntime = await initializeSigningRuntime({
+    env,
+    logger: app.log,
+  });
 
   container.register({
     // Core Infrastructure
@@ -218,94 +222,10 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
 
     // ── Policies: Compiler, Signer, Repositories, Cache & Controllers ──
     policyCompilerService: asClass(PolicyCompilerService).singleton(),
-    policySigningService: asFunction((dependencies: { env: typeof env }) => {
-      const revokedKeyIds = dependencies.env.POLICY_SIGNING_REVOKED_KEY_IDS
-        ? dependencies.env.POLICY_SIGNING_REVOKED_KEY_IDS.split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
-      const trustPeerFingerprint = dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX
-        ? computePublicKeyFingerprint(dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX)
-        : null;
-      const disallowedPeerKeyIds = dependencies.env.TRUST_ANCHOR_KEY_ID
-        ? [dependencies.env.TRUST_ANCHOR_KEY_ID]
-        : [];
-      const service = new PolicySigningService({
-        keyId: dependencies.env.POLICY_SIGNING_KEY_ID,
-        privateKeyHex: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_HEX,
-        privateKeyPem: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_PEM,
-        privateKeyFile: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_FILE,
-        revokedKeyIds,
-        allowTestKeys:
-          dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
-        disallowedPeerFingerprint: trustPeerFingerprint,
-        disallowedPeerKeyIds,
-      });
-      const meta = service.getPublicMetadata();
-      if (meta.available) {
-        app.log.info(
-          { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint },
-          'Policy signing service initialized (Ed25519 VEYONIX-POLICY-ENVELOPE-V1)',
-        );
-      } else {
-        app.log.warn(
-          { available: false },
-          'Policy signing service unavailable — agent policy delivery endpoints will fail closed (HTTP 503)',
-        );
-      }
-      return service;
-    }).singleton(),
-    trustBundleSigningService: asFunction(
-      (dependencies: { env: typeof env; policySigningService: PolicySigningService }) => {
-        const revokedKeyIds = dependencies.env.TRUST_ANCHOR_REVOKED_KEY_IDS
-          ? dependencies.env.TRUST_ANCHOR_REVOKED_KEY_IDS.split(',')
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-        const policyMeta = dependencies.policySigningService.getPublicMetadata();
-        const isOfflineCeremony =
-          dependencies.env.TRUST_ANCHOR_PROVIDER === 'OFFLINE_CEREMONY' ||
-          Boolean(dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX);
-        const service = new TrustBundleSigningService({
-          providerKind: isOfflineCeremony ? 'OFFLINE_CEREMONY' : 'LOCAL_DEV_ENV',
-          keyId: dependencies.env.TRUST_ANCHOR_KEY_ID,
-          publicKeyHex: dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX,
-          privateKeyHex: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_HEX,
-          privateKeyPem: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_PEM,
-          privateKeyFile: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_FILE,
-          revokedKeyIds,
-          allowTestKeys:
-            dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
-          disallowedPolicyKeyId: policyMeta.keyId,
-          disallowedPolicyKeyFingerprint: policyMeta.keyFingerprint,
-        });
-        const meta = service.getPublicMetadata();
-        // Symmetrically enforce cross-role separation on PolicySigningService as well
-        if (meta.keyId || meta.keyFingerprint) {
-          dependencies.policySigningService.enforcePeerRoleSeparation({
-            peerKeyId: meta.keyId,
-            peerKeyFingerprint: meta.keyFingerprint,
-          });
-        }
-        if (meta.available) {
-          app.log.info(
-            { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint },
-            'Trust bundle signing service initialized (Ed25519 VEYONIX-TRUST-BUNDLE-V1)',
-          );
-        } else if (service.isOfflineOnly() && meta.keyId) {
-          app.log.info(
-            { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint, offlineOnly: true },
-            'Trust anchor public verification metadata loaded in OFFLINE_CEREMONY mode (online signing disabled)',
-          );
-        } else {
-          app.log.warn(
-            { available: false },
-            'Trust bundle signing service unavailable — trust bundle publication endpoints will fail closed (HTTP 503)',
-          );
-        }
-        return service;
-      },
-    ).singleton(),
+    policySigningProvider: asValue(signingRuntime.policyProvider),
+    trustAnchorProvider: asValue(signingRuntime.trustAnchorProvider),
+    policySigningService: asValue(signingRuntime.policySigningService),
+    trustBundleSigningService: asValue(signingRuntime.trustBundleSigningService),
     policyRepository: asClass(PrismaPolicyRepository).classic().singleton(),
     policyAssignmentRepository: asClass(PrismaPolicyAssignmentRepository).classic().singleton(),
     compiledPolicyRepository: asClass(PrismaCompiledPolicyRepository).classic().singleton(),
@@ -355,7 +275,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     await disposeRequestScope(request);
   });
 
-  // Cleanup all application-owned resources on close (BullMQ queues → Prisma → Redis)
+  // Cleanup all application-owned resources on close (BullMQ queues → Signing providers → Prisma → Redis)
   app.addHook('onClose', async () => {
     const queueReport = await closeAllQueues();
     if (queueReport.failures.length > 0) {
@@ -371,6 +291,13 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
       );
     } else if (!queueReport.alreadyClosed) {
       app.log.info({ closedCount: queueReport.closedCount }, 'BullMQ queues closed');
+    }
+
+    try {
+      await signingRuntime.close();
+      app.log.info('Signing providers closed');
+    } catch (err) {
+      app.log.error({ err }, 'Error closing signing providers during shutdown');
     }
 
     await managedPrisma.disconnect();

@@ -41,6 +41,34 @@ export type SigningKeyRole = 'POLICY_SIGNING' | 'TRUST_ANCHOR';
 export type SigningProviderStatus =
   'HEALTHY' | 'UNINITIALIZED' | 'UNAVAILABLE' | 'REVOKED' | 'OFFLINE_ONLY';
 
+export type SigningErrorCode =
+  | 'SIGNING_PROVIDER_UNAVAILABLE'
+  | 'SIGNING_PROVIDER_TIMEOUT'
+  | 'SIGNING_PROVIDER_CANCELLED'
+  | 'SIGNING_PROVIDER_UNINITIALIZED'
+  | 'SIGNING_PROVIDER_KEY_REVOKED'
+  | 'SIGNING_PROVIDER_KEY_MISMATCH'
+  | 'SIGNING_PROVIDER_KEY_POLICY_VIOLATION'
+  | 'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED'
+  | 'SIGNING_PROVIDER_CLOSED'
+  | 'OFFLINE_SIGNING_REQUIRED';
+
+export interface SigningRequestOptions {
+  /** Caller cancellation signal (e.g., Fastify request abort). */
+  signal?: AbortSignal;
+  /** Per-call timeout ceiling in milliseconds. */
+  timeoutMs?: number;
+  /** Optional request correlation identifier for redacted server diagnostics. */
+  correlationId?: string;
+}
+
+export interface SigningHealthCheckOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export const DEFAULT_SIGNING_PROVIDER_TIMEOUT_MS = 5000;
+
 /** AWS KMS `ECC_NIST_EDWARDS25519` + `ED25519_SHA_512` (`MessageType: RAW`) hard payload ceiling. */
 export const AWS_KMS_ED25519_RAW_MAX_BYTES = 4096;
 
@@ -106,14 +134,178 @@ export interface Ed25519SigningProvider {
   readonly hardwareBacked: boolean;
   readonly maxRawPayloadBytes: number | null;
 
+  initialize?(options?: SigningHealthCheckOptions): Promise<void>;
   isAvailable(): boolean;
   getKeyId(): string | null;
   getPublicKeyHex(): string | null;
   getKeyFingerprint(): string | null;
   getRevokedKeyIds(): string[];
   revokeKeyId(keyId: string): void;
-  healthCheck(): Promise<SigningProviderHealth>;
-  signRawMessage(message: Buffer): Promise<Ed25519SignatureResult>;
+  healthCheck(options?: SigningHealthCheckOptions): Promise<SigningProviderHealth>;
+  signRawMessage(message: Buffer, options?: SigningRequestOptions): Promise<Ed25519SignatureResult>;
+  close(): Promise<void>;
+}
+
+function clampTimeoutMs(
+  timeoutMs?: number,
+  fallback = DEFAULT_SIGNING_PROVIDER_TIMEOUT_MS,
+): number {
+  const effective = timeoutMs ?? fallback;
+  if (!Number.isFinite(effective) || effective <= 0) {
+    return fallback;
+  }
+  return Math.max(10, Math.min(effective, 60_000));
+}
+
+/**
+ * Wraps an asynchronous provider/transport operation with deterministic timeout
+ * and caller `AbortSignal` propagation (T0M.31). Cleans up timers and abort
+ * listeners unconditionally in `finally` to prevent leaks across long-lived pools.
+ */
+export async function runWithTimeoutAndAbort<T>(
+  operation: (linkedSignal: AbortSignal) => Promise<T>,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    defaultTimeoutMs?: number;
+    providerKind: SigningProviderKind;
+    operationLabel: string;
+  },
+): Promise<T> {
+  if (options.signal?.aborted) {
+    throw new SigningProviderUnavailableError(
+      `Signing provider operation '${options.operationLabel}' cancelled by caller.`,
+      'SIGNING_PROVIDER_CANCELLED',
+    );
+  }
+
+  const timeoutMs = clampTimeoutMs(options.timeoutMs, options.defaultTimeoutMs);
+  const linkedController = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onCallerAbort: (() => void) | null = null;
+
+  const racePromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      linkedController.abort(new Error('timeout'));
+      reject(
+        new SigningProviderUnavailableError(
+          `External ${options.providerKind} ${options.operationLabel} timed out; refusing unsigned operation and local fallback.`,
+          'SIGNING_PROVIDER_TIMEOUT',
+          `${options.operationLabel} exceeded ${timeoutMs}ms deadline`,
+        ),
+      );
+    }, timeoutMs);
+    timer.unref();
+
+    if (options.signal) {
+      onCallerAbort = () => {
+        linkedController.abort(options.signal?.reason ?? new Error('aborted'));
+        reject(
+          new SigningProviderUnavailableError(
+            `External ${options.providerKind} ${options.operationLabel} cancelled by caller.`,
+            'SIGNING_PROVIDER_CANCELLED',
+          ),
+        );
+      };
+      options.signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  });
+
+  try {
+    return await Promise.race([operation(linkedController.signal), racePromise]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    if (options.signal && onCallerAbort) {
+      options.signal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
+/**
+ * Explicit fail-closed null-object provider when signing keys/providers are not configured.
+ * Guarantees deterministic `UNAVAILABLE` health reporting and HTTP 503 rejection on sign.
+ */
+export class UnconfiguredEd25519Provider implements Ed25519SigningProvider {
+  public readonly kind: SigningProviderKind = 'LOCAL_DEV_ENV';
+  public readonly role: SigningKeyRole;
+  public readonly hardwareBacked = false;
+  public readonly maxRawPayloadBytes = null;
+
+  private readonly reason: string;
+  private closed = false;
+
+  constructor(role: SigningKeyRole, reason?: string) {
+    this.role = role;
+    this.reason = reason ?? `${role} signing provider is not configured.`;
+  }
+
+  public async initialize(): Promise<void> {
+    // Nothing to initialize; remains fail-closed unavailable
+  }
+
+  public isAvailable(): boolean {
+    return false;
+  }
+
+  public getKeyId(): string | null {
+    return null;
+  }
+
+  public getPublicKeyHex(): string | null {
+    return null;
+  }
+
+  public getKeyFingerprint(): string | null {
+    return null;
+  }
+
+  public getRevokedKeyIds(): string[] {
+    return [];
+  }
+
+  public revokeKeyId(_keyId: string): void {
+    // No active key to revoke
+  }
+
+  public async healthCheck(): Promise<SigningProviderHealth> {
+    return {
+      providerKind: this.kind,
+      role: this.role,
+      algorithm: 'Ed25519',
+      hardwareBacked: false,
+      available: false,
+      status: 'UNAVAILABLE',
+      keyId: null,
+      publicKeyHex: null,
+      keyFingerprint: null,
+      maxRawPayloadBytes: null,
+      revokedKeyIds: [],
+      detail: this.closed ? `${this.role} signing provider has been closed.` : this.reason,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  public async signRawMessage(
+    _message: Buffer,
+    options?: SigningRequestOptions,
+  ): Promise<Ed25519SignatureResult> {
+    if (options?.signal?.aborted) {
+      throw new SigningProviderUnavailableError(
+        `${this.role} signing request cancelled by caller.`,
+        'SIGNING_PROVIDER_CANCELLED',
+      );
+    }
+    throw new SigningProviderUnavailableError(
+      this.closed ? `${this.role} signing provider has been closed.` : this.reason,
+      this.closed ? 'SIGNING_PROVIDER_CLOSED' : 'SIGNING_PROVIDER_UNAVAILABLE',
+    );
+  }
+
+  public async close(): Promise<void> {
+    this.closed = true;
+  }
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -140,9 +332,10 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
 
   private activeKeyId: string | null = null;
   private activeKey: ParsedEd25519SigningKey | null = null;
+  private closed = false;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
-  private readonly disallowedPeerFingerprint: string | null;
+  private disallowedPeerFingerprint: string | null;
   private readonly disallowedPeerKeyIds: Set<string>;
   private unavailableReason: string | null = null;
 
@@ -200,7 +393,9 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
       throw new Error(`Refusing to activate revoked ${this.role} key '${keyId}'.`);
     }
     if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
-      throw new Error(`Refusing to activate test/dev ${this.role} key '${keyId}' in production.`);
+      throw new Error(
+        `Refusing to activate development/test-only ${this.role} key '${keyId}' in production.`,
+      );
     }
     if (this.disallowedPeerKeyIds.has(keyId)) {
       throw new Error(
@@ -242,8 +437,35 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
     this.unavailableReason = reason;
   }
 
+  public async initialize(): Promise<void> {
+    // Local keys are parsed synchronously on construction / rotateKey
+  }
+
+  public enforcePeerRoleSeparation(params: {
+    peerKeyId?: string | null;
+    peerKeyFingerprint?: string | null;
+  }): void {
+    const peerKeyId = params.peerKeyId?.trim();
+    const peerFp = params.peerKeyFingerprint?.trim().toLowerCase() ?? null;
+    if (peerKeyId) {
+      this.disallowedPeerKeyIds.add(peerKeyId);
+    }
+    if (peerFp) {
+      this.disallowedPeerFingerprint = peerFp;
+    }
+    if (
+      (peerKeyId && this.activeKeyId === peerKeyId) ||
+      (peerFp && this.activeKey?.keyFingerprint.toLowerCase() === peerFp)
+    ) {
+      this.activeKeyId = null;
+      this.activeKey = null;
+      this.unavailableReason = `${this.role} key violated cross-role separation; fail-closed.`;
+    }
+  }
+
   public isAvailable(): boolean {
     return (
+      !this.closed &&
       this.activeKeyId !== null &&
       this.activeKey !== null &&
       !this.revokedKeyIds.has(this.activeKeyId)
@@ -298,7 +520,22 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
     };
   }
 
-  public async signRawMessage(message: Buffer): Promise<Ed25519SignatureResult> {
+  public async signRawMessage(
+    message: Buffer,
+    options?: SigningRequestOptions,
+  ): Promise<Ed25519SignatureResult> {
+    if (options?.signal?.aborted) {
+      throw new SigningProviderUnavailableError(
+        `${this.role} signing request cancelled by caller.`,
+        'SIGNING_PROVIDER_CANCELLED',
+      );
+    }
+    if (this.closed) {
+      throw new SigningProviderUnavailableError(
+        `${this.role} signing provider has been closed.`,
+        'SIGNING_PROVIDER_CLOSED',
+      );
+    }
     if (!this.isAvailable() || !this.activeKey || !this.activeKeyId) {
       throw new SigningProviderUnavailableError(
         this.unavailableReason ?? `${this.role} signing provider unavailable.`,
@@ -313,6 +550,13 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
       keyFingerprint: this.activeKey.keyFingerprint,
       signatureHex,
     };
+  }
+
+  public async close(): Promise<void> {
+    this.closed = true;
+    this.activeKeyId = null;
+    this.activeKey = null;
+    this.unavailableReason = `${this.role} signing provider closed.`;
   }
 
   public toJSON(): Record<string, unknown> {
@@ -338,9 +582,14 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
  */
 export interface ExternalEd25519KmsTransport {
   readonly transportName: string;
-  getPublicKeyHex(externalKeyRef: string): Promise<string>;
-  signPureEd25519(externalKeyRef: string, rawMessage: Buffer): Promise<Buffer>;
-  ping(): Promise<{ ok: boolean; detail: string }>;
+  getPublicKeyHex(externalKeyRef: string, options?: SigningHealthCheckOptions): Promise<string>;
+  signPureEd25519(
+    externalKeyRef: string,
+    rawMessage: Buffer,
+    options?: SigningRequestOptions,
+  ): Promise<Buffer>;
+  ping(options?: SigningHealthCheckOptions): Promise<{ ok: boolean; detail: string }>;
+  close?(): Promise<void>;
 }
 
 export interface RotateExternalKeyOptions {
@@ -378,9 +627,11 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
   private readonly expectedInitialKeyFingerprint: string | null;
   private activeSlot: ActiveExternalKeySlot | null = null;
   private activeKeyRevoked = false;
+  private closed = false;
+  private readonly defaultTimeoutMs: number;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
-  private readonly disallowedPeerFingerprint: string | null;
+  private disallowedPeerFingerprint: string | null;
   private readonly disallowedPeerKeyIds: Set<string>;
   private readonly transport: ExternalEd25519KmsTransport;
 
@@ -404,6 +655,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     disallowedPeerKeyIds?: string[];
     expectedPublicKeyHex?: string;
     expectedKeyFingerprint?: string;
+    defaultTimeoutMs?: number;
   }) {
     const keyId = params.keyId.trim();
     const externalKeyRef = params.externalKeyRef.trim();
@@ -416,6 +668,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     this.role = params.role;
     this.hardwareBacked = params.hardwareBacked;
     this.maxRawPayloadBytes = params.kind === 'AWS_KMS' ? AWS_KMS_ED25519_RAW_MAX_BYTES : null;
+    this.defaultTimeoutMs = clampTimeoutMs(params.defaultTimeoutMs);
     this.allowTestKeys = params.allowTestKeys ?? false;
     this.disallowedPeerFingerprint = params.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
     this.disallowedPeerKeyIds = new Set(
@@ -452,8 +705,16 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
       expectedPublicKeyHex?: string | null;
       expectedKeyFingerprint?: string | null;
       selfVerifyProbe: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     },
   ): Promise<ActiveExternalKeySlot> {
+    if (this.closed) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} signing provider has been closed.`,
+        'SIGNING_PROVIDER_CLOSED',
+      );
+    }
     validatePolicyKeyId(keyId);
     if (!externalKeyRef) {
       throw new SigningProviderUnavailableError(
@@ -483,8 +744,25 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
 
     let pubHex: string;
     try {
-      pubHex = (await this.transport.getPublicKeyHex(externalKeyRef)).trim().toLowerCase();
+      const rawPub = await runWithTimeoutAndAbort(
+        (linkedSignal) =>
+          this.transport.getPublicKeyHex(externalKeyRef, {
+            signal: linkedSignal,
+            timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+          }),
+        {
+          signal: options.signal,
+          timeoutMs: options.timeoutMs,
+          defaultTimeoutMs: this.defaultTimeoutMs,
+          providerKind: this.kind,
+          operationLabel: 'public key retrieval',
+        },
+      );
+      pubHex = rawPub.trim().toLowerCase();
     } catch (err) {
+      if (err instanceof SigningProviderUnavailableError) {
+        throw err;
+      }
       throw new SigningProviderUnavailableError(
         `External ${this.kind} public key retrieval failed; refusing unsigned operation and local fallback.`,
         'SIGNING_PROVIDER_UNAVAILABLE',
@@ -535,8 +813,24 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
       const probeMessage = Buffer.from(`${ROTATION_PROBE_DOMAIN}:${this.role}:${keyId}`, 'utf8');
       let probeSig: Buffer;
       try {
-        probeSig = await this.transport.signPureEd25519(externalKeyRef, probeMessage);
+        probeSig = await runWithTimeoutAndAbort(
+          (linkedSignal) =>
+            this.transport.signPureEd25519(externalKeyRef, probeMessage, {
+              signal: linkedSignal,
+              timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+            }),
+          {
+            signal: options.signal,
+            timeoutMs: options.timeoutMs,
+            defaultTimeoutMs: this.defaultTimeoutMs,
+            providerKind: this.kind,
+            operationLabel: 'candidate probe signing',
+          },
+        );
       } catch (err) {
+        if (err instanceof SigningProviderUnavailableError) {
+          throw err;
+        }
         throw new SigningProviderUnavailableError(
           `External ${this.kind} candidate key probe signing failed; previous active key preserved.`,
           'SIGNING_PROVIDER_UNAVAILABLE',
@@ -596,7 +890,13 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     return total;
   }
 
-  public async initialize(): Promise<void> {
+  public async initialize(options?: SigningHealthCheckOptions): Promise<void> {
+    if (this.closed) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} signing provider has been closed.`,
+        'SIGNING_PROVIDER_CLOSED',
+      );
+    }
     if (this.activeKeyRevoked || !this.configuredKeyId || !this.configuredExternalKeyRef) {
       throw new SigningProviderUnavailableError('No active external KMS/HSM key configured.');
     }
@@ -607,9 +907,34 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
         expectedPublicKeyHex: this.expectedInitialPublicKeyHex,
         expectedKeyFingerprint: this.expectedInitialKeyFingerprint,
         selfVerifyProbe: false,
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
       },
     );
     this.activeSlot = candidate;
+  }
+
+  public enforcePeerRoleSeparation(params: {
+    peerKeyId?: string | null;
+    peerKeyFingerprint?: string | null;
+  }): void {
+    const peerKeyId = params.peerKeyId?.trim();
+    const peerFp = params.peerKeyFingerprint?.trim().toLowerCase() ?? null;
+    if (peerKeyId) {
+      this.disallowedPeerKeyIds.add(peerKeyId);
+    }
+    if (peerFp) {
+      this.disallowedPeerFingerprint = peerFp;
+    }
+    if (
+      this.activeSlot &&
+      ((peerKeyId && this.activeSlot.keyId === peerKeyId) ||
+        (peerFp && this.activeSlot.keyFingerprint.toLowerCase() === peerFp))
+    ) {
+      const prevId = this.activeSlot.keyId;
+      this.activeSlot = null;
+      this.scheduleSafeRetirement(prevId);
+    }
   }
 
   /**
@@ -682,26 +1007,37 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
 
   public isAvailable(): boolean {
     const slot = this.activeSlot;
-    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId);
+    return (
+      !this.closed && slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+    );
   }
 
   public getKeyId(): string | null {
     const slot = this.activeSlot;
-    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+    return !this.closed &&
+      slot !== null &&
+      !this.activeKeyRevoked &&
+      !this.revokedKeyIds.has(slot.keyId)
       ? slot.keyId
       : null;
   }
 
   public getPublicKeyHex(): string | null {
     const slot = this.activeSlot;
-    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+    return !this.closed &&
+      slot !== null &&
+      !this.activeKeyRevoked &&
+      !this.revokedKeyIds.has(slot.keyId)
       ? slot.publicKeyHex
       : null;
   }
 
   public getKeyFingerprint(): string | null {
     const slot = this.activeSlot;
-    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+    return !this.closed &&
+      slot !== null &&
+      !this.activeKeyRevoked &&
+      !this.revokedKeyIds.has(slot.keyId)
       ? slot.keyFingerprint
       : null;
   }
@@ -726,8 +1062,26 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     }
   }
 
-  public async healthCheck(): Promise<SigningProviderHealth> {
+  public async healthCheck(options?: SigningHealthCheckOptions): Promise<SigningProviderHealth> {
     const checkedAt = new Date().toISOString();
+    if (this.closed) {
+      return {
+        providerKind: this.kind,
+        role: this.role,
+        algorithm: 'Ed25519',
+        hardwareBacked: this.hardwareBacked,
+        available: false,
+        status: 'UNAVAILABLE',
+        keyId: null,
+        publicKeyHex: null,
+        keyFingerprint: null,
+        maxRawPayloadBytes: this.maxRawPayloadBytes,
+        revokedKeyIds: this.getRevokedKeyIds(),
+        detail: `External ${this.kind} signing provider has been closed.`,
+        checkedAt,
+      };
+    }
+
     const slot = this.activeSlot;
     if (
       this.activeKeyRevoked ||
@@ -770,8 +1124,21 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     }
 
     try {
-      const pingRes = await this.transport.ping();
-      const healthy = Boolean(pingRes.ok);
+      const pingRes = await runWithTimeoutAndAbort(
+        (linkedSignal) =>
+          this.transport.ping({
+            signal: linkedSignal,
+            timeoutMs: options?.timeoutMs ?? this.defaultTimeoutMs,
+          }),
+        {
+          signal: options?.signal,
+          timeoutMs: options?.timeoutMs,
+          defaultTimeoutMs: this.defaultTimeoutMs,
+          providerKind: this.kind,
+          operationLabel: 'health check',
+        },
+      );
+      const healthy = Boolean(pingRes.ok) && !this.closed;
       return {
         providerKind: this.kind,
         role: this.role,
@@ -808,7 +1175,23 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     }
   }
 
-  public async signRawMessage(message: Buffer): Promise<Ed25519SignatureResult> {
+  public async signRawMessage(
+    message: Buffer,
+    options?: SigningRequestOptions,
+  ): Promise<Ed25519SignatureResult> {
+    if (options?.signal?.aborted) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} signing request cancelled by caller.`,
+        'SIGNING_PROVIDER_CANCELLED',
+      );
+    }
+    if (this.closed) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} signing provider has been closed.`,
+        'SIGNING_PROVIDER_CLOSED',
+      );
+    }
+
     // Capture an immutable snapshot of the active key slot so concurrent rotations
     // can never cause torn reads or mixed keyId / signature verification.
     const slot = this.activeSlot;
@@ -830,8 +1213,25 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     try {
       let sigBytes: Buffer;
       try {
-        sigBytes = await this.transport.signPureEd25519(slot.externalKeyRef, message);
+        sigBytes = await runWithTimeoutAndAbort(
+          (linkedSignal) =>
+            this.transport.signPureEd25519(slot.externalKeyRef, message, {
+              signal: linkedSignal,
+              timeoutMs: options?.timeoutMs ?? this.defaultTimeoutMs,
+              correlationId: options?.correlationId,
+            }),
+          {
+            signal: options?.signal,
+            timeoutMs: options?.timeoutMs,
+            defaultTimeoutMs: this.defaultTimeoutMs,
+            providerKind: this.kind,
+            operationLabel: 'signing operation',
+          },
+        );
       } catch (err) {
+        if (err instanceof SigningProviderUnavailableError) {
+          throw err;
+        }
         throw new SigningProviderUnavailableError(
           `External ${this.kind} signing failed; refusing unsigned operation and local fallback.`,
           'SIGNING_PROVIDER_UNAVAILABLE',
@@ -874,6 +1274,19 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
       } else {
         this.inFlightByKeyId.set(slot.keyId, remaining);
       }
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const prevId = this.activeSlot?.keyId ?? this.configuredKeyId;
+    this.activeSlot = null;
+    if (prevId) {
+      this.scheduleSafeRetirement(prevId);
+    }
+    if (typeof this.transport.close === 'function') {
+      await this.transport.close();
     }
   }
 
@@ -996,11 +1409,22 @@ export class OfflineCeremonyTrustAnchorProvider implements Ed25519SigningProvide
     };
   }
 
-  public async signRawMessage(_message: Buffer): Promise<Ed25519SignatureResult> {
+  public async initialize(): Promise<void> {
+    // Public metadata already verified synchronously in constructor
+  }
+
+  public async signRawMessage(
+    _message: Buffer,
+    _options?: SigningRequestOptions,
+  ): Promise<Ed25519SignatureResult> {
     throw new SigningProviderUnavailableError(
       'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.',
       'OFFLINE_SIGNING_REQUIRED',
     );
+  }
+
+  public async close(): Promise<void> {
+    // Stateless public-key metadata only
   }
 
   public toJSON(): Record<string, unknown> {
