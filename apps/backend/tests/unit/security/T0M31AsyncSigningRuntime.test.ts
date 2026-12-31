@@ -937,61 +937,63 @@ function createRollbackHarness(options: {
       tracker.runTransaction('rollback', async ({ recordLock }) => fn(makeTxClient(recordLock))),
   } as unknown as PrismaClient;
 
-  const controller = new AdminPolicyController({
-    prisma: mockPrisma,
-    policyRepository: {} as never,
-    policyAssignmentRepository: {
-      findAllActiveForOrganization: async () => {
-        const latest = [...state.versions].sort((a, b) => b.versionNumber - a.versionNumber)[0]!;
-        return [
-          {
-            id: 'assign-1',
-            policyId: POLICY_A_ID,
-            organizationId: ORG_A_ID,
-            targetType: 'DEVICE',
-            targetId: DEVICE_A_ID,
-            priority: 100,
-            createdAt: new Date('2026-12-31T09:00:00.000Z'),
-            policy: {
-              id: POLICY_A_ID,
+  const controller = new AdminPolicyController(
+    {
+      prisma: mockPrisma,
+      policyRepository: {} as never,
+      policyAssignmentRepository: {
+        findAllActiveForOrganization: async () => {
+          const latest = [...state.versions].sort((a, b) => b.versionNumber - a.versionNumber)[0]!;
+          return [
+            {
+              id: 'assign-1',
+              policyId: POLICY_A_ID,
               organizationId: ORG_A_ID,
-              status: 'ACTIVE',
-              deletedAt: null,
-              versions: [latest],
+              targetType: 'DEVICE',
+              targetId: DEVICE_A_ID,
+              priority: 100,
+              createdAt: new Date('2026-12-31T09:00:00.000Z'),
+              policy: {
+                id: POLICY_A_ID,
+                organizationId: ORG_A_ID,
+                status: 'ACTIVE',
+                deletedAt: null,
+                versions: [latest],
+              },
             },
-          },
-        ];
-      },
-    } as never,
-    compiledPolicyRepository: {
-      findByDeviceId: async (deviceId: string) =>
-        [...state.compiledPolicies]
-          .filter((c) => c.deviceId === deviceId)
-          .sort((a, b) => b.version - a.version)[0] ?? null,
-      create: async (data: Record<string, unknown>) => {
-        const saved = {
-          ...data,
-          compiledAt: data['compiledAt'] ?? new Date(),
-        } as unknown as CompiledPolicy;
-        state.compiledPolicies.push(saved);
-        return saved;
-      },
-    } as never,
-    redisPolicyCache: {
-      setCompiledPolicyIfNewer: async () => {},
-      invalidate: async () => {},
-    } as never,
-    policyCompilerService: new PolicyCompilerService(),
-    policySigningService: options.policySigningService,
-    deviceRepository: {} as never,
-    membershipRepository: {} as never,
-    auditLogger: {
-      log: async (entry) => {
-        state.auditLogs.push(entry as unknown as Record<string, unknown>);
+          ];
+        },
+      } as never,
+      compiledPolicyRepository: {
+        findByDeviceId: async (deviceId: string) =>
+          [...state.compiledPolicies]
+            .filter((c) => c.deviceId === deviceId)
+            .sort((a, b) => b.version - a.version)[0] ?? null,
+        create: async (data: Record<string, unknown>) => {
+          const saved = {
+            ...data,
+            compiledAt: data['compiledAt'] ?? new Date(),
+          } as unknown as CompiledPolicy;
+          state.compiledPolicies.push(saved);
+          return saved;
+        },
+      } as never,
+      redisPolicyCache: {
+        setCompiledPolicyIfNewer: async () => {},
+        invalidate: async () => {},
+      } as never,
+      policyCompilerService: new PolicyCompilerService(),
+      policySigningService: options.policySigningService,
+      deviceRepository: {} as never,
+      membershipRepository: {} as never,
+      auditLogger: {
+        log: async (entry) => {
+          state.auditLogs.push(entry as unknown as Record<string, unknown>);
+        },
       },
     },
-    casMaxRetries: options.casMaxRetries,
-  });
+    options.casMaxRetries !== undefined ? { casMaxRetries: options.casMaxRetries } : undefined,
+  );
 
   const makeRollbackRequest = (overrides?: {
     idempotencyKey?: string;
@@ -1357,6 +1359,36 @@ describe('VEYONIX-T0M.31 Phase D1 — AdminPolicyController.rollbackPolicy Trans
     expect(trustHarness.bundles.length).toBe(0);
     expect(trustHarness.keys.length).toBe(0);
     expect(trustHarness.tracker.snapshot().activeTxDepth).toBe(0);
+
+    // 3. Awilix InjectionMode.PROXY resolution regression guard: resolving AdminPolicyController
+    //    from a real Awilix proxy container must never fail on optional constructor tuning knobs.
+    const awilixContainer = createContainer({ injectionMode: InjectionMode.PROXY });
+    awilixContainer.register({
+      prisma: asValue({
+        organization: { findFirst: async () => ({ id: ORG_A_ID, tenantId: TENANT_ID }) },
+        $transaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+          fn({
+            $executeRaw: async () => 1,
+            policy: { findFirst: async () => null },
+          }),
+      }),
+      policyRepository: asValue({}),
+      policyAssignmentRepository: asValue({}),
+      compiledPolicyRepository: asValue({}),
+      redisPolicyCache: asValue({}),
+      policyCompilerService: asValue(new PolicyCompilerService()),
+      policySigningService: asValue(polSvc),
+      deviceRepository: asValue({}),
+      membershipRepository: asValue({}),
+      auditLogger: asValue({ log: async () => {} }),
+      hierarchicalAuth: asValue(undefined),
+    });
+    const proxyController = new AdminPolicyController(
+      awilixContainer.cradle as ConstructorParameters<typeof AdminPolicyController>[0],
+    );
+    await expect(
+      proxyController.rollbackPolicy(rbHarness.makeRollbackRequest(), createMockReply().reply),
+    ).rejects.toMatchObject({ statusCode: 404 });
 
     await trustSvc.close();
     await polSvc.close();

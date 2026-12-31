@@ -141,6 +141,9 @@ export interface AdminPolicyControllerDeps {
   membershipRepository: IMembershipRepository;
   auditLogger: IAuditLogger;
   hierarchicalAuth?: HierarchicalAuthorizationService;
+}
+
+export interface AdminPolicyControllerOptions {
   /**
    * Maximum bounded CAS re-prepare + re-sign retries when a concurrent policy mutation
    * changes state between Stage 1 preparation and Stage 3 commit (default: 1).
@@ -150,7 +153,14 @@ export interface AdminPolicyControllerDeps {
 }
 
 export class AdminPolicyController {
-  constructor(private readonly deps: AdminPolicyControllerDeps) {}
+  private readonly casMaxRetries: number;
+
+  constructor(
+    private readonly deps: AdminPolicyControllerDeps,
+    options?: AdminPolicyControllerOptions,
+  ) {
+    this.casMaxRetries = options?.casMaxRetries ?? 1;
+  }
 
   private requireOrgId(request: FastifyRequest): string {
     if (!request.user?.organizationId) {
@@ -1043,7 +1053,7 @@ export class AdminPolicyController {
       );
     }
     const signingService = this.deps.policySigningService;
-    const maxAttempts = Math.max(1, (this.deps.casMaxRetries ?? 1) + 1);
+    const maxAttempts = Math.max(1, this.casMaxRetries + 1);
 
     interface StagedDeviceCandidate {
       compiledPolicyId: string;
