@@ -1569,11 +1569,15 @@ mod tests {
         let scripts = [
             repo_root.join("apps/agent/installer/windows/build-and-sign-msi.ps1"),
             repo_root.join("scripts/windows/release/Verify-AuthenticodeAndRelease.ps1"),
+            repo_root.join("scripts/windows/release/Test-PeRuntimeImports.ps1"),
+            repo_root.join("scripts/windows/release/Test-PeRuntimeImports.Tests.ps1"),
+            repo_root.join("scripts/windows/qualification/VeyonixQualificationCommon.psm1"),
             repo_root.join("scripts/windows/qualification/Invoke-VeyonixWindowsQualification.ps1"),
             repo_root.join("scripts/windows/qualification/Test-NtfsDacls.ps1"),
             repo_root.join("scripts/windows/qualification/Test-TrustAndPolicyLifecycle.ps1"),
             repo_root.join("scripts/windows/qualification/Test-QualificationHarness.ps1"),
             repo_root.join("scripts/windows/qualification/Verify-ClientQualificationReports.ps1"),
+            repo_root.join("scripts/windows/qualification/Test-VerifierCli.ps1"),
         ];
 
         // 1. Validate all 5 PowerShell scripts with genuine Windows PowerShell 5.1 AST parser

@@ -358,6 +358,17 @@ jobs:
         working-directory: apps/agent
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run Windows PE import gate & qualification regression tests (DEF-T0M24-001/002/003)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./scripts/windows/release/Test-PeRuntimeImports.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-PeRuntimeImports.Tests.ps1 failed (exit=$LASTEXITCODE)" }
+          ./scripts/windows/qualification/Test-QualificationHarness.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-QualificationHarness.ps1 failed (exit=$LASTEXITCODE)" }
+          ./scripts/windows/qualification/Test-VerifierCli.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-VerifierCli.ps1 failed (exit=$LASTEXITCODE)" }
+
       - name: Install pinned WiX Toolset v4.0.6 and Util extension (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -490,6 +501,17 @@ jobs:
           }
           $meta | ConvertTo-Json -Depth 4 | Set-Content -Path "apps\agent\dist-windows\BUILD-METADATA.json" -Encoding UTF8
 
+      - name: Verify packaged MSI PE runtime import table & regression tests (DEF-T0M24-001)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = (Resolve-Path "apps\agent\dist-windows\veyonix-agent-0.1.0-x64.msi").Path
+          .\scripts\windows\release\Test-PeRuntimeImports.ps1 -MsiPath $msi -OutputReportPath "apps\agent\dist-windows\pe-import-audit-0.1.0.json"
+          if ($LASTEXITCODE -ne 0) { throw "Packaged MSI PE import validation failed (exit=$LASTEXITCODE)" }
+          .\scripts\windows\release\Test-PeRuntimeImports.Tests.ps1 -MsiPath $msi
+          if ($LASTEXITCODE -ne 0) { throw "Packaged MSI PE import regression suite failed (exit=$LASTEXITCODE)" }
+
       - name: Verify ephemeral-key Ed25519 release-signer CLI roundtrip against built MSI (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -532,6 +554,7 @@ jobs:
             apps/agent/dist-windows/BUILD-METADATA.json
             apps/agent/dist-windows/unsigned-manifest-0.1.0.json
             apps/agent/dist-windows/build-summary-0.1.0.json
+            apps/agent/dist-windows/pe-import-audit-0.1.0.json
           retention-days: 7
 
   # ── Docker Production Build & Live SIGTERM Smoke Test (DEF-001 / DEF-016) ──
