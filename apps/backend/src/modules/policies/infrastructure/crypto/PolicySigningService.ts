@@ -18,6 +18,7 @@ import type {
 import { AppError } from '@shared/errors/AppError';
 import {
   computePolicyConfigurationHash,
+  isTestOrDevKeyId,
   loadEd25519PrivateKeyFromFile,
   parseEd25519PrivateKey,
   signPolicyEnvelope,
@@ -44,6 +45,10 @@ export interface PolicySigningServiceConfig {
   privateKeyFile?: string;
   revokedKeyIds?: string[];
   allowTestKeys?: boolean;
+  /** Public key fingerprint of peer TRUST_ANCHOR / offline-ceremony key to enforce cross-role separation. */
+  disallowedPeerFingerprint?: string | null;
+  /** Key identifiers reserved for peer roles (e.g. TRUST_ANCHOR) that cannot be used for POLICY_SIGNING. */
+  disallowedPeerKeyIds?: string[];
 }
 
 export interface PolicySigningPublicMetadata {
@@ -84,15 +89,12 @@ interface ActiveKeySlot {
   signingKey: ParsedEd25519SigningKey;
 }
 
-function isTestKeyId(keyId: string): boolean {
-  const lower = keyId.toLowerCase();
-  return lower.startsWith('test-') || lower.includes('-test-') || lower.endsWith('-test');
-}
-
 export class PolicySigningService {
   private activeSlot: ActiveKeySlot | null = null;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
+  private disallowedPeerFingerprint: string | null;
+  private readonly disallowedPeerKeyIds: Set<string>;
   private unavailableReason: string | null = null;
 
   constructor(config: PolicySigningServiceConfig = {}) {
@@ -100,6 +102,10 @@ export class PolicySigningService {
       (config.revokedKeyIds ?? []).map((id) => id.trim()).filter(Boolean),
     );
     this.allowTestKeys = config.allowTestKeys ?? false;
+    this.disallowedPeerFingerprint = config.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
+    this.disallowedPeerKeyIds = new Set(
+      (config.disallowedPeerKeyIds ?? []).map((id) => id.trim()).filter(Boolean),
+    );
 
     const keyId = config.keyId?.trim();
     const hasKeyMaterial = Boolean(
@@ -146,9 +152,14 @@ export class PolicySigningService {
     if (this.revokedKeyIds.has(keyId)) {
       throw new Error(`Refusing to activate revoked policy signing key '${keyId}'.`);
     }
-    if (!this.allowTestKeys && isTestKeyId(keyId)) {
+    if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
       throw new Error(
-        `Refusing to activate test-only policy signing key '${keyId}' in production.`,
+        `Refusing to activate development/test-only policy signing key '${keyId}' in production.`,
+      );
+    }
+    if (this.disallowedPeerKeyIds.has(keyId)) {
+      throw new Error(
+        `Refusing to activate policy signing key '${keyId}': key identifier is reserved for an incompatible role.`,
       );
     }
 
@@ -166,9 +177,46 @@ export class PolicySigningService {
     if (!this.allowTestKeys && parsed.isRfc8032TestSeed) {
       throw new Error('Refusing to use RFC 8032 test seed as a production policy signing key.');
     }
+    if (
+      this.disallowedPeerFingerprint &&
+      parsed.keyFingerprint.toLowerCase() === this.disallowedPeerFingerprint
+    ) {
+      throw new Error(
+        'Policy signing key MUST be cryptographically distinct from the peer TRUST_ANCHOR signing role key.',
+      );
+    }
 
     this.activeSlot = { keyId, signingKey: parsed };
     this.unavailableReason = null;
+  }
+
+  /**
+   * Registers peer-role (e.g. TRUST_ANCHOR or offline ceremony) key identifiers and
+   * public-key fingerprints that are strictly disallowed for POLICY_SIGNING.
+   * Immediately transitions to fail-closed unavailable if the active key violates separation.
+   */
+  public enforcePeerRoleSeparation(params: {
+    peerKeyId?: string | null;
+    peerKeyFingerprint?: string | null;
+  }): void {
+    const peerKeyId = params.peerKeyId?.trim();
+    const peerFp = params.peerKeyFingerprint?.trim().toLowerCase() ?? null;
+    if (peerKeyId) {
+      this.disallowedPeerKeyIds.add(peerKeyId);
+    }
+    if (peerFp) {
+      this.disallowedPeerFingerprint = peerFp;
+    }
+    if (this.activeSlot) {
+      if (
+        (peerKeyId && this.activeSlot.keyId === peerKeyId) ||
+        (peerFp && this.activeSlot.signingKey.keyFingerprint.toLowerCase() === peerFp)
+      ) {
+        this.activeSlot = null;
+        this.unavailableReason =
+          'Policy signing key violated cross-role separation against TRUST_ANCHOR key; fail-closed.';
+      }
+    }
   }
 
   /**
