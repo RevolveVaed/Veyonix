@@ -61,13 +61,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $msi = (Resolve-Path "apps\agent\dist-windows\veyonix-agent-0.1.0-x64.msi").Path
-          .\scripts\windows\release\Test-PeRuntimeImports.ps1 -MsiPath $msi -OutputReportPath "pe-import-audit-0.1.0.json"
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\release\Test-PeRuntimeImports.ps1 -MsiPath $msi -OutputReportPath "pe-import-audit-0.1.0.json"
           if ($LASTEXITCODE -ne 0) { throw "PE import gate failed (exit=$LASTEXITCODE)" }
-          .\scripts\windows\release\Test-PeRuntimeImports.Tests.ps1 -MsiPath $msi
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\release\Test-PeRuntimeImports.Tests.ps1 -MsiPath $msi
           if ($LASTEXITCODE -ne 0) { throw "PE import regression suite failed (exit=$LASTEXITCODE)" }
-          .\scripts\windows\qualification\Test-QualificationHarness.ps1
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\qualification\Test-QualificationHarness.ps1
           if ($LASTEXITCODE -ne 0) { throw "Qualification harness regression suite failed (exit=$LASTEXITCODE)" }
-          .\scripts\windows\qualification\Test-VerifierCli.ps1
+          pwsh -NoProfile -NonInteractive -File .\scripts\windows\qualification\Test-VerifierCli.ps1
           if ($LASTEXITCODE -ne 0) { throw "Verifier CLI regression suite failed (exit=$LASTEXITCODE)" }
 
       - name: Run Veyonix Windows Qualification Harness (Q01-Q22 on Windows Server via installed binary)

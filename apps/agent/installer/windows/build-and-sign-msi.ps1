@@ -160,7 +160,9 @@ if (-not (Test-Path -LiteralPath $PeGateScript -PathType Leaf)) {
 }
 $PeAuditPath = Join-Path $OutPath "pe-import-audit-$Version.json"
 Write-Host "=== 3b. Validating packaged MSI PE runtime import table (DEF-T0M24-001) ==="
-& $PeGateScript -MsiPath $MsiPath -OutputReportPath $PeAuditPath
+$PsHostExe = (Get-Process -Id $PID).Path
+if ([string]::IsNullOrWhiteSpace($PsHostExe)) { $PsHostExe = "pwsh" }
+& $PsHostExe -NoProfile -NonInteractive -File $PeGateScript -MsiPath $MsiPath -OutputReportPath $PeAuditPath
 if ($LASTEXITCODE -ne 0) {
   throw "PE_IMPORT_GATE_FAILED: Packaged MSI '$MsiPath' contains forbidden non-inbox runtime DLL imports (see $PeAuditPath)."
 }
