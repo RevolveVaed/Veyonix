@@ -73,6 +73,7 @@ import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPo
 import { RedisTrustBundleCache } from '@modules/policies/infrastructure/redis/RedisTrustBundleCache';
 import { PolicySigningService } from '@modules/policies/infrastructure/crypto/PolicySigningService';
 import { TrustBundleSigningService } from '@modules/policies/infrastructure/crypto/TrustBundleSigningService';
+import { computePublicKeyFingerprint } from '@modules/policies/infrastructure/crypto/TrustBundleCrypto';
 import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
 import { TrustLifecycleController } from '@modules/policies/presentation/controllers/TrustLifecycleController';
@@ -223,6 +224,12 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
             .map((s) => s.trim())
             .filter(Boolean)
         : [];
+      const trustPeerFingerprint = dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX
+        ? computePublicKeyFingerprint(dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX)
+        : null;
+      const disallowedPeerKeyIds = dependencies.env.TRUST_ANCHOR_KEY_ID
+        ? [dependencies.env.TRUST_ANCHOR_KEY_ID]
+        : [];
       const service = new PolicySigningService({
         keyId: dependencies.env.POLICY_SIGNING_KEY_ID,
         privateKeyHex: dependencies.env.POLICY_SIGNING_PRIVATE_KEY_HEX,
@@ -231,6 +238,8 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
         revokedKeyIds,
         allowTestKeys:
           dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
+        disallowedPeerFingerprint: trustPeerFingerprint,
+        disallowedPeerKeyIds,
       });
       const meta = service.getPublicMetadata();
       if (meta.available) {
@@ -254,21 +263,39 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
               .filter(Boolean)
           : [];
         const policyMeta = dependencies.policySigningService.getPublicMetadata();
+        const isOfflineCeremony =
+          dependencies.env.TRUST_ANCHOR_PROVIDER === 'OFFLINE_CEREMONY' ||
+          Boolean(dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX);
         const service = new TrustBundleSigningService({
+          providerKind: isOfflineCeremony ? 'OFFLINE_CEREMONY' : 'LOCAL_DEV_ENV',
           keyId: dependencies.env.TRUST_ANCHOR_KEY_ID,
+          publicKeyHex: dependencies.env.TRUST_ANCHOR_PUBLIC_KEY_HEX,
           privateKeyHex: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_HEX,
           privateKeyPem: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_PEM,
           privateKeyFile: dependencies.env.TRUST_ANCHOR_PRIVATE_KEY_FILE,
           revokedKeyIds,
           allowTestKeys:
             dependencies.env.NODE_ENV !== 'production' && dependencies.env.NODE_ENV !== 'staging',
+          disallowedPolicyKeyId: policyMeta.keyId,
           disallowedPolicyKeyFingerprint: policyMeta.keyFingerprint,
         });
         const meta = service.getPublicMetadata();
+        // Symmetrically enforce cross-role separation on PolicySigningService as well
+        if (meta.keyId || meta.keyFingerprint) {
+          dependencies.policySigningService.enforcePeerRoleSeparation({
+            peerKeyId: meta.keyId,
+            peerKeyFingerprint: meta.keyFingerprint,
+          });
+        }
         if (meta.available) {
           app.log.info(
             { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint },
             'Trust bundle signing service initialized (Ed25519 VEYONIX-TRUST-BUNDLE-V1)',
+          );
+        } else if (service.isOfflineOnly() && meta.keyId) {
+          app.log.info(
+            { keyId: meta.keyId, keyFingerprint: meta.keyFingerprint, offlineOnly: true },
+            'Trust anchor public verification metadata loaded in OFFLINE_CEREMONY mode (online signing disabled)',
           );
         } else {
           app.log.warn(

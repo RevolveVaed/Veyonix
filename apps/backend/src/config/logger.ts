@@ -1,27 +1,28 @@
 /**
- * Veyonix Backend — Pino Logger Configuration
+ * Veyonix Backend — Pino Logger Configuration & Secret Sanitization (T0M.30)
  */
 import type { LoggerOptions } from 'pino';
 import { getActiveTraceContext } from '@/telemetry/otel';
+import {
+  isSensitiveFieldKey,
+  redactSensitiveValue,
+  scrubLogString,
+  scrubSecretString,
+} from '@shared/security/secret-redaction';
+
+export { isSensitiveFieldKey, redactSensitiveValue, scrubLogString, scrubSecretString };
 
 const isDev = process.env['NODE_ENV'] === 'development';
-
-function scrubLogString(value: string | undefined): string | undefined {
-  if (!value) return value;
-  return value
-    .replace(
-      /\b(postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|mysql|amqps?):\/\/[^\s"'<>]+/gi,
-      '[REDACTED_URI]',
-    )
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
-    .replace(/\b(token|password|secret|apikey|api_key)=([^\s&'"]+)/gi, '$1=[REDACTED]');
-}
 
 export const loggerConfig: LoggerOptions = {
   level: process.env['LOG_LEVEL'] || (isDev ? 'debug' : 'info'),
   mixin() {
     return getActiveTraceContext();
+  },
+  formatters: {
+    log(object) {
+      return redactSensitiveValue(object) as Record<string, unknown>;
+    },
   },
   ...(isDev && {
     transport: {
@@ -49,11 +50,7 @@ export const loggerConfig: LoggerOptions = {
       };
     },
     err(err: Error) {
-      return {
-        type: err.constructor.name,
-        message: scrubLogString(err.message),
-        stack: scrubLogString(err.stack),
-      };
+      return redactSensitiveValue(err) as Record<string, unknown>;
     },
   },
   redact: {
@@ -76,11 +73,22 @@ export const loggerConfig: LoggerOptions = {
       'body.enrollmentToken',
       'body.rawToken',
       'body.invitationToken',
+      'body.privateKey',
+      'body.privateKeyHex',
+      'body.privateKeyPem',
+      'body.pin',
+      'body.hsmPin',
+      'body.pkcs11Pin',
+      'body.passphrase',
+      'body.keyMaterial',
+      'body.credentials',
       '*.password',
       '*.*.password',
       '*.newPassword',
       '*.currentPassword',
       '*.passwordHash',
+      '*.passphrase',
+      '*.*.passphrase',
       '*.deviceSecret',
       '*.deviceSecretHash',
       '*.refreshToken',
@@ -95,6 +103,11 @@ export const loggerConfig: LoggerOptions = {
       '*.*.token',
       '*.secret',
       '*.*.secret',
+      '*.clientSecret',
+      '*.transportSecret',
+      '*.credentials',
+      '*.*.credentials',
+      '*.providerCredentials',
       '*.connectionString',
       '*.DATABASE_URL',
       '*.DATABASE_RUNTIME_URL',
@@ -105,6 +118,34 @@ export const loggerConfig: LoggerOptions = {
       '*.artifactPath',
       '*.ed25519PrivateKey',
       '*.signingKey',
+      '*.privateKey',
+      '*.*.privateKey',
+      '*.private_key',
+      '*.*.private_key',
+      '*.privateKeyHex',
+      '*.*.privateKeyHex',
+      '*.privateKeyPem',
+      '*.*.privateKeyPem',
+      '*.privateKeyFile',
+      '*.keyMaterial',
+      '*.*.keyMaterial',
+      '*.exportedKey',
+      '*.importedKey',
+      '*.wrappedKey',
+      '*.pin',
+      '*.*.pin',
+      '*.hsmPin',
+      '*.*.hsmPin',
+      '*.pkcs11Pin',
+      '*.*.pkcs11Pin',
+      '*.userPin',
+      '*.soPin',
+      '*.POLICY_SIGNING_PRIVATE_KEY_HEX',
+      '*.POLICY_SIGNING_PRIVATE_KEY_PEM',
+      '*.POLICY_SIGNING_PRIVATE_KEY_FILE',
+      '*.TRUST_ANCHOR_PRIVATE_KEY_HEX',
+      '*.TRUST_ANCHOR_PRIVATE_KEY_PEM',
+      '*.TRUST_ANCHOR_PRIVATE_KEY_FILE',
     ],
     censor: '[REDACTED]',
   },

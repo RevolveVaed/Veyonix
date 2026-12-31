@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import {
+  isTestOrDevKeyId,
+  parseEd25519PrivateKey,
+  RFC8032_TEST_PUBLIC_KEYS,
+  RFC8032_TEST_SEEDS,
+} from '@modules/policies/infrastructure/crypto/PolicyEnvelopeCrypto';
+import { computePublicKeyFingerprint } from '@modules/policies/infrastructure/crypto/TrustBundleCrypto';
 
 const TRUE_VALUES = new Set(['true', '1']);
 const FALSE_VALUES = new Set(['false', '0']);
@@ -185,7 +192,10 @@ export const envSchema = z
     SMTP_USER: z.string().optional(),
     SMTP_PASS: z.string().optional(),
 
-    // Policy Signing (VEYONIX-T0M.8 — separate trust domain from device auth & release signing)
+    // Policy Signing (VEYONIX-T0M.8 / T0M.30 — separate trust domain from device auth & release signing)
+    POLICY_SIGNING_PROVIDER: z
+      .enum(['LOCAL_DEV_ENV', 'PKCS11_HSM', 'AWS_KMS', 'GCP_CLOUD_KMS'])
+      .optional(),
     POLICY_SIGNING_KEY_ID: z
       .string()
       .regex(/^[A-Za-z0-9._-]{1,128}$/, 'POLICY_SIGNING_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
@@ -198,10 +208,15 @@ export const envSchema = z
     POLICY_SIGNING_PRIVATE_KEY_FILE: z.string().min(1).optional(),
     POLICY_SIGNING_REVOKED_KEY_IDS: z.string().optional(),
 
-    // Trust Anchor Signing (VEYONIX-T0M.9 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
+    // Trust Anchor Signing (VEYONIX-T0M.9 / T0M.30 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
+    TRUST_ANCHOR_PROVIDER: z.enum(['LOCAL_DEV_ENV', 'OFFLINE_CEREMONY', 'PKCS11_HSM']).optional(),
     TRUST_ANCHOR_KEY_ID: z
       .string()
       .regex(/^[A-Za-z0-9._-]{1,128}$/, 'TRUST_ANCHOR_KEY_ID must match ^[A-Za-z0-9._-]{1,128}$')
+      .optional(),
+    TRUST_ANCHOR_PUBLIC_KEY_HEX: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, 'TRUST_ANCHOR_PUBLIC_KEY_HEX must be 64 hex characters')
       .optional(),
     TRUST_ANCHOR_PRIVATE_KEY_HEX: z
       .string()
@@ -300,12 +315,15 @@ export const envSchema = z
       });
     }
 
-    // Policy Signing Configuration Validation (T0M.8 — fail-closed on partial/invalid or prod test keys)
+    // Policy Signing Configuration Validation (T0M.8 / T0M.30 — fail-closed custody guardrails)
     const policyKeySources = [
       parsed.POLICY_SIGNING_PRIVATE_KEY_HEX,
       parsed.POLICY_SIGNING_PRIVATE_KEY_PEM,
       parsed.POLICY_SIGNING_PRIVATE_KEY_FILE,
     ].filter((v) => Boolean(v && v.trim().length > 0));
+    const policyExternalProvider =
+      parsed.POLICY_SIGNING_PROVIDER !== undefined &&
+      parsed.POLICY_SIGNING_PROVIDER !== 'LOCAL_DEV_ENV';
 
     if (policyKeySources.length > 1) {
       ctx.addIssue({
@@ -314,13 +332,34 @@ export const envSchema = z
         message: 'Configure at most one policy signing key source (HEX, PEM, or FILE) at a time.',
       });
     }
-    if (Boolean(parsed.POLICY_SIGNING_KEY_ID) !== (policyKeySources.length === 1)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['POLICY_SIGNING_KEY_ID'],
-        message:
-          'POLICY_SIGNING_KEY_ID and exactly one policy signing key source must be configured together.',
-      });
+    if (policyExternalProvider) {
+      if (policyKeySources.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['POLICY_SIGNING_PROVIDER'],
+          message: `POLICY_SIGNING_PROVIDER=${parsed.POLICY_SIGNING_PROVIDER} must NOT be combined with local private key material (HEX, PEM, or FILE).`,
+        });
+      }
+      if (!parsed.POLICY_SIGNING_KEY_ID) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['POLICY_SIGNING_KEY_ID'],
+          message: `POLICY_SIGNING_PROVIDER=${parsed.POLICY_SIGNING_PROVIDER} requires POLICY_SIGNING_KEY_ID.`,
+        });
+      }
+    } else if (
+      parsed.POLICY_SIGNING_PROVIDER === 'LOCAL_DEV_ENV' ||
+      Boolean(parsed.POLICY_SIGNING_KEY_ID) ||
+      policyKeySources.length > 0
+    ) {
+      if (Boolean(parsed.POLICY_SIGNING_KEY_ID) !== (policyKeySources.length === 1)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['POLICY_SIGNING_KEY_ID'],
+          message:
+            'POLICY_SIGNING_KEY_ID and exactly one policy signing key source must be configured together.',
+        });
+      }
     }
     if (parsed.POLICY_SIGNING_KEY_ID && parsed.POLICY_SIGNING_REVOKED_KEY_IDS) {
       const revokedSet = new Set(
@@ -337,27 +376,79 @@ export const envSchema = z
       }
     }
 
-    // Trust Anchor Signing Configuration Validation (T0M.9 — strictly separate from policy signing keys)
-    const trustAnchorSources = [
+    // Trust Anchor Configuration Validation (T0M.9 / T0M.30 — offline ceremony & strict role separation)
+    const trustAnchorPrivateSources = [
       parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX,
       parsed.TRUST_ANCHOR_PRIVATE_KEY_PEM,
       parsed.TRUST_ANCHOR_PRIVATE_KEY_FILE,
     ].filter((v) => Boolean(v && v.trim().length > 0));
+    const trustAnchorPublicOnly =
+      parsed.TRUST_ANCHOR_PROVIDER === 'OFFLINE_CEREMONY' ||
+      (Boolean(parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX) && parsed.TRUST_ANCHOR_PROVIDER === undefined);
+    const trustAnchorExternalHsm = parsed.TRUST_ANCHOR_PROVIDER === 'PKCS11_HSM';
 
-    if (trustAnchorSources.length > 1) {
+    if (trustAnchorPrivateSources.length > 1) {
       ctx.addIssue({
         code: 'custom',
         path: ['TRUST_ANCHOR_KEY_ID'],
         message: 'Configure at most one trust anchor key source (HEX, PEM, or FILE) at a time.',
       });
     }
-    if (Boolean(parsed.TRUST_ANCHOR_KEY_ID) !== (trustAnchorSources.length === 1)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['TRUST_ANCHOR_KEY_ID'],
-        message:
-          'TRUST_ANCHOR_KEY_ID and exactly one trust anchor key source must be configured together.',
-      });
+    if (trustAnchorPublicOnly) {
+      if (trustAnchorPrivateSources.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_PROVIDER'],
+          message:
+            'OFFLINE_CEREMONY trust anchor configuration prohibits online private key material (HEX, PEM, or FILE).',
+        });
+      }
+      if (!parsed.TRUST_ANCHOR_KEY_ID || !parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_PUBLIC_KEY_HEX'],
+          message:
+            'OFFLINE_CEREMONY trust anchor requires both TRUST_ANCHOR_KEY_ID and TRUST_ANCHOR_PUBLIC_KEY_HEX.',
+        });
+      }
+    } else if (trustAnchorExternalHsm) {
+      if (trustAnchorPrivateSources.length > 0 || parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_PROVIDER'],
+          message:
+            'TRUST_ANCHOR_PROVIDER=PKCS11_HSM must not be combined with raw local key env variables.',
+        });
+      }
+      if (!parsed.TRUST_ANCHOR_KEY_ID) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_KEY_ID'],
+          message: 'TRUST_ANCHOR_PROVIDER=PKCS11_HSM requires TRUST_ANCHOR_KEY_ID.',
+        });
+      }
+    } else if (
+      parsed.TRUST_ANCHOR_PROVIDER === 'LOCAL_DEV_ENV' ||
+      Boolean(parsed.TRUST_ANCHOR_KEY_ID) ||
+      trustAnchorPrivateSources.length > 0 ||
+      Boolean(parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX)
+    ) {
+      if (parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX && trustAnchorPrivateSources.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_PUBLIC_KEY_HEX'],
+          message:
+            'TRUST_ANCHOR_PUBLIC_KEY_HEX cannot be combined with local private key material.',
+        });
+      }
+      if (Boolean(parsed.TRUST_ANCHOR_KEY_ID) !== (trustAnchorPrivateSources.length === 1)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['TRUST_ANCHOR_KEY_ID'],
+          message:
+            'TRUST_ANCHOR_KEY_ID and exactly one trust anchor key source must be configured together.',
+        });
+      }
     }
     if (parsed.TRUST_ANCHOR_KEY_ID && parsed.TRUST_ANCHOR_REVOKED_KEY_IDS) {
       const revokedRootSet = new Set(
@@ -398,47 +489,71 @@ export const envSchema = z
       });
     }
 
+    // Cross-format Ed25519 public-key fingerprint separation between POLICY_SIGNING and TRUST_ANCHOR
+    const deriveFingerprintSafe = (input?: string): string | null => {
+      if (!input || !input.trim()) return null;
+      try {
+        return parseEd25519PrivateKey(input).keyFingerprint;
+      } catch {
+        return null;
+      }
+    };
+    const policyDerivedFp =
+      deriveFingerprintSafe(parsed.POLICY_SIGNING_PRIVATE_KEY_HEX) ??
+      deriveFingerprintSafe(parsed.POLICY_SIGNING_PRIVATE_KEY_PEM);
+    const trustDerivedFp = parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX
+      ? computePublicKeyFingerprint(parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX)
+      : (deriveFingerprintSafe(parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX) ??
+        deriveFingerprintSafe(parsed.TRUST_ANCHOR_PRIVATE_KEY_PEM));
+    if (policyDerivedFp && trustDerivedFp && policyDerivedFp === trustDerivedFp) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_KEY_ID'],
+        message:
+          'TRUST_ANCHOR and POLICY_SIGNING keys must be cryptographically distinct (identical Ed25519 public key fingerprint detected).',
+      });
+    }
+
     if (!isProdLike) {
       return;
     }
 
-    if (parsed.TRUST_ANCHOR_KEY_ID) {
-      const lowerRootId = parsed.TRUST_ANCHOR_KEY_ID.toLowerCase();
-      if (
-        lowerRootId.startsWith('test-') ||
-        lowerRootId.includes('-test-') ||
-        lowerRootId.endsWith('-test')
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['TRUST_ANCHOR_KEY_ID'],
-          message: `Refusing to start in ${parsed.NODE_ENV} with test-only TRUST_ANCHOR_KEY_ID '${parsed.TRUST_ANCHOR_KEY_ID}'.`,
-        });
-      }
+    // T0M.30 Phase B1: Production & staging prohibit LOCAL_DEV_ENV and raw env/file private-key signing
+    if (parsed.POLICY_SIGNING_PROVIDER === 'LOCAL_DEV_ENV' || policyKeySources.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POLICY_SIGNING_PROVIDER'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with LOCAL_DEV_ENV or raw private-key policy signing material; configure an external HSM/KMS custody provider or leave unset to fail closed.`,
+      });
+    }
+    if (parsed.TRUST_ANCHOR_PROVIDER === 'LOCAL_DEV_ENV' || trustAnchorPrivateSources.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_PROVIDER'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with LOCAL_DEV_ENV or online private-key trust anchor material; use TRUST_ANCHOR_PROVIDER=OFFLINE_CEREMONY with TRUST_ANCHOR_PUBLIC_KEY_HEX.`,
+      });
     }
 
-    if (parsed.POLICY_SIGNING_KEY_ID) {
-      const lowerKeyId = parsed.POLICY_SIGNING_KEY_ID.toLowerCase();
-      if (
-        lowerKeyId.startsWith('test-') ||
-        lowerKeyId.includes('-test-') ||
-        lowerKeyId.endsWith('-test')
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['POLICY_SIGNING_KEY_ID'],
-          message: `Refusing to start in ${parsed.NODE_ENV} with test-only POLICY_SIGNING_KEY_ID '${parsed.POLICY_SIGNING_KEY_ID}'.`,
-        });
-      }
+    // T0M.30 Phase B2: Canonical development/test key identifier rejection (blocks dev-* and test-*)
+    if (parsed.TRUST_ANCHOR_KEY_ID && isTestOrDevKeyId(parsed.TRUST_ANCHOR_KEY_ID)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_KEY_ID'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with development/test-only TRUST_ANCHOR_KEY_ID '${parsed.TRUST_ANCHOR_KEY_ID}'.`,
+      });
     }
-    const rfc8032TestSeeds = new Set([
-      '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-      '4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
-      'c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
-    ]);
+
+    if (parsed.POLICY_SIGNING_KEY_ID && isTestOrDevKeyId(parsed.POLICY_SIGNING_KEY_ID)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['POLICY_SIGNING_KEY_ID'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with development/test-only POLICY_SIGNING_KEY_ID '${parsed.POLICY_SIGNING_KEY_ID}'.`,
+      });
+    }
+
     if (
       parsed.POLICY_SIGNING_PRIVATE_KEY_HEX &&
-      rfc8032TestSeeds.has(parsed.POLICY_SIGNING_PRIVATE_KEY_HEX.toLowerCase())
+      RFC8032_TEST_SEEDS.has(parsed.POLICY_SIGNING_PRIVATE_KEY_HEX.toLowerCase())
     ) {
       ctx.addIssue({
         code: 'custom',
@@ -448,12 +563,22 @@ export const envSchema = z
     }
     if (
       parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX &&
-      rfc8032TestSeeds.has(parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX.toLowerCase())
+      RFC8032_TEST_SEEDS.has(parsed.TRUST_ANCHOR_PRIVATE_KEY_HEX.toLowerCase())
     ) {
       ctx.addIssue({
         code: 'custom',
         path: ['TRUST_ANCHOR_PRIVATE_KEY_HEX'],
         message: `Refusing to start in ${parsed.NODE_ENV} with an RFC 8032 test seed in TRUST_ANCHOR_PRIVATE_KEY_HEX.`,
+      });
+    }
+    if (
+      parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX &&
+      RFC8032_TEST_PUBLIC_KEYS.has(parsed.TRUST_ANCHOR_PUBLIC_KEY_HEX.toLowerCase())
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TRUST_ANCHOR_PUBLIC_KEY_HEX'],
+        message: `Refusing to start in ${parsed.NODE_ENV} with an RFC 8032 test public key in TRUST_ANCHOR_PUBLIC_KEY_HEX.`,
       });
     }
 

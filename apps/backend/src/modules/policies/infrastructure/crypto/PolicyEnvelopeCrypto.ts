@@ -41,6 +41,29 @@ export const RFC8032_TEST_SEEDS = new Set<string>([
   'c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7',
 ]);
 
+/** RFC 8032 Section 7.1 public keys blocked in non-test environments. */
+export const RFC8032_TEST_PUBLIC_KEYS = new Set<string>([
+  'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+  '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c',
+  'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025',
+]);
+
+const NON_PRODUCTION_KEY_ID_SEGMENTS = new Set<string>(['test', 'dev']);
+
+/**
+ * Canonical segment-based classification for development/test-only signing key IDs (T0M.30).
+ * Splits normalized identifiers on `-`, `_`, and `.` so `dev-*`, `*-dev-*`, `*-dev`,
+ * `*_dev_*`, `*.dev.*`, `test-*`, `*-test-*`, `*-test`, `*_test_*`, `*.test.*`, and
+ * exact `dev`/`test` are deterministically blocked without false positives on words
+ * such as `device-*` or `latest-*`.
+ */
+export function isTestOrDevKeyId(keyId: string): boolean {
+  const normalized = keyId.trim().toLowerCase();
+  if (!normalized) return false;
+  const segments = normalized.split(/[-_.]+/).filter(Boolean);
+  return segments.some((segment) => NON_PRODUCTION_KEY_ID_SEGMENTS.has(segment));
+}
+
 export interface ParsedEd25519SigningKey {
   privateKeyObject: crypto.KeyObject;
   publicKeyObject: crypto.KeyObject;

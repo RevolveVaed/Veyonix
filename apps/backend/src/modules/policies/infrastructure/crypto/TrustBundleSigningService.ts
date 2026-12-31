@@ -13,20 +13,23 @@ import * as util from 'node:util';
 import type { SignedTrustBundleEnvelope, TrustBundlePayload } from '@veyonix/shared-types';
 import { AppError } from '@shared/errors/AppError';
 import {
+  isTestOrDevKeyId,
   loadEd25519PrivateKeyFromFile,
   parseEd25519PrivateKey,
+  RFC8032_TEST_PUBLIC_KEYS,
   validatePolicyKeyId,
   type ParsedEd25519SigningKey,
 } from './PolicyEnvelopeCrypto';
-import { signTrustBundleEnvelope } from './TrustBundleCrypto';
+import { computePublicKeyFingerprint, signTrustBundleEnvelope } from './TrustBundleCrypto';
 import type { SigningProviderHealth } from './SigningProvider';
 
 export class TrustBundleSigningUnavailableError extends AppError {
   constructor(
     message = 'Trust bundle signing service is unavailable; refusing unsigned trust distribution.',
+    code = 'TRUST_BUNDLE_SIGNING_UNAVAILABLE',
   ) {
     super({
-      code: 'TRUST_BUNDLE_SIGNING_UNAVAILABLE',
+      code,
       message,
       statusCode: 503,
     });
@@ -35,12 +38,17 @@ export class TrustBundleSigningUnavailableError extends AppError {
 }
 
 export interface TrustBundleSigningServiceConfig {
+  providerKind?: 'LOCAL_DEV_ENV' | 'OFFLINE_CEREMONY';
   keyId?: string;
+  /** Public-only Ed25519 key (64 hex chars) for OFFLINE_CEREMONY verification mode (zero private key). */
+  publicKeyHex?: string;
   privateKeyHex?: string;
   privateKeyPem?: string;
   privateKeyFile?: string;
   revokedKeyIds?: string[];
   allowTestKeys?: boolean;
+  /** Key identifier of PolicySigningService, used to enforce key-role separation. */
+  disallowedPolicyKeyId?: string | null;
   /** Public key fingerprint of PolicySigningService, used to enforce key-role separation. */
   disallowedPolicyKeyFingerprint?: string | null;
 }
@@ -51,6 +59,7 @@ export interface TrustAnchorPublicMetadata {
   publicKeyHex: string | null;
   keyFingerprint: string | null;
   revokedKeyIds: string[];
+  offlineOnly?: boolean;
 }
 
 interface ActiveAnchorSlot {
@@ -58,15 +67,19 @@ interface ActiveAnchorSlot {
   signingKey: ParsedEd25519SigningKey;
 }
 
-function isTestKeyId(keyId: string): boolean {
-  const lower = keyId.toLowerCase();
-  return lower.startsWith('test-') || lower.includes('-test-') || lower.endsWith('-test');
+interface OfflinePublicAnchorSlot {
+  readonly keyId: string;
+  readonly publicKeyHex: string;
+  readonly keyFingerprint: string;
 }
 
 export class TrustBundleSigningService {
   private activeSlot: ActiveAnchorSlot | null = null;
+  private offlinePublicAnchor: OfflinePublicAnchorSlot | null = null;
+  private readonly offlineMode: boolean;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
+  private readonly disallowedPolicyKeyId: string | null;
   private readonly disallowedPolicyKeyFingerprint: string | null;
   private unavailableReason: string | null = null;
 
@@ -75,18 +88,47 @@ export class TrustBundleSigningService {
       (config.revokedKeyIds ?? []).map((id) => id.trim()).filter(Boolean),
     );
     this.allowTestKeys = config.allowTestKeys ?? false;
-    this.disallowedPolicyKeyFingerprint = config.disallowedPolicyKeyFingerprint ?? null;
+    this.disallowedPolicyKeyId = config.disallowedPolicyKeyId?.trim() || null;
+    this.disallowedPolicyKeyFingerprint =
+      config.disallowedPolicyKeyFingerprint?.trim().toLowerCase() ?? null;
 
     const keyId = config.keyId?.trim();
-    const hasKeyMaterial = Boolean(
+    const hasPrivateMaterial = Boolean(
       config.privateKeyHex?.trim() || config.privateKeyPem?.trim() || config.privateKeyFile?.trim(),
     );
+    const hasPublicOnlyMaterial = Boolean(config.publicKeyHex?.trim());
+    this.offlineMode =
+      config.providerKind === 'OFFLINE_CEREMONY' || (hasPublicOnlyMaterial && !hasPrivateMaterial);
 
-    if (!keyId && !hasKeyMaterial) {
+    if (this.offlineMode) {
+      if (hasPrivateMaterial) {
+        this.unavailableReason =
+          'OFFLINE_CEREMONY trust anchor prohibits online private key material; refusing initialization.';
+        return;
+      }
+      if (!keyId || !hasPublicOnlyMaterial) {
+        this.unavailableReason =
+          'Incomplete OFFLINE_CEREMONY trust anchor configuration (keyId and publicKeyHex required).';
+        return;
+      }
+      try {
+        this.configureOfflinePublicAnchor({
+          keyId,
+          publicKeyHex: config.publicKeyHex!,
+        });
+      } catch (err) {
+        this.offlinePublicAnchor = null;
+        this.unavailableReason =
+          err instanceof Error ? err.message : 'Failed to initialize offline trust anchor.';
+      }
+      return;
+    }
+
+    if (!keyId && !hasPrivateMaterial) {
       this.unavailableReason = 'Trust anchor signing key is not configured.';
       return;
     }
-    if (!keyId || !hasKeyMaterial) {
+    if (!keyId || !hasPrivateMaterial) {
       this.unavailableReason = 'Incomplete trust anchor signing key configuration.';
       return;
     }
@@ -105,20 +147,81 @@ export class TrustBundleSigningService {
     }
   }
 
+  /**
+   * Configures a public-key-only OFFLINE_CEREMONY trust anchor for verification metadata.
+   * Never creates or loads private key material and never enables online signing.
+   */
+  public configureOfflinePublicAnchor(params: { keyId: string; publicKeyHex: string }): void {
+    const keyId = params.keyId.trim();
+    validatePolicyKeyId(keyId);
+    if (this.revokedKeyIds.has(keyId)) {
+      throw new Error(`Refusing revoked offline trust anchor key '${keyId}'.`);
+    }
+    if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
+      throw new Error(
+        `Refusing development/test-only offline trust anchor key '${keyId}' in production.`,
+      );
+    }
+    if (this.disallowedPolicyKeyId && keyId === this.disallowedPolicyKeyId) {
+      throw new Error(
+        `Offline trust anchor keyId '${keyId}' must be distinct from the operational POLICY_SIGNING keyId.`,
+      );
+    }
+
+    const pubHex = params.publicKeyHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pubHex)) {
+      throw new Error('Offline trust anchor publicKeyHex must be 64 hexadecimal characters.');
+    }
+    if (!this.allowTestKeys && RFC8032_TEST_PUBLIC_KEYS.has(pubHex)) {
+      throw new Error('Refusing RFC 8032 test public key as production offline trust anchor.');
+    }
+
+    const fingerprint = computePublicKeyFingerprint(pubHex);
+    if (
+      this.disallowedPolicyKeyFingerprint &&
+      fingerprint === this.disallowedPolicyKeyFingerprint
+    ) {
+      throw new Error(
+        'Offline trust anchor key MUST be cryptographically distinct from the operational policy signing key.',
+      );
+    }
+
+    this.activeSlot = null;
+    this.offlinePublicAnchor = Object.freeze({
+      keyId,
+      publicKeyHex: pubHex,
+      keyFingerprint: fingerprint,
+    });
+    this.unavailableReason =
+      'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.';
+  }
+
   public configureAnchorKey(params: {
     keyId: string;
     privateKeyHex?: string;
     privateKeyPem?: string;
     privateKeyFile?: string;
   }): void {
+    if (this.offlineMode) {
+      throw new Error(
+        'Refusing to load online private key into an OFFLINE_CEREMONY trust anchor service.',
+      );
+    }
     const keyId = params.keyId.trim();
     validatePolicyKeyId(keyId);
 
     if (this.revokedKeyIds.has(keyId)) {
       throw new Error(`Refusing to activate revoked trust anchor key '${keyId}'.`);
     }
-    if (!this.allowTestKeys && isTestKeyId(keyId)) {
-      throw new Error(`Refusing to activate test-only trust anchor key '${keyId}' in production.`);
+    if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
+      throw new Error(
+        `Refusing to activate development/test-only trust anchor key '${keyId}' in production.`,
+      );
+    }
+    if (this.disallowedPolicyKeyId && keyId === this.disallowedPolicyKeyId) {
+      throw new Error(
+        `Trust anchor keyId '${keyId}' must be distinct from the operational POLICY_SIGNING keyId.`,
+      );
     }
 
     let parsed: ParsedEd25519SigningKey;
@@ -138,7 +241,7 @@ export class TrustBundleSigningService {
 
     if (
       this.disallowedPolicyKeyFingerprint &&
-      parsed.keyFingerprint === this.disallowedPolicyKeyFingerprint
+      parsed.keyFingerprint.toLowerCase() === this.disallowedPolicyKeyFingerprint
     ) {
       throw new Error(
         'Trust anchor key MUST be cryptographically distinct from the operational policy signing key.',
@@ -164,11 +267,31 @@ export class TrustBundleSigningService {
     this.unavailableReason = reason;
   }
 
+  public isOfflineOnly(): boolean {
+    return this.offlineMode;
+  }
+
   public isAvailable(): boolean {
+    if (this.offlineMode) {
+      return false;
+    }
     return this.activeSlot !== null && !this.revokedKeyIds.has(this.activeSlot.keyId);
   }
 
   public getPublicMetadata(): TrustAnchorPublicMetadata {
+    if (this.offlineMode) {
+      const anchor = this.offlinePublicAnchor;
+      const active = anchor !== null && !this.revokedKeyIds.has(anchor.keyId);
+      return {
+        available: false,
+        offlineOnly: true,
+        keyId: active ? anchor.keyId : null,
+        publicKeyHex: active ? anchor.publicKeyHex : null,
+        keyFingerprint: active ? anchor.keyFingerprint : null,
+        revokedKeyIds: Array.from(this.revokedKeyIds),
+      };
+    }
+
     if (!this.activeSlot || !this.isAvailable()) {
       return {
         available: false,
@@ -189,6 +312,28 @@ export class TrustBundleSigningService {
 
   public async getProviderHealth(): Promise<SigningProviderHealth> {
     const meta = this.getPublicMetadata();
+    if (this.offlineMode) {
+      const anchor = this.offlinePublicAnchor;
+      const revoked = anchor !== null && this.revokedKeyIds.has(anchor.keyId);
+      return {
+        providerKind: 'OFFLINE_CEREMONY',
+        role: 'TRUST_ANCHOR',
+        algorithm: 'Ed25519',
+        hardwareBacked: true,
+        available: false,
+        status: revoked ? 'REVOKED' : anchor ? 'OFFLINE_ONLY' : 'UNAVAILABLE',
+        keyId: meta.keyId,
+        publicKeyHex: meta.publicKeyHex,
+        keyFingerprint: meta.keyFingerprint,
+        maxRawPayloadBytes: null,
+        revokedKeyIds: meta.revokedKeyIds,
+        detail: anchor
+          ? 'Trust Anchor private key is held in offline air-gapped custody; online signing is disabled by design.'
+          : (this.unavailableReason ?? 'Offline trust anchor public metadata unavailable.'),
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
     return {
       providerKind: 'LOCAL_DEV_ENV',
       role: 'TRUST_ANCHOR',
@@ -213,6 +358,12 @@ export class TrustBundleSigningService {
     payloadSha256: string;
     issuerKeyId: string;
   } {
+    if (this.offlineMode) {
+      throw new TrustBundleSigningUnavailableError(
+        'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.',
+        'OFFLINE_SIGNING_REQUIRED',
+      );
+    }
     if (!this.activeSlot || this.revokedKeyIds.has(this.activeSlot.keyId)) {
       throw new TrustBundleSigningUnavailableError(
         this.unavailableReason

@@ -21,12 +21,17 @@ import * as crypto from 'node:crypto';
 import * as util from 'node:util';
 import { AppError } from '@shared/errors/AppError';
 import {
+  isTestOrDevKeyId,
   loadEd25519PrivateKeyFromFile,
   parseEd25519PrivateKey,
+  RFC8032_TEST_PUBLIC_KEYS,
   validatePolicyKeyId,
   type ParsedEd25519SigningKey,
 } from './PolicyEnvelopeCrypto';
 import { computePublicKeyFingerprint } from './TrustBundleCrypto';
+import { scrubSecretString } from '@shared/security/secret-redaction';
+
+export { isTestOrDevKeyId, RFC8032_TEST_PUBLIC_KEYS };
 
 export type SigningProviderKind =
   'LOCAL_DEV_ENV' | 'AWS_KMS' | 'GCP_CLOUD_KMS' | 'PKCS11_HSM' | 'OFFLINE_CEREMONY';
@@ -39,34 +44,25 @@ export type SigningProviderStatus =
 /** AWS KMS `ECC_NIST_EDWARDS25519` + `ED25519_SHA_512` (`MessageType: RAW`) hard payload ceiling. */
 export const AWS_KMS_ED25519_RAW_MAX_BYTES = 4096;
 
-/** RFC 8032 Section 7.1 public keys blocked in non-test environments. */
-export const RFC8032_TEST_PUBLIC_KEYS = new Set<string>([
-  'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
-  '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c',
-  'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025',
-]);
-
-const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-
-export function isTestOrDevKeyId(keyId: string): boolean {
-  const lower = keyId.trim().toLowerCase();
-  return (
-    lower.startsWith('test-') ||
-    lower.includes('-test-') ||
-    lower.endsWith('-test') ||
-    lower.startsWith('dev-') ||
-    lower.includes('-dev-') ||
-    lower.endsWith('-dev')
-  );
-}
-
 export class SigningProviderUnavailableError extends AppError {
+  /** Redacted server-side diagnostic detail; never serialized into HTTP responses. */
+  public readonly internalReason?: string;
+
   constructor(
     message = 'Signing provider is unavailable; refusing unsigned operation and refusing fallback.',
     code = 'SIGNING_PROVIDER_UNAVAILABLE',
+    internalReason?: string,
   ) {
     super({ code, message, statusCode: 503 });
     this.name = 'SigningProviderUnavailableError';
+    if (internalReason) {
+      Object.defineProperty(this, 'internalReason', {
+        value: scrubSecretString(internalReason),
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
   }
 }
 
@@ -120,6 +116,8 @@ export interface Ed25519SigningProvider {
   signRawMessage(message: Buffer): Promise<Ed25519SignatureResult>;
 }
 
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
 function createEd25519PublicKeyObject(publicKeyHex: string): crypto.KeyObject {
   const normalized = publicKeyHex.trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(normalized)) {
@@ -145,6 +143,7 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
   private readonly disallowedPeerFingerprint: string | null;
+  private readonly disallowedPeerKeyIds: Set<string>;
   private unavailableReason: string | null = null;
 
   constructor(params: {
@@ -156,10 +155,14 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
     revokedKeyIds?: string[];
     allowTestKeys?: boolean;
     disallowedPeerFingerprint?: string | null;
+    disallowedPeerKeyIds?: string[];
   }) {
     this.role = params.role;
     this.allowTestKeys = params.allowTestKeys ?? false;
-    this.disallowedPeerFingerprint = params.disallowedPeerFingerprint ?? null;
+    this.disallowedPeerFingerprint = params.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
+    this.disallowedPeerKeyIds = new Set(
+      (params.disallowedPeerKeyIds ?? []).map((k) => k.trim()).filter(Boolean),
+    );
     this.revokedKeyIds = new Set((params.revokedKeyIds ?? []).map((k) => k.trim()).filter(Boolean));
 
     const keyId = params.keyId?.trim();
@@ -198,6 +201,11 @@ export class LocalEnvEd25519Provider implements Ed25519SigningProvider {
     }
     if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
       throw new Error(`Refusing to activate test/dev ${this.role} key '${keyId}' in production.`);
+    }
+    if (this.disallowedPeerKeyIds.has(keyId)) {
+      throw new Error(
+        `${this.role} keyId '${keyId}' collides with a key identifier reserved for another signing role.`,
+      );
     }
 
     let parsed: ParsedEd25519SigningKey;
@@ -335,11 +343,28 @@ export interface ExternalEd25519KmsTransport {
   ping(): Promise<{ ok: boolean; detail: string }>;
 }
 
+export interface RotateExternalKeyOptions {
+  /** Optional expected 64-char Ed25519 public key hex to verify against external key metadata. */
+  expectedPublicKeyHex?: string;
+  /** Optional expected 64-char SHA-256 public key fingerprint to verify against external key metadata. */
+  expectedKeyFingerprint?: string;
+}
+
+interface ActiveExternalKeySlot {
+  readonly keyId: string;
+  readonly externalKeyRef: string;
+  readonly publicKeyHex: string;
+  readonly keyFingerprint: string;
+  readonly publicKeyObject: crypto.KeyObject;
+}
+
+const ROTATION_PROBE_DOMAIN = 'VEYONIX-SIGNING-PROVIDER-ROTATION-PROBE-V1';
+
 /**
  * Production external KMS/HSM Ed25519 signing provider adapter (`AWS_KMS`, `GCP_CLOUD_KMS`,
  * `PKCS11_HSM`). Enforces fail-closed outage handling (ZERO fallback to local/dev keys),
- * provider payload-limit verification, key-role separation, and cryptographic signature
- * self-verification on every call.
+ * atomic transactional key rotation, provider payload-limit verification, key-role
+ * separation, sanitized client errors, and cryptographic signature self-verification.
  */
 export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
   public readonly kind: Exclude<SigningProviderKind, 'LOCAL_DEV_ENV' | 'OFFLINE_CEREMONY'>;
@@ -347,15 +372,24 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
   public readonly hardwareBacked: boolean;
   public readonly maxRawPayloadBytes: number | null;
 
-  private activeKeyId: string | null;
-  private activeExternalKeyRef: string | null;
-  private cachedPublicKeyHex: string | null = null;
-  private cachedFingerprint: string | null = null;
+  private configuredKeyId: string | null;
+  private configuredExternalKeyRef: string | null;
+  private readonly expectedInitialPublicKeyHex: string | null;
+  private readonly expectedInitialKeyFingerprint: string | null;
+  private activeSlot: ActiveExternalKeySlot | null = null;
   private activeKeyRevoked = false;
   private readonly revokedKeyIds: Set<string>;
   private readonly allowTestKeys: boolean;
   private readonly disallowedPeerFingerprint: string | null;
+  private readonly disallowedPeerKeyIds: Set<string>;
   private readonly transport: ExternalEd25519KmsTransport;
+
+  /** Serializes concurrent rotation calls so swaps remain strictly atomic. */
+  private rotationChain: Promise<void> = Promise.resolve();
+  /** Tracks in-flight signing calls per keyId so superseded keys retire only after draining. */
+  private readonly inFlightByKeyId = new Map<string, number>();
+  private readonly pendingRetirementKeyIds = new Set<string>();
+  private readonly retiredKeyIds: string[] = [];
 
   constructor(params: {
     kind: Exclude<SigningProviderKind, 'LOCAL_DEV_ENV' | 'OFFLINE_CEREMONY'>;
@@ -367,18 +401,32 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     revokedKeyIds?: string[];
     allowTestKeys?: boolean;
     disallowedPeerFingerprint?: string | null;
+    disallowedPeerKeyIds?: string[];
+    expectedPublicKeyHex?: string;
+    expectedKeyFingerprint?: string;
   }) {
-    validatePolicyKeyId(params.keyId.trim());
+    const keyId = params.keyId.trim();
+    const externalKeyRef = params.externalKeyRef.trim();
+    validatePolicyKeyId(keyId);
+    if (!externalKeyRef) {
+      throw new Error(`External key reference must be non-empty for provider '${params.kind}'.`);
+    }
+
     this.kind = params.kind;
     this.role = params.role;
     this.hardwareBacked = params.hardwareBacked;
     this.maxRawPayloadBytes = params.kind === 'AWS_KMS' ? AWS_KMS_ED25519_RAW_MAX_BYTES : null;
     this.allowTestKeys = params.allowTestKeys ?? false;
-    this.disallowedPeerFingerprint = params.disallowedPeerFingerprint ?? null;
+    this.disallowedPeerFingerprint = params.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
+    this.disallowedPeerKeyIds = new Set(
+      (params.disallowedPeerKeyIds ?? []).map((k) => k.trim()).filter(Boolean),
+    );
     this.revokedKeyIds = new Set((params.revokedKeyIds ?? []).map((k) => k.trim()).filter(Boolean));
     this.transport = params.transport;
+    this.expectedInitialPublicKeyHex = params.expectedPublicKeyHex?.trim().toLowerCase() ?? null;
+    this.expectedInitialKeyFingerprint =
+      params.expectedKeyFingerprint?.trim().toLowerCase() ?? null;
 
-    const keyId = params.keyId.trim();
     if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
       throw new Error(
         `Refusing test/dev keyId '${keyId}' on production provider '${params.kind}'.`,
@@ -387,86 +435,275 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     if (this.revokedKeyIds.has(keyId)) {
       throw new Error(`Refusing revoked keyId '${keyId}' on provider '${params.kind}'.`);
     }
+    if (this.disallowedPeerKeyIds.has(keyId)) {
+      throw new Error(
+        `Refusing ${this.role} keyId '${keyId}' reserved for an incompatible signing role.`,
+      );
+    }
 
-    this.activeKeyId = keyId;
-    this.activeExternalKeyRef = params.externalKeyRef.trim();
+    this.configuredKeyId = keyId;
+    this.configuredExternalKeyRef = externalKeyRef;
   }
 
-  public async initialize(): Promise<void> {
-    if (!this.activeKeyId || !this.activeExternalKeyRef) {
-      throw new SigningProviderUnavailableError('No active external KMS/HSM key configured.');
+  private async resolveAndValidateCandidate(
+    keyId: string,
+    externalKeyRef: string,
+    options: {
+      expectedPublicKeyHex?: string | null;
+      expectedKeyFingerprint?: string | null;
+      selfVerifyProbe: boolean;
+    },
+  ): Promise<ActiveExternalKeySlot> {
+    validatePolicyKeyId(keyId);
+    if (!externalKeyRef) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} key configuration is invalid.`,
+        'SIGNING_PROVIDER_UNAVAILABLE',
+        'Empty externalKeyRef supplied.',
+      );
     }
+    if (this.revokedKeyIds.has(keyId)) {
+      throw new SigningProviderUnavailableError(
+        `Refusing revoked key '${keyId}' on external ${this.kind} provider.`,
+        'SIGNING_PROVIDER_KEY_REVOKED',
+      );
+    }
+    if (!this.allowTestKeys && isTestOrDevKeyId(keyId)) {
+      throw new SigningProviderUnavailableError(
+        `Refusing development or test key identifier on production ${this.kind} provider.`,
+        'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+      );
+    }
+    if (this.disallowedPeerKeyIds.has(keyId)) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} ${this.role} key identifier conflicts with an incompatible signing role.`,
+        'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+      );
+    }
+
     let pubHex: string;
     try {
-      pubHex = (await this.transport.getPublicKeyHex(this.activeExternalKeyRef))
-        .trim()
-        .toLowerCase();
+      pubHex = (await this.transport.getPublicKeyHex(externalKeyRef)).trim().toLowerCase();
     } catch (err) {
       throw new SigningProviderUnavailableError(
-        `External ${this.kind} public key retrieval failed (no local fallback permitted): ${err instanceof Error ? err.message : 'unknown error'}`,
+        `External ${this.kind} public key retrieval failed; refusing unsigned operation and local fallback.`,
+        'SIGNING_PROVIDER_UNAVAILABLE',
+        err instanceof Error ? err.message : 'External transport public key retrieval failed',
       );
     }
 
     if (!/^[0-9a-f]{64}$/.test(pubHex)) {
       throw new SigningProviderUnavailableError(
-        `External ${this.kind} returned invalid 32-byte Ed25519 public key hex.`,
+        `External ${this.kind} returned an invalid Ed25519 public key format.`,
+        'SIGNING_PROVIDER_UNAVAILABLE',
       );
     }
     if (!this.allowTestKeys && RFC8032_TEST_PUBLIC_KEYS.has(pubHex)) {
       throw new SigningProviderUnavailableError(
         `Refusing RFC 8032 test public key returned by ${this.kind} in production mode.`,
+        'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+      );
+    }
+
+    const expectedPub = options.expectedPublicKeyHex?.trim().toLowerCase() ?? null;
+    if (expectedPub && pubHex !== expectedPub) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} candidate public key does not match expected pinned public key.`,
+        'SIGNING_PROVIDER_KEY_MISMATCH',
       );
     }
 
     const fp = computePublicKeyFingerprint(pubHex);
+    const expectedFp = options.expectedKeyFingerprint?.trim().toLowerCase() ?? null;
+    if (expectedFp && fp !== expectedFp) {
+      throw new SigningProviderUnavailableError(
+        `External ${this.kind} candidate key fingerprint does not match expected pinned fingerprint.`,
+        'SIGNING_PROVIDER_KEY_MISMATCH',
+      );
+    }
+
     if (this.disallowedPeerFingerprint && fp === this.disallowedPeerFingerprint) {
       throw new SigningProviderUnavailableError(
         `External ${this.kind} ${this.role} key matches disallowed peer role key fingerprint.`,
+        'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
       );
     }
 
-    this.cachedPublicKeyHex = pubHex;
-    this.cachedFingerprint = fp;
+    const publicKeyObject = createEd25519PublicKeyObject(pubHex);
+
+    if (options.selfVerifyProbe) {
+      const probeMessage = Buffer.from(`${ROTATION_PROBE_DOMAIN}:${this.role}:${keyId}`, 'utf8');
+      let probeSig: Buffer;
+      try {
+        probeSig = await this.transport.signPureEd25519(externalKeyRef, probeMessage);
+      } catch (err) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} candidate key probe signing failed; previous active key preserved.`,
+          'SIGNING_PROVIDER_UNAVAILABLE',
+          err instanceof Error ? err.message : 'Candidate probe signing failed',
+        );
+      }
+
+      if (!Buffer.isBuffer(probeSig) || probeSig.length !== 64) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} candidate key returned a malformed Ed25519 signature during self-verification.`,
+          'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
+        );
+      }
+
+      const verified = crypto.verify(null, probeMessage, publicKeyObject, probeSig);
+      if (!verified) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} candidate key failed PureEdDSA self-verification against pinned public key.`,
+          'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
+        );
+      }
+    }
+
+    return Object.freeze({
+      keyId,
+      externalKeyRef,
+      publicKeyHex: pubHex,
+      keyFingerprint: fp,
+      publicKeyObject,
+    });
   }
 
-  public async rotateExternalKey(nextKeyId: string, nextExternalKeyRef: string): Promise<void> {
-    const trimmed = nextKeyId.trim();
-    validatePolicyKeyId(trimmed);
-    if (this.revokedKeyIds.has(trimmed)) {
-      throw new Error(`Cannot rotate to revoked key '${trimmed}'.`);
+  private scheduleSafeRetirement(previousKeyId: string): void {
+    const activeCount = this.inFlightByKeyId.get(previousKeyId) ?? 0;
+    if (activeCount <= 0) {
+      this.pendingRetirementKeyIds.delete(previousKeyId);
+      if (!this.retiredKeyIds.includes(previousKeyId)) {
+        this.retiredKeyIds.push(previousKeyId);
+      }
+    } else {
+      this.pendingRetirementKeyIds.add(previousKeyId);
     }
-    if (!this.allowTestKeys && isTestOrDevKeyId(trimmed)) {
-      throw new Error(
-        `Refusing test/dev keyId '${trimmed}' on production provider '${this.kind}'.`,
-      );
+  }
+
+  public getRetiredKeyIds(): string[] {
+    return [...this.retiredKeyIds];
+  }
+
+  public getInFlightSigningCount(keyId?: string): number {
+    if (keyId) {
+      return this.inFlightByKeyId.get(keyId) ?? 0;
     }
-    this.activeKeyId = trimmed;
-    this.activeExternalKeyRef = nextExternalKeyRef.trim();
-    this.activeKeyRevoked = false;
-    this.cachedPublicKeyHex = null;
-    this.cachedFingerprint = null;
-    await this.initialize();
+    let total = 0;
+    for (const count of this.inFlightByKeyId.values()) {
+      total += count;
+    }
+    return total;
+  }
+
+  public async initialize(): Promise<void> {
+    if (this.activeKeyRevoked || !this.configuredKeyId || !this.configuredExternalKeyRef) {
+      throw new SigningProviderUnavailableError('No active external KMS/HSM key configured.');
+    }
+    const candidate = await this.resolveAndValidateCandidate(
+      this.configuredKeyId,
+      this.configuredExternalKeyRef,
+      {
+        expectedPublicKeyHex: this.expectedInitialPublicKeyHex,
+        expectedKeyFingerprint: this.expectedInitialKeyFingerprint,
+        selfVerifyProbe: false,
+      },
+    );
+    this.activeSlot = candidate;
+  }
+
+  /**
+   * Atomically rotates the active external KMS/HSM key (T0M.30 Phase A).
+   *
+   * Resolves, validates, and PureEdDSA self-verifies the candidate key BEFORE mutating
+   * any active state. On any error, the previously healthy active key and cached public
+   * key remain completely intact, and concurrent `signRawMessage()` calls never observe
+   * partially updated key metadata.
+   */
+  public async rotateExternalKey(
+    nextKeyId: string,
+    nextExternalKeyRef: string,
+    options: RotateExternalKeyOptions = {},
+  ): Promise<void> {
+    const runRotation = async (): Promise<void> => {
+      const trimmedKeyId = nextKeyId.trim();
+      const trimmedRef = nextExternalKeyRef.trim();
+
+      validatePolicyKeyId(trimmedKeyId);
+      if (!trimmedRef) {
+        throw new Error(`External key reference must be non-empty for provider '${this.kind}'.`);
+      }
+      if (this.revokedKeyIds.has(trimmedKeyId)) {
+        throw new Error(`Cannot rotate to revoked key '${trimmedKeyId}'.`);
+      }
+      if (!this.allowTestKeys && isTestOrDevKeyId(trimmedKeyId)) {
+        throw new Error(
+          `Refusing test/dev keyId '${trimmedKeyId}' on production provider '${this.kind}'.`,
+        );
+      }
+      if (this.disallowedPeerKeyIds.has(trimmedKeyId)) {
+        throw new Error(
+          `Cannot rotate ${this.role} provider to keyId '${trimmedKeyId}' reserved for another signing role.`,
+        );
+      }
+
+      // Stage, validate, and PureEdDSA self-verify candidate WITHOUT mutating activeSlot
+      const candidateSlot = await this.resolveAndValidateCandidate(trimmedKeyId, trimmedRef, {
+        expectedPublicKeyHex: options.expectedPublicKeyHex,
+        expectedKeyFingerprint: options.expectedKeyFingerprint,
+        selfVerifyProbe: true,
+      });
+
+      // Re-check revocation after async transport awaits (guards concurrent revokeKeyId())
+      if (this.revokedKeyIds.has(trimmedKeyId)) {
+        throw new SigningProviderUnavailableError(
+          `Candidate key '${trimmedKeyId}' was revoked during rotation; refusing activation.`,
+          'SIGNING_PROVIDER_KEY_REVOKED',
+        );
+      }
+
+      const previousSlot = this.activeSlot;
+
+      // Atomic commit of immutable active slot
+      this.activeSlot = candidateSlot;
+      this.configuredKeyId = candidateSlot.keyId;
+      this.configuredExternalKeyRef = candidateSlot.externalKeyRef;
+      this.activeKeyRevoked = false;
+
+      if (previousSlot && previousSlot.keyId !== candidateSlot.keyId) {
+        this.scheduleSafeRetirement(previousSlot.keyId);
+      }
+    };
+
+    const nextExecution = this.rotationChain.then(runRotation, runRotation);
+    this.rotationChain = nextExecution.catch(() => undefined);
+    await nextExecution;
   }
 
   public isAvailable(): boolean {
-    return (
-      this.activeKeyId !== null &&
-      this.activeExternalKeyRef !== null &&
-      this.cachedPublicKeyHex !== null &&
-      !this.revokedKeyIds.has(this.activeKeyId)
-    );
+    const slot = this.activeSlot;
+    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId);
   }
 
   public getKeyId(): string | null {
-    return this.isAvailable() ? this.activeKeyId : null;
+    const slot = this.activeSlot;
+    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+      ? slot.keyId
+      : null;
   }
 
   public getPublicKeyHex(): string | null {
-    return this.isAvailable() ? this.cachedPublicKeyHex : null;
+    const slot = this.activeSlot;
+    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+      ? slot.publicKeyHex
+      : null;
   }
 
   public getKeyFingerprint(): string | null {
-    return this.isAvailable() ? this.cachedFingerprint : null;
+    const slot = this.activeSlot;
+    return slot !== null && !this.activeKeyRevoked && !this.revokedKeyIds.has(slot.keyId)
+      ? slot.keyFingerprint
+      : null;
   }
 
   public getRevokedKeyIds(): string[] {
@@ -477,20 +714,25 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
     const normalized = keyId.trim();
     if (!normalized) return;
     this.revokedKeyIds.add(normalized);
-    if (this.activeKeyId === normalized) {
+    if (this.activeSlot?.keyId === normalized || this.configuredKeyId === normalized) {
+      const prevId = this.activeSlot?.keyId ?? this.configuredKeyId;
       this.activeKeyRevoked = true;
-      this.activeKeyId = null;
-      this.activeExternalKeyRef = null;
-      this.cachedPublicKeyHex = null;
-      this.cachedFingerprint = null;
+      this.activeSlot = null;
+      this.configuredKeyId = null;
+      this.configuredExternalKeyRef = null;
+      if (prevId) {
+        this.scheduleSafeRetirement(prevId);
+      }
     }
   }
 
   public async healthCheck(): Promise<SigningProviderHealth> {
     const checkedAt = new Date().toISOString();
+    const slot = this.activeSlot;
     if (
       this.activeKeyRevoked ||
-      (this.activeKeyId !== null && this.revokedKeyIds.has(this.activeKeyId))
+      (slot !== null && this.revokedKeyIds.has(slot.keyId)) ||
+      (this.configuredKeyId !== null && this.revokedKeyIds.has(this.configuredKeyId))
     ) {
       return {
         providerKind: this.kind,
@@ -509,7 +751,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
       };
     }
 
-    if (!this.activeKeyId || !this.activeExternalKeyRef || this.cachedPublicKeyHex === null) {
+    if (!slot) {
       return {
         providerKind: this.kind,
         role: this.role,
@@ -517,7 +759,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
         hardwareBacked: this.hardwareBacked,
         available: false,
         status: 'UNINITIALIZED',
-        keyId: this.activeKeyId,
+        keyId: this.configuredKeyId,
         publicKeyHex: null,
         keyFingerprint: null,
         maxRawPayloadBytes: this.maxRawPayloadBytes,
@@ -529,7 +771,7 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
 
     try {
       const pingRes = await this.transport.ping();
-      const healthy = pingRes.ok && this.cachedPublicKeyHex !== null;
+      const healthy = Boolean(pingRes.ok);
       return {
         providerKind: this.kind,
         role: this.role,
@@ -537,15 +779,17 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
         hardwareBacked: this.hardwareBacked,
         available: healthy,
         status: healthy ? 'HEALTHY' : 'UNAVAILABLE',
-        keyId: healthy ? this.activeKeyId : null,
-        publicKeyHex: healthy ? this.cachedPublicKeyHex : null,
-        keyFingerprint: healthy ? this.cachedFingerprint : null,
+        keyId: healthy ? slot.keyId : null,
+        publicKeyHex: healthy ? slot.publicKeyHex : null,
+        keyFingerprint: healthy ? slot.keyFingerprint : null,
         maxRawPayloadBytes: this.maxRawPayloadBytes,
         revokedKeyIds: this.getRevokedKeyIds(),
-        detail: pingRes.detail,
+        detail: healthy
+          ? `External ${this.kind} signing provider healthy.`
+          : `External ${this.kind} signing provider unavailable (fail-closed, zero fallback).`,
         checkedAt,
       };
-    } catch (err) {
+    } catch {
       return {
         providerKind: this.kind,
         role: this.role,
@@ -558,20 +802,17 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
         keyFingerprint: null,
         maxRawPayloadBytes: this.maxRawPayloadBytes,
         revokedKeyIds: this.getRevokedKeyIds(),
-        detail: `External ${this.kind} health check failed (fail-closed, zero fallback): ${err instanceof Error ? err.message : 'unreachable'}`,
+        detail: `External ${this.kind} health check failed (fail-closed, zero fallback).`,
         checkedAt,
       };
     }
   }
 
   public async signRawMessage(message: Buffer): Promise<Ed25519SignatureResult> {
-    if (
-      !this.isAvailable() ||
-      !this.activeKeyId ||
-      !this.activeExternalKeyRef ||
-      !this.cachedPublicKeyHex ||
-      !this.cachedFingerprint
-    ) {
+    // Capture an immutable snapshot of the active key slot so concurrent rotations
+    // can never cause torn reads or mixed keyId / signature verification.
+    const slot = this.activeSlot;
+    if (!slot || this.activeKeyRevoked || this.revokedKeyIds.has(slot.keyId)) {
       throw new SigningProviderUnavailableError(
         `External ${this.kind} ${this.role} provider unavailable; refusing unsigned operation and local fallback.`,
       );
@@ -585,36 +826,55 @@ export class ExternalKmsEd25519Provider implements Ed25519SigningProvider {
       );
     }
 
-    let sigBytes: Buffer;
+    this.inFlightByKeyId.set(slot.keyId, (this.inFlightByKeyId.get(slot.keyId) ?? 0) + 1);
     try {
-      sigBytes = await this.transport.signPureEd25519(this.activeExternalKeyRef, message);
-    } catch (err) {
-      throw new SigningProviderUnavailableError(
-        `External ${this.kind} signing failed (fail-closed, zero local fallback): ${err instanceof Error ? err.message : 'unknown error'}`,
-      );
-    }
+      let sigBytes: Buffer;
+      try {
+        sigBytes = await this.transport.signPureEd25519(slot.externalKeyRef, message);
+      } catch (err) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} signing failed; refusing unsigned operation and local fallback.`,
+          'SIGNING_PROVIDER_UNAVAILABLE',
+          err instanceof Error ? err.message : 'External transport signing error',
+        );
+      }
 
-    if (sigBytes.length !== 64) {
-      throw new SigningProviderUnavailableError(
-        `External ${this.kind} returned malformed Ed25519 signature (${sigBytes.length} bytes, expected 64).`,
-      );
-    }
+      if (!Buffer.isBuffer(sigBytes) || sigBytes.length !== 64) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} returned a malformed Ed25519 signature.`,
+          'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
+        );
+      }
 
-    // Cryptographically self-verify the external KMS/HSM signature against pinned public key
-    const pubObj = createEd25519PublicKeyObject(this.cachedPublicKeyHex);
-    const verified = crypto.verify(null, message, pubObj, sigBytes);
-    if (!verified) {
-      throw new SigningProviderUnavailableError(
-        `External ${this.kind} signature failed PureEdDSA self-verification against pinned public key.`,
-      );
-    }
+      // Cryptographically self-verify the external KMS/HSM signature against snapshot public key
+      const verified = crypto.verify(null, message, slot.publicKeyObject, sigBytes);
+      if (!verified) {
+        throw new SigningProviderUnavailableError(
+          `External ${this.kind} signature failed PureEdDSA self-verification against pinned public key.`,
+          'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
+        );
+      }
 
-    return {
-      keyId: this.activeKeyId,
-      publicKeyHex: this.cachedPublicKeyHex,
-      keyFingerprint: this.cachedFingerprint,
-      signatureHex: sigBytes.toString('hex'),
-    };
+      return {
+        keyId: slot.keyId,
+        publicKeyHex: slot.publicKeyHex,
+        keyFingerprint: slot.keyFingerprint,
+        signatureHex: sigBytes.toString('hex'),
+      };
+    } finally {
+      const remaining = (this.inFlightByKeyId.get(slot.keyId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inFlightByKeyId.delete(slot.keyId);
+        if (this.pendingRetirementKeyIds.has(slot.keyId)) {
+          this.pendingRetirementKeyIds.delete(slot.keyId);
+          if (!this.retiredKeyIds.includes(slot.keyId)) {
+            this.retiredKeyIds.push(slot.keyId);
+          }
+        }
+      } else {
+        this.inFlightByKeyId.set(slot.keyId, remaining);
+      }
+    }
   }
 
   public toJSON(): Record<string, unknown> {
@@ -657,6 +917,8 @@ export class OfflineCeremonyTrustAnchorProvider implements Ed25519SigningProvide
     publicKeyHex: string;
     revokedKeyIds?: string[];
     allowTestKeys?: boolean;
+    disallowedPeerFingerprint?: string | null;
+    disallowedPeerKeyIds?: string[];
   }) {
     const keyId = params.keyId.trim();
     validatePolicyKeyId(keyId);
@@ -669,9 +931,24 @@ export class OfflineCeremonyTrustAnchorProvider implements Ed25519SigningProvide
         throw new Error('Refusing RFC 8032 or dev/test key as offline production Trust Anchor.');
       }
     }
+    const disallowedPeerKeyIds = new Set(
+      (params.disallowedPeerKeyIds ?? []).map((k) => k.trim()).filter(Boolean),
+    );
+    if (disallowedPeerKeyIds.has(keyId)) {
+      throw new Error(
+        `Offline trust anchor keyId '${keyId}' conflicts with an incompatible signing role.`,
+      );
+    }
+    const fingerprint = computePublicKeyFingerprint(pubHex);
+    const disallowedPeerFp = params.disallowedPeerFingerprint?.trim().toLowerCase() ?? null;
+    if (disallowedPeerFp && fingerprint === disallowedPeerFp) {
+      throw new Error(
+        'Offline trust anchor key MUST be cryptographically distinct from the operational POLICY_SIGNING key.',
+      );
+    }
     this.keyId = keyId;
     this.publicKeyHex = pubHex;
-    this.keyFingerprint = computePublicKeyFingerprint(pubHex);
+    this.keyFingerprint = fingerprint;
     this.revokedKeyIds = new Set((params.revokedKeyIds ?? []).map((k) => k.trim()).filter(Boolean));
   }
 
@@ -724,5 +1001,21 @@ export class OfflineCeremonyTrustAnchorProvider implements Ed25519SigningProvide
       'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.',
       'OFFLINE_SIGNING_REQUIRED',
     );
+  }
+
+  public toJSON(): Record<string, unknown> {
+    return {
+      kind: this.kind,
+      role: this.role,
+      hardwareBacked: this.hardwareBacked,
+      available: false,
+      status: this.revokedKeyIds.has(this.keyId) ? 'REVOKED' : 'OFFLINE_ONLY',
+      keyId: this.getKeyId(),
+      keyFingerprint: this.getKeyFingerprint(),
+    };
+  }
+
+  public [util.inspect.custom](): string {
+    return `OfflineCeremonyTrustAnchorProvider { role: ${this.role}, available: false, keyId: ${JSON.stringify(this.getKeyId())}, keyFingerprint: ${JSON.stringify(this.getKeyFingerprint())} }`;
   }
 }

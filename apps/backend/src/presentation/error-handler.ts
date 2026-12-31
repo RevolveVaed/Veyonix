@@ -3,6 +3,40 @@ import type { ZodError } from 'zod';
 
 import { AppError } from '@shared/errors/AppError';
 import { env, getErrorDocsBaseUrl } from '@config/index';
+import { redactSensitiveValue, scrubSecretString } from '@shared/security/secret-redaction';
+
+const SENSITIVE_SIGNING_ERROR_PREFIXES = [
+  'SIGNING_PROVIDER_',
+  'POLICY_SIGNING_',
+  'TRUST_BUNDLE_SIGNING_',
+];
+
+function isProtectedSigningError(code: string): boolean {
+  return (
+    code === 'OFFLINE_SIGNING_REQUIRED' ||
+    SENSITIVE_SIGNING_ERROR_PREFIXES.some((prefix) => code.startsWith(prefix))
+  );
+}
+
+function getSafePublicSigningMessage(code: string): string {
+  switch (code) {
+    case 'OFFLINE_SIGNING_REQUIRED':
+      return 'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited.';
+    case 'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED':
+      return 'External signing service failed cryptographic verification; refusing unsigned delivery.';
+    case 'SIGNING_PROVIDER_KEY_REVOKED':
+      return 'Signing key is revoked; refusing unsigned operation.';
+    case 'SIGNING_PROVIDER_KEY_MISMATCH':
+    case 'SIGNING_PROVIDER_KEY_POLICY_VIOLATION':
+      return 'Signing provider key validation failed; refusing unsigned operation.';
+    case 'POLICY_SIGNING_UNAVAILABLE':
+      return 'Policy signing service is unavailable; refusing unsigned delivery.';
+    case 'TRUST_BUNDLE_SIGNING_UNAVAILABLE':
+      return 'Trust bundle signing service is unavailable; refusing unsigned trust distribution.';
+    default:
+      return 'Signing provider is temporarily unavailable; refusing unsigned operation and local fallback.';
+  }
+}
 
 /**
  * Global Fastify Error Handler
@@ -27,23 +61,31 @@ export function errorHandler(
 
   // ── Operational & Domain AppError ──────────────────────────────────
   if (error instanceof AppError) {
+    const protectedSigning5xx = error.statusCode >= 500 && isProtectedSigningError(error.code);
+    const safeMessage = protectedSigning5xx
+      ? getSafePublicSigningMessage(error.code)
+      : (scrubSecretString(error.message) ?? 'Request failed.');
+    const safeDetails = protectedSigning5xx
+      ? undefined
+      : (redactSensitiveValue(error.details) as typeof error.details);
+
     request.log.warn(
       { err: error, requestId, code: error.code, statusCode: error.statusCode },
-      `[${error.code}] ${error.message}`,
+      `[${error.code}] ${safeMessage}`,
     );
     void reply.status(error.statusCode).send({
       success: false,
       error: {
         code: error.code,
-        message: error.message,
-        ...(error.details ? { details: error.details } : {}),
+        message: safeMessage,
+        ...(safeDetails ? { details: safeDetails } : {}),
       },
       type: `${baseUrl}/${error.code.toLowerCase().replace(/_/g, '-')}`,
       title: error.name,
       status: error.statusCode,
-      detail: error.message,
+      detail: safeMessage,
       instance: safeInstance,
-      errors: error.details,
+      ...(safeDetails !== undefined ? { errors: safeDetails } : {}),
       requestId,
     });
     return;
@@ -78,16 +120,17 @@ export function errorHandler(
   const fastifyError = error as FastifyError;
   if (fastifyError.statusCode && fastifyError.statusCode < 500) {
     const code = fastifyError.code ?? 'REQUEST_ERROR';
+    const safeFastifyMessage = scrubSecretString(error.message) ?? 'Request error.';
     void reply.status(fastifyError.statusCode).send({
       success: false,
       error: {
         code,
-        message: error.message,
+        message: safeFastifyMessage,
       },
       type: `${baseUrl}/request-error`,
       title: 'Request Error',
       status: fastifyError.statusCode,
-      detail: error.message,
+      detail: safeFastifyMessage,
       instance: safeInstance,
       requestId,
     });
@@ -226,24 +269,26 @@ export function errorHandler(
 
   // ── Unexpected errors (500) ──────────────────────────────────────
   const hideInternalDetails = env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
-  request.log.error({ err: error, requestId, stack: error.stack }, 'Unhandled error');
+  const safeInternalMessage = scrubSecretString(error.message) ?? 'An unexpected error occurred.';
+  const safeStack = scrubSecretString(error.stack);
+  request.log.error({ err: error, requestId }, 'Unhandled error');
   void reply.status(500).send({
     success: false,
     error: {
       code: 'INTERNAL_SERVER_ERROR',
       message: hideInternalDetails
         ? 'An unexpected error occurred. Our team has been notified.'
-        : error.message,
+        : safeInternalMessage,
     },
     type: `${baseUrl}/internal-server-error`,
     title: 'Internal Server Error',
     status: 500,
     detail: hideInternalDetails
       ? 'An unexpected error occurred. Our team has been notified.'
-      : error.message,
-    instance: request.url,
+      : safeInternalMessage,
+    instance: safeInstance,
     requestId,
-    ...(!hideInternalDetails && { stack: error.stack }),
+    ...(!hideInternalDetails && safeStack ? { stack: safeStack } : {}),
   });
 }
 
