@@ -62,9 +62,12 @@ function createQueue<T = unknown>(name: string): Queue<T> {
     const now = Date.now();
     if (now - lastLoggedAt >= 15_000) {
       lastLoggedAt = now;
-      process.stderr.write(
-        `[bullmq:${name}] Redis connection error: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
+      const errName = err instanceof Error ? err.name : 'Error';
+      const errCode =
+        err && typeof err === 'object' && typeof (err as NodeJS.ErrnoException).code === 'string'
+          ? (err as NodeJS.ErrnoException).code
+          : 'QUEUE_REDIS_ERROR';
+      process.stderr.write(`[bullmq:${name}] Redis connection error: ${errName} (${errCode})\n`);
     }
   });
   return queue;
@@ -137,9 +140,49 @@ export async function closeAllQueues(): Promise<QueueShutdownReport> {
   }
 
   activeClosePromise = (async (): Promise<QueueShutdownReport> => {
+    const QUEUE_CLOSE_TIMEOUT_MS = 2_000;
     const results = await Promise.allSettled(
       MANAGED_QUEUES.map(async (queue) => {
-        await queue.close();
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let timedOut = false;
+        try {
+          await Promise.race([
+            queue.close(),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`Queue '${queue.name}' close timed out during Redis outage`));
+              }, QUEUE_CLOSE_TIMEOUT_MS);
+              timer.unref();
+            }),
+          ]);
+        } catch (err) {
+          if (timedOut) {
+            // Bounded fallback when Redis dropped after initial connection (prevents hanging on quit())
+            let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+            try {
+              await Promise.race([
+                queue.disconnect(),
+                new Promise<void>((resolve) => {
+                  disconnectTimer = setTimeout(resolve, 1_000);
+                  disconnectTimer.unref();
+                }),
+              ]);
+            } catch {
+              // Best-effort force disconnect during Redis outage
+            } finally {
+              if (disconnectTimer !== null) {
+                clearTimeout(disconnectTimer);
+              }
+            }
+            return queue.name;
+          }
+          throw err;
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
         return queue.name;
       }),
     );

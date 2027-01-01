@@ -90,17 +90,22 @@ export async function createApp(): Promise<FastifyInstance> {
   // Register global error handler BEFORE plugins & routes so all encapsulated scopes inherit it
   app.setErrorHandler(errorHandler);
 
-  // 1. Register DI container first
+  // 1. Register DI container first; clean up registered resources if later plugin/route bootstrap fails (T0M.32.2)
   await registerContainer(app);
 
-  // Global tracing / correlation ID hook
-  app.addHook('onRequest', correlationMiddleware);
+  try {
+    // Global tracing / correlation ID hook
+    app.addHook('onRequest', correlationMiddleware);
 
-  // 2. Register all Fastify plugins
-  await registerPlugins(app);
+    // 2. Register all Fastify plugins
+    await registerPlugins(app);
 
-  // 3. Register all routes
-  await registerRoutes(app);
+    // 3. Register all routes
+    await registerRoutes(app);
+  } catch (err) {
+    await app.close().catch(() => undefined);
+    throw err;
+  }
 
   // 4. Graceful shutdown hooks
   app.addHook('onClose', async () => {
