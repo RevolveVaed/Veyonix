@@ -169,7 +169,17 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
       redisUrl,
       redisOptions: redisConfig,
       onSubscriberError: (err) => {
-        app.log.error({ err }, 'Signing revocation Redis Pub/Sub subscriber error');
+        const safeCode =
+          typeof (err as NodeJS.ErrnoException).code === 'string'
+            ? (err as NodeJS.ErrnoException).code
+            : 'REDIS_SUBSCRIBER_ERROR';
+        app.log.error(
+          { errorName: err.name, errorCode: safeCode },
+          'Signing revocation Redis Pub/Sub subscriber error',
+        );
+      },
+      onLifecycleTransition: (transition) => {
+        prometheusSigningMetrics.subscriberTransition?.(transition);
       },
     }),
     maxStalenessMs: env.SIGNING_REVOCATION_MAX_STALENESS_MS,

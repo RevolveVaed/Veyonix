@@ -82,7 +82,7 @@ Readiness is `DISABLED` (signing unconfigured → not mandatory), `INITIALIZING`
 
 - **Persisted audit:** existing in-transaction `TRUST_KEY_REVOKED / TRUST_KEY_ROTATED / TRUST_BUNDLE_PUBLISHED` records are unchanged (atomic with the state change). They do not claim propagation success.
 - **Lifecycle events** (provider init/degradation, propagation outcome, reconciliation outcome, failure classification) are emitted through a `SigningAuditEmitter` as fixed-schema, redacted structured records (stable `event` codes, org id only where applicable, correlation id, bounded error code) via the existing Pino pipeline. Persisting them to `audit_logs` requires the enum extension in §8 and is **PENDING**.
-- **Metrics** (existing `prom-client` registry, existing ops-authenticated `/metrics`): `veyonix_signing_operations_total{role,provider,outcome}`, `veyonix_signing_duration_seconds{role,provider}`, `veyonix_signing_provider_up{role,provider}`, `veyonix_signing_revocation_events_total{outcome}`, `veyonix_signing_reconciliation_total{trigger,outcome}`, `veyonix_signing_revocation_sync_staleness_seconds`. Labels are closed enumerations; error strings are mapped to a fixed code whitelist (`other` fallback). Never labelled: org/device/user/correlation ids, fingerprints, vendor strings, key refs.
+- **Metrics** (existing `prom-client` registry, existing ops-authenticated `/metrics`): `veyonix_signing_operations_total{role,provider,outcome,error_code}`, `veyonix_signing_duration_seconds{role,provider}`, `veyonix_signing_provider_up{role,provider}`, `veyonix_signing_revocation_events_total{outcome}`, `veyonix_signing_reconciliation_total{trigger,outcome}`, `veyonix_signing_revocation_subscriber_transitions_total{transition}`, `veyonix_signing_revocation_sync_staleness_seconds`. Labels are closed enumerations; error strings are mapped to a fixed code whitelist (`other` fallback). Never labelled: org/device/user/correlation ids, fingerprints, vendor strings, key refs, or Redis URLs/credentials.
 
 ## 8. Stop-and-propose: persisted lifecycle audit actions (NOT implemented)
 
@@ -103,3 +103,64 @@ plus the matching Prisma enum lines. Risks: enum values cannot be used in the tr
 2. **Re-revoking an already revoked key** now returns `409 TRUST_KEY_ALREADY_REVOKED` (preserves original `revokedAt`/reason). API-visible change.
 3. **`publishBundle` can no longer reactivate a `REVOKED` key** (`409 REVOKED_KEY_REUSE_PROHIBITED`). API-visible hardening.
 4. `GLOBAL`-scope trust bundles have no organization and are not covered by the per-org registry (no live path produces them).
+
+## 10. T0M.32.1 — Supervised Redis Subscriber Startup Recovery & Reconnection
+
+### 10.1 Original startup recovery failure mode (verified in `ioredis@5.11.1`)
+
+In the initial T0M.32 implementation of `createRedisRevocationPubSub()`, the dedicated subscriber used `lazyConnect: true` and inherited `redisConfig`'s `retryStrategy` and default `autoResubscribe: true`, then executed `await sub.connect(); await sub.subscribe(channel); hadConnectedOnce = true;`. Inspection of pinned `ioredis@5.11.1` (`built/Redis.js` and `built/redis/event_handler.js`) confirmed four failure modes:
+
+1. **Startup outage wedge (primary defect):** When Redis refused connections at startup (`ECONNREFUSED`/`ETIMEDOUT`), `sub.connect()` rejected on the first `close` event before `sub.subscribe(channel)` or `hadConnectedOnce = true` executed. `SigningRevocationCoordinator.start()` caught the rejection and left `subscriberConnected = false`. When `ioredis` later connected and emitted `ready`, `readyListener` saw `hadConnectedOnce === false`, flipped `hadConnectedOnce = true`, and **returned without calling `sub.subscribe(channel)` or `handlers.onReconnect()`** — wedging the replica permanently in `DEGRADED` (`/health/ready = 503`) with zero Pub/Sub subscription until process restart.
+2. **Terminal `end` status wedge:** Connector errors (`Redis.js:137-142`) or non-numeric `retryStrategy` results transition `ioredis` to terminal `status === 'end'`, after which `ioredis` never schedules another reconnect.
+3. **Post-connect `SUBSCRIBE` failure wedge:** If TCP `connect()` succeeded (`status === 'ready'`) and `SUBSCRIBE <channel>` failed (timeout, transient ACL reload), the client remained `'ready'` without a subscription and never reconnected or retried.
+4. **False readiness & duplicate resubscribe:** `isSubscriberReady()` checked `subscriber.status === 'ready'` (TCP/INFO readiness) rather than active channel subscription completion, and `ioredis` `autoResubscribe: true` could race with manual `readyListener` `subscribe()` calls.
+
+### 10.2 Selected retry ownership model
+
+**Application-managed supervised client recreation** is the single authoritative retry owner:
+
+- Every dedicated subscriber client created by `createRedisRevocationPubSub()` explicitly overrides:
+  - `lazyConnect: true`
+  - `retryStrategy: () => null` (disables competing `ioredis` internal reconnect timers)
+  - `reconnectOnError: () => false` (disables `ioredis` error-triggered reconnects)
+  - `autoResubscribe: false` (disables unawaited implicit resubscribe in `readyHandler`)
+  - `enableOfflineQueue: false` (prevents hung offline commands during disconnect)
+  - `maxRetriesPerRequest: 1`
+- Each attempt creates at most one fresh client bound to a monotonic `activeGeneration` token, runs `connect()` and explicit `SUBSCRIBE <channel>` inside a single-flight lock (`attemptInFlight`) with a bounded attempt timeout (`attemptTimeoutMs`), and uses bounded exponential backoff with 25% jitter (`DEFAULT_SUBSCRIBER_RETRY_BASE_MS = 250`, `DEFAULT_SUBSCRIBER_RETRY_MAX_MS = 15000`).
+- Duplicate `ready`, `close`, or `end` events from active or torn-down clients cannot trigger duplicate subscriptions, duplicate disconnect notifications, or overlapping retry timers.
+- Shared `publisher` is owned by `container.ts` and is never closed by the subscriber adapter.
+
+### 10.3 Subscriber lifecycle state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> CONNECTING: "start() -> subscribe()"
+    CONNECTING --> SUBSCRIBING: "connect() ready (same generation)"
+    CONNECTING --> RETRY_SCHEDULED: "connect error or timeout (teardown client)"
+    SUBSCRIBING --> SUBSCRIBED: "SUBSCRIBE channel OK & status ready"
+    SUBSCRIBING --> RETRY_SCHEDULED: "SUBSCRIBE error/timeout/close (teardown client)"
+    SUBSCRIBED --> RETRY_SCHEDULED: "socket close/end (teardown, onDisconnect once)"
+    RETRY_SCHEDULED --> CONNECTING: "bounded exp-backoff + jitter timer fires"
+    IDLE --> CLOSED: "close()"
+    CONNECTING --> CLOSED: "close() cancels attempt & disconnects"
+    SUBSCRIBING --> CLOSED: "close() cancels attempt & disconnects"
+    SUBSCRIBED --> CLOSED: "close() bounded unsubscribe + quit + disconnect"
+    RETRY_SCHEDULED --> CLOSED: "close() clears timer (shutdown_cancelled)"
+    CLOSED --> [*]
+```
+
+### 10.4 Recovery, readiness & shutdown semantics
+
+- **Initial startup outage recovery:** Attempt 1 fails within bounded `attemptTimeoutMs`, tears down the failed client, schedules a background backoff timer (`RETRY_SCHEDULED`), and rejects initial `subscribe()`. `SigningRevocationCoordinator.start()` catches cleanly, keeps the API alive (`/health/live = 200`), sets `status = 'DEGRADED'` (`/health/ready = 503`), bumps `freshnessEpoch`, and continues serving PostgreSQL-backed G2 bounded-staleness signing. When Redis becomes reachable, a background retry creates a fresh client, completes `connect()` and `SUBSCRIBE <channel>`, transitions to `SUBSCRIBED`, resets backoff to `0`, and invokes `onReconnect()`.
+- **Established connection loss recovery:** `close`/`end` on the active generation tears down the client, emits `disconnected` once, invokes `onDisconnect()` once (setting `subscriberConnected = false`, bumping `freshnessEpoch`, clearing `freshnessCache`, and degrading `/health/ready` to `503`), and schedules bounded backoff retries. Subsequent recovery completes `connect()` + `SUBSCRIBE <channel>` before calling `onReconnect()`, bumping `freshnessEpoch` again and restoring `/health/ready` to `200` (assuming `unresolvedFailureOrgs.size === 0`).
+- **Readiness reflects actual subscription:** `isSubscriberReady()` returns `true` **only** when `!closed && state === 'SUBSCRIBED' && activeClient !== null && activeClient.status === 'ready'`. Additionally, `SigningRevocationCoordinator.handleSubscriberReconnect()` verifies `this.pubSub.isSubscriberReady()` before marking `subscriberConnected = true` and deduplicates repeated recovery callbacks.
+- **Shutdown & retry cancellation:** `close()` transitions terminally to `CLOSED`, increments `activeGeneration`, clears pending retry and attempt timers, aborts any in-flight connect/subscribe immediately, emits `shutdown_cancelled` when recovery or an attempt was active, detaches all listeners, performs a bounded `unsubscribe + quit` only when `status === 'ready'`, disconnects the dedicated subscriber without touching the shared publisher, and drains in-flight event tasks within `SHUTDOWN_DRAIN_TIMEOUT_MS`.
+
+### 10.5 Verification evidence & remaining limitations
+
+- **Unit suite (`T0M321RedisSubscriberSupervisor.test.ts`):** Verifies backoff/jitter bounds & overflow safety, single-owner `ioredis` options, duplicate `ready`/`close`/`end` handling, `SUBSCRIBE` failure teardown & recovery, terminal `end` state recreation, concurrent `subscribe()` idempotency, spurious `onReconnect()` rejection, credential/URL redaction, bounded `veyonix_signing_revocation_subscriber_transitions_total` labels, and shutdown during both pending retries and hung connects.
+- **Real Redis verification:**
+  - Verified locally against a live `/usr/bin/redis-server` v8.0.6 process (startup while stopped → bounded 6 ms startup `DEGRADED` → `redis-server` started → automatic recovery without restart, verified via `PUBSUB NUMSUB = 1`, epoch bump, and real revocation latch → `redis-server` killed with `SIGTERM` → `DEGRADED` → `redis-server` restarted → automatic re-subscribe & second revocation delivery).
+  - Verified in hosted CI (`SigningRevocationRedisRecovery.e2e.test.ts`) across both `PostgreSQL 17 + Redis 7` and `PostgreSQL 18 + Redis 8` using real `ioredis@5.11.1`, real PostgreSQL RLS (`withOrgContextForOrg`), real Redis 7/8 via a controllable TCP proxy, and live Fastify `/health/live` + `/health/ready` routes.
+- **Known limitations (unchanged):** We do **not** claim zero-downtime or instantaneous global revocation propagation. While Redis is unavailable or reconnecting, G2 bounded-staleness PostgreSQL verification (`SIGNING_REVOCATION_MAX_STALENESS_MS`, default 15 000 ms) remains the active consistency ceiling, and PostgreSQL unavailability beyond staleness continues to fail closed (`503 SIGNING_REVOCATION_STATE_UNVERIFIED`). Release classification remains `NOT FOR PRODUCTION DEPLOYMENT` (`RG-09/11/13 = PENDING`, `RG-18 = BLOCKED`).
