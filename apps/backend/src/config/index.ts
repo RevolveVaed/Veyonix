@@ -210,6 +210,12 @@ export const envSchema = z
     POLICY_SIGNING_REVOKED_KEY_IDS: z.string().optional(),
     POLICY_SIGNING_REQUIRED: envBoolean(false),
     SIGNING_PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
+    SIGNING_REVOCATION_MAX_STALENESS_MS: z.coerce
+      .number()
+      .int()
+      .min(1000)
+      .max(300000)
+      .default(15000),
 
     // Trust Anchor Signing (VEYONIX-T0M.9 / T0M.30 / T0M.31 — strictly separate root trust domain for VEYONIX-TRUST-BUNDLE-V1)
     TRUST_ANCHOR_PROVIDER: z.enum(['LOCAL_DEV_ENV', 'OFFLINE_CEREMONY', 'PKCS11_HSM']).optional(),

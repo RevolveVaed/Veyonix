@@ -34,6 +34,16 @@ import {
   type SigningProviderKind,
   type SigningRequestOptions,
 } from './SigningProvider';
+import {
+  SigningRevocationRejectedError,
+  type SigningRevocationCoordinator,
+} from '../revocation/SigningRevocationCoordinator';
+import { NOOP_SIGNING_AUDIT, type SigningAuditEmitter } from '../revocation/SigningAuditEmitter';
+import {
+  NOOP_SIGNING_METRICS,
+  type SigningMetricOutcome,
+  type SigningMetricsRecorder,
+} from '@modules/metrics/signing-metrics';
 
 export class TrustBundleSigningUnavailableError extends AppError {
   constructor(
@@ -69,6 +79,9 @@ export interface TrustBundleSigningServiceProviderOptions {
   provider: Ed25519SigningProvider;
   configured?: boolean;
   readinessMandatory?: boolean;
+  revocationCoordinator?: SigningRevocationCoordinator;
+  metrics?: SigningMetricsRecorder;
+  auditEmitter?: SigningAuditEmitter;
 }
 
 export interface TrustAnchorPublicMetadata {
@@ -89,7 +102,29 @@ const PASSTHROUGH_SIGNING_CODES = new Set<string>([
   'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
   'SIGNING_PROVIDER_KEY_MISMATCH',
   'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+  'SIGNING_REVOCATION_STATE_UNVERIFIED',
 ]);
+
+function classifyTrustSigningErrorOutcome(code: string): SigningMetricOutcome {
+  switch (code) {
+    case 'SIGNING_PROVIDER_TIMEOUT':
+      return 'timeout';
+    case 'SIGNING_PROVIDER_CANCELLED':
+      return 'cancelled';
+    case 'SIGNING_PROVIDER_KEY_REVOKED':
+      return 'revoked';
+    case 'SIGNING_REVOCATION_STATE_UNVERIFIED':
+      return 'unverified';
+    case 'SIGNING_PROVIDER_UNAVAILABLE':
+    case 'SIGNING_PROVIDER_UNINITIALIZED':
+    case 'SIGNING_PROVIDER_CLOSED':
+    case 'OFFLINE_SIGNING_REQUIRED':
+    case 'TRUST_BUNDLE_SIGNING_UNAVAILABLE':
+      return 'unavailable';
+    default:
+      return 'error';
+  }
+}
 
 function isProviderOptions(
   input: TrustBundleSigningServiceConfig | TrustBundleSigningServiceProviderOptions,
@@ -102,6 +137,10 @@ export class TrustBundleSigningService {
   private readonly offlineMode: boolean;
   private readonly configured: boolean;
   private readonly readinessMandatory: boolean;
+  private readonly revocationCoordinator?: SigningRevocationCoordinator;
+  private readonly metrics: SigningMetricsRecorder;
+  private readonly audit: SigningAuditEmitter;
+  private lastHealthUp: boolean | null = null;
   private closed = false;
   private readonly initUnavailableReason: string | null = null;
 
@@ -119,8 +158,14 @@ export class TrustBundleSigningService {
       this.offlineMode = configOrOptions.provider.kind === 'OFFLINE_CEREMONY';
       this.configured = configOrOptions.configured ?? true;
       this.readinessMandatory = configOrOptions.readinessMandatory ?? this.configured;
+      this.revocationCoordinator = configOrOptions.revocationCoordinator;
+      this.metrics = configOrOptions.metrics ?? NOOP_SIGNING_METRICS;
+      this.audit = configOrOptions.auditEmitter ?? NOOP_SIGNING_AUDIT;
       return;
     }
+
+    this.metrics = NOOP_SIGNING_METRICS;
+    this.audit = NOOP_SIGNING_AUDIT;
 
     const config = configOrOptions;
     const keyId = config.keyId?.trim();
@@ -287,8 +332,9 @@ export class TrustBundleSigningService {
   public async getProviderHealth(
     options?: SigningHealthCheckOptions,
   ): Promise<SigningProviderHealth> {
+    let health: SigningProviderHealth;
     if (this.offlineMode && this.provider instanceof UnconfiguredEd25519Provider) {
-      return {
+      health = {
         providerKind: 'OFFLINE_CEREMONY',
         role: 'TRUST_ANCHOR',
         algorithm: 'Ed25519',
@@ -303,8 +349,23 @@ export class TrustBundleSigningService {
         detail: this.initUnavailableReason ?? 'Offline trust anchor public metadata unavailable.',
         checkedAt: new Date().toISOString(),
       };
+    } else {
+      health = await this.provider.healthCheck(options);
     }
-    return this.provider.healthCheck(options);
+    const up = health.status === 'HEALTHY' || health.status === 'OFFLINE_ONLY';
+    this.metrics.providerUp('TRUST_ANCHOR', health.providerKind, up);
+    if (this.lastHealthUp !== null && this.lastHealthUp !== up) {
+      this.audit.emit({
+        event: up ? 'SIGNING_PROVIDER_RECOVERED' : 'SIGNING_PROVIDER_DEGRADED',
+        severity: up ? 'INFO' : 'WARNING',
+        role: 'TRUST_ANCHOR',
+        provider: health.providerKind,
+        keyId: health.keyId ?? undefined,
+        outcome: health.status,
+      });
+    }
+    this.lastHealthUp = up;
+    return health;
   }
 
   public async signBundle(
@@ -315,19 +376,54 @@ export class TrustBundleSigningService {
     payloadSha256: string;
     issuerKeyId: string;
   }> {
+    const startNs = process.hrtime.bigint();
+    const elapsedSeconds = () => Number(process.hrtime.bigint() - startNs) / 1e9;
+    const providerKind = this.getProviderKind();
+    const orgId = payload.scope === 'ORGANIZATION' ? payload.organizationId : undefined;
+    const recordFailure = (
+      outcome: SigningMetricOutcome,
+      errorCode: string,
+      keyId?: string,
+    ): void => {
+      this.metrics.operation({
+        role: 'TRUST_ANCHOR',
+        provider: providerKind,
+        outcome,
+        errorCode,
+        seconds: elapsedSeconds(),
+      });
+      this.audit.emit({
+        event: 'SIGNING_OPERATION_FAILED',
+        severity:
+          outcome === 'revoked' || errorCode === 'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED'
+            ? 'CRITICAL'
+            : 'WARNING',
+        role: 'TRUST_ANCHOR',
+        provider: providerKind,
+        organizationId: orgId,
+        keyId,
+        outcome,
+        errorCode,
+        correlationId: options?.correlationId,
+      });
+    };
+
     if (options?.signal?.aborted) {
+      recordFailure('cancelled', 'SIGNING_PROVIDER_CANCELLED');
       throw new SigningProviderUnavailableError(
         'Trust bundle signing request cancelled by caller.',
         'SIGNING_PROVIDER_CANCELLED',
       );
     }
     if (this.closed) {
+      recordFailure('unavailable', 'SIGNING_PROVIDER_CLOSED');
       throw new SigningProviderUnavailableError(
         'Trust bundle signing service has been closed; refusing unsigned distribution.',
         'SIGNING_PROVIDER_CLOSED',
       );
     }
     if (this.offlineMode) {
+      recordFailure('unavailable', 'OFFLINE_SIGNING_REQUIRED');
       throw new TrustBundleSigningUnavailableError(
         'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.',
         'OFFLINE_SIGNING_REQUIRED',
@@ -338,9 +434,37 @@ export class TrustBundleSigningService {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const candidateKeyId = this.provider.getKeyId();
       if (!candidateKeyId || !this.provider.isAvailable()) {
+        recordFailure('unavailable', 'TRUST_BUNDLE_SIGNING_UNAVAILABLE');
         throw new TrustBundleSigningUnavailableError(
           'Trust bundle signing service is unavailable; refusing unsigned distribution.',
         );
+      }
+
+      if (orgId && this.revocationCoordinator) {
+        try {
+          await this.revocationCoordinator.assertNotRevoked({
+            organizationId: orgId,
+            role: 'TRUST_ANCHOR',
+            keyId: candidateKeyId,
+            correlationId: options?.correlationId,
+          });
+        } catch (err) {
+          if (err instanceof SigningRevocationRejectedError) {
+            recordFailure('revoked', 'SIGNING_PROVIDER_KEY_REVOKED', candidateKeyId);
+            throw new TrustBundleSigningUnavailableError(
+              'Trust anchor signing key has been revoked for this organization; refusing distribution.',
+            );
+          }
+          if (err instanceof SigningProviderUnavailableError) {
+            recordFailure(classifyTrustSigningErrorOutcome(err.code), err.code, candidateKeyId);
+            throw err;
+          }
+          recordFailure('unverified', 'SIGNING_REVOCATION_STATE_UNVERIFIED', candidateKeyId);
+          throw new SigningProviderUnavailableError(
+            'Unable to verify authoritative trust-anchor revocation state.',
+            'SIGNING_REVOCATION_STATE_UNVERIFIED',
+          );
+        }
       }
 
       const prepared = prepareTrustBundleForSigning({
@@ -353,9 +477,11 @@ export class TrustBundleSigningService {
         sigResult = await this.provider.signRawMessage(prepared.signingMessage, options);
       } catch (err) {
         if (err instanceof SigningProviderPayloadLimitError) {
+          recordFailure('error', err.code, candidateKeyId);
           throw err;
         }
         if (err instanceof SigningProviderUnavailableError) {
+          recordFailure(classifyTrustSigningErrorOutcome(err.code), err.code, candidateKeyId);
           if (err.code === 'OFFLINE_SIGNING_REQUIRED') {
             throw new TrustBundleSigningUnavailableError(err.message, 'OFFLINE_SIGNING_REQUIRED');
           }
@@ -366,16 +492,33 @@ export class TrustBundleSigningService {
             'Trust bundle signing service is unavailable; refusing unsigned distribution.',
           );
         }
+        recordFailure('unavailable', 'TRUST_BUNDLE_SIGNING_UNAVAILABLE', candidateKeyId);
         throw new TrustBundleSigningUnavailableError(
           'Trust bundle signing service is unavailable; refusing unsigned distribution.',
         );
       }
 
       if (sigResult.keyId === prepared.issuerKeyId) {
+        if (
+          orgId &&
+          this.revocationCoordinator?.isRevokedInMemory(orgId, 'TRUST_ANCHOR', sigResult.keyId)
+        ) {
+          recordFailure('revoked', 'SIGNING_PROVIDER_KEY_REVOKED', sigResult.keyId);
+          throw new TrustBundleSigningUnavailableError(
+            'Trust anchor signing key was revoked while signing was in flight; bundle withheld.',
+          );
+        }
+
         const envelope = assembleSignedTrustBundleEnvelope({
           issuerKeyId: sigResult.keyId,
           canonicalPayload: prepared.canonicalPayload,
           signatureHex: sigResult.signatureHex,
+        });
+        this.metrics.operation({
+          role: 'TRUST_ANCHOR',
+          provider: providerKind,
+          outcome: 'success',
+          seconds: elapsedSeconds(),
         });
         return {
           envelope,
@@ -385,6 +528,7 @@ export class TrustBundleSigningService {
       }
     }
 
+    recordFailure('error', 'SIGNING_PROVIDER_KEY_MISMATCH');
     throw new SigningProviderUnavailableError(
       'Active trust anchor key rotated concurrently during signing; refusing inconsistent trust bundle.',
       'SIGNING_PROVIDER_KEY_MISMATCH',
@@ -394,6 +538,7 @@ export class TrustBundleSigningService {
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.metrics.providerUp('TRUST_ANCHOR', this.getProviderKind(), false);
     await this.provider.close();
   }
 

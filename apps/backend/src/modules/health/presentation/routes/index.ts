@@ -9,8 +9,21 @@ import type {
   SigningProviderKind,
   SigningProviderStatus,
 } from '@modules/policies/infrastructure/crypto/SigningProvider';
+import type {
+  RevocationSyncStatus,
+  SigningRevocationCoordinator,
+} from '@modules/policies/infrastructure/revocation/SigningRevocationCoordinator';
 
 const SIGNING_HEALTH_PROBE_TIMEOUT_MS = 2000;
+
+interface RedactedRevocationSyncSummary {
+  status: RevocationSyncStatus;
+  mandatory: boolean;
+  subscriberReady: boolean;
+  unresolvedFailureCount: number;
+  stalenessSeconds: number;
+  maxStalenessMs: number;
+}
 
 interface RedactedSigningProbeSummary {
   providerKind: SigningProviderKind;
@@ -68,9 +81,19 @@ async function probeSigningProviders(request: FastifyRequest): Promise<{
     started: boolean;
     summary: RedactedSigningProbeSummary;
   } | null;
+  revocationSync: {
+    check: 'ok' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedRevocationSyncSummary;
+  } | null;
 }> {
   const policySvc = resolveOptional<PolicySigningService>(request, 'policySigningService');
   const trustSvc = resolveOptional<TrustBundleSigningService>(request, 'trustBundleSigningService');
+  const revCoordinator = resolveOptional<SigningRevocationCoordinator>(
+    request,
+    'signingRevocationCoordinator',
+  );
 
   let policySigning: {
     check: 'ok' | 'unconfigured' | 'error';
@@ -170,7 +193,38 @@ async function probeSigningProviders(request: FastifyRequest): Promise<{
     }
   }
 
-  return { policySigning, trustAnchor };
+  let revocationSync: {
+    check: 'ok' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedRevocationSyncSummary;
+  } | null = null;
+
+  if (revCoordinator) {
+    const snap = revCoordinator.getHealthSnapshot();
+    const summary: RedactedRevocationSyncSummary = {
+      status: snap.status,
+      mandatory: snap.mandatory,
+      subscriberReady: snap.subscriberReady,
+      unresolvedFailureCount: snap.unresolvedFailureCount,
+      stalenessSeconds: snap.stalenessSeconds,
+      maxStalenessMs: snap.maxStalenessMs,
+    };
+    if (snap.status === 'HEALTHY') {
+      revocationSync = { check: 'ok', ready: true, started: true, summary };
+    } else if (snap.status === 'DISABLED' || !snap.mandatory) {
+      revocationSync = { check: 'unconfigured', ready: true, started: true, summary };
+    } else {
+      revocationSync = {
+        check: 'error',
+        ready: false,
+        started: snap.status !== 'INITIALIZING',
+        summary,
+      };
+    }
+  }
+
+  return { policySigning, trustAnchor, revocationSync };
 }
 
 /**
@@ -252,9 +306,10 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
-      // Check configured/mandatory Ed25519 signing providers (T0M.31 — redacted metadata only)
+      // Check configured/mandatory Ed25519 signing providers & multi-replica revocation sync (T0M.31 / T0M.32 — redacted metadata only)
       const signingProbes = await probeSigningProviders(request);
-      const signing: Record<string, RedactedSigningProbeSummary> = {};
+      const signing: Record<string, RedactedSigningProbeSummary | RedactedRevocationSyncSummary> =
+        {};
       if (signingProbes.policySigning) {
         checks['policySigning'] = signingProbes.policySigning.check;
         signing['policySigning'] = signingProbes.policySigning.summary;
@@ -266,6 +321,13 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         checks['trustAnchor'] = signingProbes.trustAnchor.check;
         signing['trustAnchor'] = signingProbes.trustAnchor.summary;
         if (!signingProbes.trustAnchor.ready) {
+          isReady = false;
+        }
+      }
+      if (signingProbes.revocationSync) {
+        checks['signingRevocationSync'] = signingProbes.revocationSync.check;
+        signing['revocationSync'] = signingProbes.revocationSync.summary;
+        if (!signingProbes.revocationSync.ready) {
           isReady = false;
         }
       }
@@ -316,7 +378,8 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         const signingProbes = await probeSigningProviders(request);
         if (
           (signingProbes.policySigning && !signingProbes.policySigning.started) ||
-          (signingProbes.trustAnchor && !signingProbes.trustAnchor.started)
+          (signingProbes.trustAnchor && !signingProbes.trustAnchor.started) ||
+          (signingProbes.revocationSync && !signingProbes.revocationSync.started)
         ) {
           await reply.status(503).send({ status: 'starting', timestamp: new Date().toISOString() });
           return;
@@ -348,8 +411,10 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
           latencyMs?: number;
           providerKind?: SigningProviderKind;
           hardwareBacked?: boolean;
-          providerStatus?: SigningProviderStatus;
+          providerStatus?: SigningProviderStatus | RevocationSyncStatus;
           keyId?: string | null;
+          stalenessSeconds?: number;
+          unresolvedFailureCount?: number;
         }
       > = {};
 
@@ -402,6 +467,17 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
           keyId: signingProbes.trustAnchor.summary.keyId,
         };
         if (!signingProbes.trustAnchor.ready) {
+          isHealthy = false;
+        }
+      }
+      if (signingProbes.revocationSync) {
+        dependencies['signingRevocationSync'] = {
+          status: signingProbes.revocationSync.check,
+          providerStatus: signingProbes.revocationSync.summary.status,
+          stalenessSeconds: signingProbes.revocationSync.summary.stalenessSeconds,
+          unresolvedFailureCount: signingProbes.revocationSync.summary.unresolvedFailureCount,
+        };
+        if (!signingProbes.revocationSync.ready) {
           isHealthy = false;
         }
       }

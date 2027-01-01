@@ -34,6 +34,16 @@ import {
   type SigningProviderKind,
   type SigningRequestOptions,
 } from './SigningProvider';
+import {
+  SigningRevocationRejectedError,
+  type SigningRevocationCoordinator,
+} from '../revocation/SigningRevocationCoordinator';
+import { NOOP_SIGNING_AUDIT, type SigningAuditEmitter } from '../revocation/SigningAuditEmitter';
+import {
+  NOOP_SIGNING_METRICS,
+  type SigningMetricOutcome,
+  type SigningMetricsRecorder,
+} from '@modules/metrics/signing-metrics';
 
 export class PolicySigningUnavailableError extends AppError {
   constructor(message = 'Policy signing service is unavailable; refusing unsigned delivery.') {
@@ -63,6 +73,9 @@ export interface PolicySigningServiceProviderOptions {
   provider: Ed25519SigningProvider;
   configured?: boolean;
   readinessMandatory?: boolean;
+  revocationCoordinator?: SigningRevocationCoordinator;
+  metrics?: SigningMetricsRecorder;
+  auditEmitter?: SigningAuditEmitter;
 }
 
 export interface PolicySigningPublicMetadata {
@@ -107,7 +120,28 @@ const PASSTHROUGH_SIGNING_CODES = new Set<string>([
   'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED',
   'SIGNING_PROVIDER_KEY_MISMATCH',
   'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+  'SIGNING_REVOCATION_STATE_UNVERIFIED',
 ]);
+
+function classifySigningErrorOutcome(code: string): SigningMetricOutcome {
+  switch (code) {
+    case 'SIGNING_PROVIDER_TIMEOUT':
+      return 'timeout';
+    case 'SIGNING_PROVIDER_CANCELLED':
+      return 'cancelled';
+    case 'SIGNING_PROVIDER_KEY_REVOKED':
+      return 'revoked';
+    case 'SIGNING_REVOCATION_STATE_UNVERIFIED':
+      return 'unverified';
+    case 'SIGNING_PROVIDER_UNAVAILABLE':
+    case 'SIGNING_PROVIDER_UNINITIALIZED':
+    case 'SIGNING_PROVIDER_CLOSED':
+    case 'POLICY_SIGNING_UNAVAILABLE':
+      return 'unavailable';
+    default:
+      return 'error';
+  }
+}
 
 function isProviderOptions(
   input: PolicySigningServiceConfig | PolicySigningServiceProviderOptions,
@@ -119,6 +153,10 @@ export class PolicySigningService {
   private readonly provider: Ed25519SigningProvider;
   private readonly configured: boolean;
   private readonly readinessMandatory: boolean;
+  private readonly revocationCoordinator?: SigningRevocationCoordinator;
+  private readonly metrics: SigningMetricsRecorder;
+  private readonly audit: SigningAuditEmitter;
+  private lastHealthUp: boolean | null = null;
   private closed = false;
 
   constructor(
@@ -133,6 +171,9 @@ export class PolicySigningService {
       this.provider = configOrOptions.provider;
       this.configured = configOrOptions.configured ?? true;
       this.readinessMandatory = configOrOptions.readinessMandatory ?? this.configured;
+      this.revocationCoordinator = configOrOptions.revocationCoordinator;
+      this.metrics = configOrOptions.metrics ?? NOOP_SIGNING_METRICS;
+      this.audit = configOrOptions.auditEmitter ?? NOOP_SIGNING_AUDIT;
       return;
     }
 
@@ -143,6 +184,8 @@ export class PolicySigningService {
     );
     this.configured = hasKeyId || hasKeyMaterial;
     this.readinessMandatory = this.configured;
+    this.metrics = NOOP_SIGNING_METRICS;
+    this.audit = NOOP_SIGNING_AUDIT;
 
     this.provider = new LocalEnvEd25519Provider({
       role: 'POLICY_SIGNING',
@@ -256,7 +299,21 @@ export class PolicySigningService {
   public async getProviderHealth(
     options?: SigningHealthCheckOptions,
   ): Promise<SigningProviderHealth> {
-    return this.provider.healthCheck(options);
+    const health = await this.provider.healthCheck(options);
+    const up = health.status === 'HEALTHY';
+    this.metrics.providerUp('POLICY_SIGNING', health.providerKind, up);
+    if (this.lastHealthUp !== null && this.lastHealthUp !== up) {
+      this.audit.emit({
+        event: up ? 'SIGNING_PROVIDER_RECOVERED' : 'SIGNING_PROVIDER_DEGRADED',
+        severity: up ? 'INFO' : 'WARNING',
+        role: 'POLICY_SIGNING',
+        provider: health.providerKind,
+        keyId: health.keyId ?? undefined,
+        outcome: health.status,
+      });
+    }
+    this.lastHealthUp = up;
+    return health;
   }
 
   public async signDevicePolicy(
@@ -308,13 +365,45 @@ export class PolicySigningService {
     },
     options?: SigningRequestOptions,
   ): Promise<{ envelope: SignedPolicyEnvelope; policyHash: string }> {
+    const startNs = process.hrtime.bigint();
+    const elapsedSeconds = () => Number(process.hrtime.bigint() - startNs) / 1e9;
+    const recordFailure = (
+      outcome: SigningMetricOutcome,
+      errorCode: string,
+      keyId?: string,
+    ): void => {
+      this.metrics.operation({
+        role: 'POLICY_SIGNING',
+        provider: this.provider.kind,
+        outcome,
+        errorCode,
+        seconds: elapsedSeconds(),
+      });
+      this.audit.emit({
+        event: 'SIGNING_OPERATION_FAILED',
+        severity:
+          outcome === 'revoked' || errorCode === 'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED'
+            ? 'CRITICAL'
+            : 'WARNING',
+        role: 'POLICY_SIGNING',
+        provider: this.provider.kind,
+        organizationId: params.organizationId,
+        keyId,
+        outcome,
+        errorCode,
+        correlationId: options?.correlationId,
+      });
+    };
+
     if (options?.signal?.aborted) {
+      recordFailure('cancelled', 'SIGNING_PROVIDER_CANCELLED');
       throw new SigningProviderUnavailableError(
         'Policy signing request cancelled by caller.',
         'SIGNING_PROVIDER_CANCELLED',
       );
     }
     if (this.closed) {
+      recordFailure('unavailable', 'SIGNING_PROVIDER_CLOSED');
       throw new SigningProviderUnavailableError(
         'Policy signing service has been closed; refusing unsigned delivery.',
         'SIGNING_PROVIDER_CLOSED',
@@ -336,9 +425,38 @@ export class PolicySigningService {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const candidateKeyId = this.provider.getKeyId();
       if (!candidateKeyId || !this.provider.isAvailable()) {
+        recordFailure('unavailable', 'POLICY_SIGNING_UNAVAILABLE');
         throw new PolicySigningUnavailableError(
           'Policy signing service is unavailable; refusing unsigned delivery.',
         );
+      }
+
+      // G2 pre-sign authoritative org-scoped revocation check (strictly outside DB tx during signing)
+      if (this.revocationCoordinator) {
+        try {
+          await this.revocationCoordinator.assertNotRevoked({
+            organizationId: params.organizationId,
+            role: 'POLICY_SIGNING',
+            keyId: candidateKeyId,
+            correlationId: options?.correlationId,
+          });
+        } catch (err) {
+          if (err instanceof SigningRevocationRejectedError) {
+            recordFailure('revoked', 'SIGNING_PROVIDER_KEY_REVOKED', candidateKeyId);
+            throw new PolicySigningUnavailableError(
+              'Policy signing key has been revoked for this organization; refusing unsigned delivery.',
+            );
+          }
+          if (err instanceof SigningProviderUnavailableError) {
+            recordFailure(classifySigningErrorOutcome(err.code), err.code, candidateKeyId);
+            throw err;
+          }
+          recordFailure('unverified', 'SIGNING_REVOCATION_STATE_UNVERIFIED', candidateKeyId);
+          throw new SigningProviderUnavailableError(
+            'Unable to verify authoritative policy signing-key revocation state.',
+            'SIGNING_REVOCATION_STATE_UNVERIFIED',
+          );
+        }
       }
 
       const prepared = preparePolicyEnvelopeForSigning({
@@ -361,9 +479,11 @@ export class PolicySigningService {
         sigResult = await this.provider.signRawMessage(prepared.signingMessage, options);
       } catch (err) {
         if (err instanceof SigningProviderPayloadLimitError) {
+          recordFailure('error', err.code, candidateKeyId);
           throw err;
         }
         if (err instanceof SigningProviderUnavailableError) {
+          recordFailure(classifySigningErrorOutcome(err.code), err.code, candidateKeyId);
           if (PASSTHROUGH_SIGNING_CODES.has(err.code)) {
             throw err;
           }
@@ -371,22 +491,44 @@ export class PolicySigningService {
             'Policy signing service is unavailable; refusing unsigned delivery.',
           );
         }
+        recordFailure('unavailable', 'POLICY_SIGNING_UNAVAILABLE', candidateKeyId);
         throw new PolicySigningUnavailableError(
           'Policy signing service is unavailable; refusing unsigned delivery.',
         );
       }
 
       if (sigResult.keyId === prepared.keyId) {
+        // G2 post-sign revocation race guard: withhold response if revocation latched in flight
+        if (
+          this.revocationCoordinator?.isRevokedInMemory(
+            params.organizationId,
+            'POLICY_SIGNING',
+            sigResult.keyId,
+          )
+        ) {
+          recordFailure('revoked', 'SIGNING_PROVIDER_KEY_REVOKED', sigResult.keyId);
+          throw new PolicySigningUnavailableError(
+            'Policy signing key was revoked while signing was in flight; signed response withheld.',
+          );
+        }
+
         const envelope = assembleSignedPolicyEnvelope({
           keyId: sigResult.keyId,
           payloadCanonical: prepared.payloadCanonical,
           signatureHex: sigResult.signatureHex,
+        });
+        this.metrics.operation({
+          role: 'POLICY_SIGNING',
+          provider: this.provider.kind,
+          outcome: 'success',
+          seconds: elapsedSeconds(),
         });
         return { envelope, policyHash: prepared.policyHash };
       }
       // Concurrent rotation observed between prepare and sign — retry once with the updated active keyId
     }
 
+    recordFailure('error', 'SIGNING_PROVIDER_KEY_MISMATCH');
     throw new SigningProviderUnavailableError(
       'Active policy signing key rotated concurrently during signing; refusing inconsistent envelope.',
       'SIGNING_PROVIDER_KEY_MISMATCH',
@@ -396,6 +538,7 @@ export class PolicySigningService {
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.metrics.providerUp('POLICY_SIGNING', this.provider.kind, false);
     await this.provider.close();
   }
 

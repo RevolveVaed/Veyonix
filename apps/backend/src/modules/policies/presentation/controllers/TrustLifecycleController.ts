@@ -45,6 +45,10 @@ import {
 } from '../../infrastructure/crypto/TrustBundleCrypto';
 import { createRequestSigningSignal } from '../../infrastructure/crypto/request-abort-signal';
 import type {
+  RevocationPropagationOutcome,
+  SigningRevocationCoordinator,
+} from '../../infrastructure/revocation/SigningRevocationCoordinator';
+import type {
   CachedSignedTrustBundle,
   RedisTrustBundleCache,
 } from '../../infrastructure/redis/RedisTrustBundleCache';
@@ -130,6 +134,7 @@ export interface TrustLifecycleControllerDeps {
   redisTrustBundleCache: RedisTrustBundleCache;
   auditLogger: IAuditLogger;
   hierarchicalAuth?: HierarchicalAuthorizationService;
+  signingRevocationCoordinator?: SigningRevocationCoordinator;
 }
 
 export class TrustLifecycleController {
@@ -643,7 +648,16 @@ export class TrustLifecycleController {
     const anchorMeta = this.deps.trustBundleSigningService.getPublicMetadata();
     const policyMeta = this.deps.policySigningService.getPublicMetadata();
 
-    const { published } = await this.executeStagedTrustBundleMutation({
+    interface NewlyRevokedKeyInfo {
+      keyId: string;
+      role: TrustKeyRole;
+      keyFingerprint: string;
+      revokedAt: Date;
+    }
+
+    const { published, extra: newlyRevokedKeys } = await this.executeStagedTrustBundleMutation<
+      NewlyRevokedKeyInfo[]
+    >({
       request,
       reply,
       orgId,
@@ -652,6 +666,7 @@ export class TrustLifecycleController {
       auditAction: 'TRUST_BUNDLE_PUBLISHED',
       auditSeverity: 'INFO',
       projectMutation: ({ existingKeys, now }) => {
+        const existingByKeyId = new Map(existingKeys.map((k) => [k.keyId, k]));
         const existingRoots = existingKeys.filter((k) => k.role === 'TRUST_ANCHOR');
         const rootInputs =
           dto.rootAnchors ??
@@ -677,6 +692,18 @@ export class TrustLifecycleController {
                 },
               ]
             : []);
+
+        // Terminal REVOKED invariant (T0M.32 F5): publishBundle must never reactivate a revoked key
+        for (const candidate of [...rootInputs, ...policyInputs]) {
+          const prior = existingByKeyId.get(candidate.keyId);
+          if (prior && prior.status === 'REVOKED' && candidate.status !== 'REVOKED') {
+            throw new AppError({
+              code: 'REVOKED_KEY_REUSE_PROHIBITED',
+              message: `Cannot reactivate revoked key '${candidate.keyId}'.`,
+              statusCode: 409,
+            });
+          }
+        }
 
         const projectedMap = new Map<
           string,
@@ -704,9 +731,13 @@ export class TrustLifecycleController {
           });
         }
 
+        const newlyRevokedMap = new Map<string, NewlyRevokedKeyInfo>();
+
         for (const r of rootInputs) {
           const pubHex = r.publicKeyHex.toLowerCase();
-          computePublicKeyFingerprint(pubHex);
+          const fp = computePublicKeyFingerprint(pubHex);
+          const prior = existingByKeyId.get(r.keyId);
+          const alreadyRevoked = prior?.status === 'REVOKED';
           projectedMap.set(r.keyId, {
             keyId: r.keyId,
             role: 'TRUST_ANCHOR',
@@ -714,14 +745,27 @@ export class TrustLifecycleController {
             status: r.status,
             notBefore: r.notBefore ? new Date(r.notBefore) : null,
             notAfter: r.notAfter ? new Date(r.notAfter) : null,
-            revokedAt: r.status === 'REVOKED' ? now : null,
-            revocationReason: r.revocationReason ?? null,
+            revokedAt: r.status === 'REVOKED' ? (prior?.revokedAt ?? now) : null,
+            revocationReason:
+              r.status === 'REVOKED'
+                ? (prior?.revocationReason ?? r.revocationReason ?? null)
+                : (r.revocationReason ?? null),
           });
+          if (r.status === 'REVOKED' && !alreadyRevoked) {
+            newlyRevokedMap.set(`TRUST_ANCHOR:${r.keyId}`, {
+              keyId: r.keyId,
+              role: 'TRUST_ANCHOR',
+              keyFingerprint: fp,
+              revokedAt: now,
+            });
+          }
         }
 
         for (const pk of policyInputs) {
           const pubHex = pk.publicKeyHex.toLowerCase();
-          computePublicKeyFingerprint(pubHex);
+          const fp = computePublicKeyFingerprint(pubHex);
+          const prior = existingByKeyId.get(pk.keyId);
+          const alreadyRevoked = prior?.status === 'REVOKED';
           projectedMap.set(pk.keyId, {
             keyId: pk.keyId,
             role: 'POLICY_SIGNING',
@@ -729,26 +773,49 @@ export class TrustLifecycleController {
             status: pk.status,
             notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
             notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
-            revokedAt: pk.status === 'REVOKED' ? now : null,
-            revocationReason: pk.revocationReason ?? null,
+            revokedAt: pk.status === 'REVOKED' ? (prior?.revokedAt ?? now) : null,
+            revocationReason:
+              pk.status === 'REVOKED'
+                ? (prior?.revocationReason ?? pk.revocationReason ?? null)
+                : (pk.revocationReason ?? null),
           });
+          if (pk.status === 'REVOKED' && !alreadyRevoked) {
+            newlyRevokedMap.set(`POLICY_SIGNING:${pk.keyId}`, {
+              keyId: pk.keyId,
+              role: 'POLICY_SIGNING',
+              keyFingerprint: fp,
+              revokedAt: now,
+            });
+          }
         }
 
         if (dto.revokedRootKeyIds?.length) {
           for (const kid of dto.revokedRootKeyIds) {
             const entry = projectedMap.get(kid);
-            if (entry && entry.role === 'TRUST_ANCHOR') {
+            if (entry && entry.role === 'TRUST_ANCHOR' && entry.status !== 'REVOKED') {
               entry.status = 'REVOKED';
               entry.revokedAt = now;
+              newlyRevokedMap.set(`TRUST_ANCHOR:${kid}`, {
+                keyId: kid,
+                role: 'TRUST_ANCHOR',
+                keyFingerprint: computePublicKeyFingerprint(entry.publicKeyHex),
+                revokedAt: now,
+              });
             }
           }
         }
         if (dto.revokedPolicyKeyIds?.length) {
           for (const kid of dto.revokedPolicyKeyIds) {
             const entry = projectedMap.get(kid);
-            if (entry && entry.role === 'POLICY_SIGNING') {
+            if (entry && entry.role === 'POLICY_SIGNING' && entry.status !== 'REVOKED') {
               entry.status = 'REVOKED';
               entry.revokedAt = now;
+              newlyRevokedMap.set(`POLICY_SIGNING:${kid}`, {
+                keyId: kid,
+                role: 'POLICY_SIGNING',
+                keyFingerprint: computePublicKeyFingerprint(entry.publicKeyHex),
+                revokedAt: now,
+              });
             }
           }
         }
@@ -758,11 +825,12 @@ export class TrustLifecycleController {
         return {
           projectedKeys: Array.from(projectedMap.values()),
           changeSummary,
-          extra: undefined,
+          extra: Array.from(newlyRevokedMap.values()),
           applyDbWrites: async (tx, tenantId, writeNow) => {
             for (const r of rootInputs) {
               const pubHex = r.publicKeyHex.toLowerCase();
               const fp = computePublicKeyFingerprint(pubHex);
+              const prior = existingByKeyId.get(r.keyId);
               await tx.policyTrustKey.upsert({
                 where: { organizationId_keyId: { organizationId: orgId, keyId: r.keyId } },
                 update: {
@@ -772,8 +840,11 @@ export class TrustLifecycleController {
                   status: r.status,
                   notBefore: r.notBefore ? new Date(r.notBefore) : null,
                   notAfter: r.notAfter ? new Date(r.notAfter) : null,
-                  revokedAt: r.status === 'REVOKED' ? writeNow : null,
-                  revocationReason: r.revocationReason ?? null,
+                  revokedAt: r.status === 'REVOKED' ? (prior?.revokedAt ?? writeNow) : null,
+                  revocationReason:
+                    r.status === 'REVOKED'
+                      ? (prior?.revocationReason ?? r.revocationReason ?? null)
+                      : (r.revocationReason ?? null),
                 },
                 create: {
                   tenantId,
@@ -795,6 +866,7 @@ export class TrustLifecycleController {
             for (const pk of policyInputs) {
               const pubHex = pk.publicKeyHex.toLowerCase();
               const fp = computePublicKeyFingerprint(pubHex);
+              const prior = existingByKeyId.get(pk.keyId);
               await tx.policyTrustKey.upsert({
                 where: { organizationId_keyId: { organizationId: orgId, keyId: pk.keyId } },
                 update: {
@@ -804,8 +876,11 @@ export class TrustLifecycleController {
                   status: pk.status,
                   notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
                   notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
-                  revokedAt: pk.status === 'REVOKED' ? writeNow : null,
-                  revocationReason: pk.revocationReason ?? null,
+                  revokedAt: pk.status === 'REVOKED' ? (prior?.revokedAt ?? writeNow) : null,
+                  revocationReason:
+                    pk.status === 'REVOKED'
+                      ? (prior?.revocationReason ?? pk.revocationReason ?? null)
+                      : (pk.revocationReason ?? null),
                 },
                 create: {
                   tenantId,
@@ -830,6 +905,7 @@ export class TrustLifecycleController {
                   organizationId: orgId,
                   role: 'TRUST_ANCHOR',
                   keyId: { in: dto.revokedRootKeyIds },
+                  status: { not: 'REVOKED' },
                 },
                 data: { status: 'REVOKED', revokedAt: writeNow },
               });
@@ -840,6 +916,7 @@ export class TrustLifecycleController {
                   organizationId: orgId,
                   role: 'POLICY_SIGNING',
                   keyId: { in: dto.revokedPolicyKeyIds },
+                  status: { not: 'REVOKED' },
                 },
                 data: { status: 'REVOKED', revokedAt: writeNow },
               });
@@ -856,8 +933,36 @@ export class TrustLifecycleController {
       },
     });
 
+    // Post-commit multi-replica revocation propagation for any keys transitioned to REVOKED
+    let revocationPropagation: RevocationPropagationOutcome | undefined;
+    if (newlyRevokedKeys.length > 0 && this.deps.signingRevocationCoordinator) {
+      const correlationId =
+        typeof request.headers['x-correlation-id'] === 'string'
+          ? request.headers['x-correlation-id']
+          : undefined;
+      let allPublished = true;
+      for (const rev of newlyRevokedKeys) {
+        const outcome =
+          await this.deps.signingRevocationCoordinator.recordCommittedRevocationAndPublish({
+            organizationId: orgId,
+            role: rev.role,
+            keyId: rev.keyId,
+            keyFingerprint: rev.keyFingerprint,
+            committedAt: rev.revokedAt,
+            correlationId,
+          });
+        if (outcome !== 'PUBLISHED') {
+          allPublished = false;
+        }
+      }
+      revocationPropagation = allPublished ? 'PUBLISHED' : 'LOCAL_ONLY_RECONCILIATION_PENDING';
+    }
+
     await this.publishCachePostCommit(orgId, published);
-    await reply.status(201).send({ success: true, data: published });
+    await reply.status(201).send({
+      success: true,
+      data: revocationPropagation ? { ...published, revocationPropagation } : published,
+    });
   }
 
   /**
@@ -1037,86 +1142,115 @@ export class TrustLifecycleController {
 
     const actorId = request.user.id;
 
-    const { published, extra: revokedRole } =
-      await this.executeStagedTrustBundleMutation<TrustKeyRole>({
-        request,
-        reply,
-        orgId,
-        actorId,
-        validityDays: dto.validityDays,
-        auditAction: 'TRUST_KEY_REVOKED',
-        auditSeverity: 'CRITICAL',
-        projectMutation: ({ existingKeys, now }) => {
-          const keyRecord = existingKeys.find((k) => k.keyId === keyId);
-          if (!keyRecord) {
-            throw new AppError({
-              code: 'TRUST_KEY_NOT_FOUND',
-              message: `Trust key '${keyId}' was not found in this organization.`,
-              statusCode: 404,
+    const { published, extra: revokedInfo } = await this.executeStagedTrustBundleMutation<{
+      role: TrustKeyRole;
+      keyFingerprint: string;
+      revokedAt: Date;
+    }>({
+      request,
+      reply,
+      orgId,
+      actorId,
+      validityDays: dto.validityDays,
+      auditAction: 'TRUST_KEY_REVOKED',
+      auditSeverity: 'CRITICAL',
+      projectMutation: ({ existingKeys, now }) => {
+        const keyRecord = existingKeys.find((k) => k.keyId === keyId);
+        if (!keyRecord) {
+          throw new AppError({
+            code: 'TRUST_KEY_NOT_FOUND',
+            message: `Trust key '${keyId}' was not found in this organization.`,
+            statusCode: 404,
+          });
+        }
+        // Terminal REVOKED invariant (T0M.32 F5): preserve original revocation timestamp & reason
+        if (keyRecord.status === 'REVOKED') {
+          throw new AppError({
+            code: 'TRUST_KEY_ALREADY_REVOKED',
+            message: `Trust key '${keyId}' is already revoked.`,
+            statusCode: 409,
+          });
+        }
+
+        const projectedKeys = existingKeys.map((row) =>
+          row.id === keyRecord.id
+            ? {
+                keyId: row.keyId,
+                role: row.role,
+                publicKeyHex: row.publicKeyHex.toLowerCase(),
+                status: 'REVOKED' as TrustKeyStatus,
+                notBefore: row.notBefore,
+                notAfter: row.notAfter,
+                revokedAt: now,
+                revocationReason: dto.reason,
+              }
+            : {
+                keyId: row.keyId,
+                role: row.role,
+                publicKeyHex: row.publicKeyHex.toLowerCase(),
+                status: row.status,
+                notBefore: row.notBefore,
+                notAfter: row.notAfter,
+                revokedAt: row.revokedAt,
+                revocationReason: row.revocationReason,
+              },
+        );
+
+        return {
+          projectedKeys,
+          changeSummary: `Key revoked (${keyRecord.role}): ${keyId} (${dto.reason})`,
+          extra: {
+            role: keyRecord.role,
+            keyFingerprint: keyRecord.keyFingerprint.toLowerCase(),
+            revokedAt: now,
+          },
+          applyDbWrites: async (tx, _tenantId, writeNow) => {
+            await tx.policyTrustKey.update({
+              where: { id: keyRecord.id },
+              data: {
+                status: 'REVOKED',
+                revokedAt: writeNow,
+                revocationReason: dto.reason,
+              },
             });
-          }
+          },
+          buildAuditDetails: (bundle) => ({
+            revokedKeyId: keyId,
+            role: keyRecord.role,
+            keyFingerprint: keyRecord.keyFingerprint,
+            bundleVersion: bundle.bundleVersion,
+            issuerKeyId: bundle.issuerKeyId,
+            reason: dto.reason,
+          }),
+        };
+      },
+    });
 
-          const projectedKeys = existingKeys.map((row) =>
-            row.id === keyRecord.id
-              ? {
-                  keyId: row.keyId,
-                  role: row.role,
-                  publicKeyHex: row.publicKeyHex.toLowerCase(),
-                  status: 'REVOKED' as TrustKeyStatus,
-                  notBefore: row.notBefore,
-                  notAfter: row.notAfter,
-                  revokedAt: now,
-                  revocationReason: dto.reason,
-                }
-              : {
-                  keyId: row.keyId,
-                  role: row.role,
-                  publicKeyHex: row.publicKeyHex.toLowerCase(),
-                  status: row.status,
-                  notBefore: row.notBefore,
-                  notAfter: row.notAfter,
-                  revokedAt: row.revokedAt,
-                  revocationReason: row.revocationReason,
-                },
-          );
-
-          return {
-            projectedKeys,
-            changeSummary: `Key revoked (${keyRecord.role}): ${keyId} (${dto.reason})`,
-            extra: keyRecord.role,
-            applyDbWrites: async (tx, _tenantId, writeNow) => {
-              await tx.policyTrustKey.update({
-                where: { id: keyRecord.id },
-                data: {
-                  status: 'REVOKED',
-                  revokedAt: writeNow,
-                  revocationReason: dto.reason,
-                },
-              });
-            },
-            buildAuditDetails: (bundle) => ({
-              revokedKeyId: keyId,
-              role: keyRecord.role,
-              keyFingerprint: keyRecord.keyFingerprint,
-              bundleVersion: bundle.bundleVersion,
-              issuerKeyId: bundle.issuerKeyId,
-              reason: dto.reason,
-            }),
-          };
-        },
-      });
-
-    // If the revoked operational key matches this node's active PolicySigningService key,
-    // fail closed immediately in memory as well (cross-replica fan-out deferred post-T0M.31).
-    if (revokedRole === 'POLICY_SIGNING') {
-      const activePolicyMeta = this.deps.policySigningService.getPublicMetadata();
-      if (activePolicyMeta.keyId === keyId) {
-        this.deps.policySigningService.revokeKeyId(keyId);
-      }
+    // Post-commit org-scoped multi-replica revocation propagation (T0M.32 F2):
+    // Latches locally for (orgId, role, keyId) without disabling other organizations on the
+    // shared platform signer, then publishes an invalidation hint to peer replicas over Redis.
+    let revocationPropagation: RevocationPropagationOutcome | undefined;
+    if (this.deps.signingRevocationCoordinator) {
+      const correlationId =
+        typeof request.headers['x-correlation-id'] === 'string'
+          ? request.headers['x-correlation-id']
+          : undefined;
+      revocationPropagation =
+        await this.deps.signingRevocationCoordinator.recordCommittedRevocationAndPublish({
+          organizationId: orgId,
+          role: revokedInfo.role,
+          keyId,
+          keyFingerprint: revokedInfo.keyFingerprint,
+          committedAt: revokedInfo.revokedAt,
+          correlationId,
+        });
     }
 
     await this.publishCachePostCommit(orgId, published);
-    await reply.status(200).send({ success: true, data: published });
+    await reply.status(200).send({
+      success: true,
+      data: revocationPropagation ? { ...published, revocationPropagation } : published,
+    });
   }
 
   /**

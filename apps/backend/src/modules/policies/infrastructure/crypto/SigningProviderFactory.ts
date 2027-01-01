@@ -34,6 +34,12 @@ import {
 import { computePublicKeyFingerprint } from './TrustBundleCrypto';
 import { PolicySigningService } from './PolicySigningService';
 import { TrustBundleSigningService } from './TrustBundleSigningService';
+import type { SigningRevocationCoordinator } from '../revocation/SigningRevocationCoordinator';
+import { NOOP_SIGNING_AUDIT, type SigningAuditEmitter } from '../revocation/SigningAuditEmitter';
+import {
+  NOOP_SIGNING_METRICS,
+  type SigningMetricsRecorder,
+} from '@modules/metrics/signing-metrics';
 
 export type ExternalSigningProviderKind = Exclude<
   SigningProviderKind,
@@ -103,6 +109,12 @@ export interface InitializeSigningRuntimeParams extends CreateSigningProvidersOp
   failFastOnInitError?: boolean;
   /** Optional timeout/signal for eager startup provider initialization. */
   initOptions?: SigningHealthCheckOptions;
+  /** Optional multi-replica revocation coordinator wired into signing services (T0M.32). */
+  revocationCoordinator?: SigningRevocationCoordinator;
+  /** Optional bounded-cardinality signing metrics recorder (T0M.32). */
+  metrics?: SigningMetricsRecorder;
+  /** Optional redacted signing lifecycle audit emitter (T0M.32). */
+  auditEmitter?: SigningAuditEmitter;
 }
 
 export interface InitializedSigningRuntime {
@@ -427,6 +439,8 @@ export async function initializeSigningRuntime(
   params: InitializeSigningRuntimeParams,
 ): Promise<InitializedSigningRuntime> {
   const failFast = params.failFastOnInitError ?? true;
+  const metrics = params.metrics ?? NOOP_SIGNING_METRICS;
+  const audit = params.auditEmitter ?? NOOP_SIGNING_AUDIT;
   const created = createSigningProvidersFromEnv(params.env, params);
   const {
     policyProvider,
@@ -447,6 +461,15 @@ export async function initializeSigningRuntime(
       await policyProvider.initialize(params.initOptions);
     }
   } catch (err) {
+    const errCode = err instanceof SigningProviderUnavailableError ? err.code : 'INIT_FAILED';
+    metrics.providerUp('POLICY_SIGNING', policyProvider.kind, false);
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INIT_FAILED',
+      severity: 'CRITICAL',
+      role: 'POLICY_SIGNING',
+      provider: policyProvider.kind,
+      errorCode: errCode,
+    });
     if (failFast) {
       await closeBothSafely();
       throw err;
@@ -455,7 +478,7 @@ export async function initializeSigningRuntime(
       {
         role: 'POLICY_SIGNING',
         providerKind: policyProvider.kind,
-        errorCode: err instanceof SigningProviderUnavailableError ? err.code : 'INIT_FAILED',
+        errorCode: errCode,
       },
       'Policy signing provider failed startup initialization (fail-closed)',
     );
@@ -466,6 +489,15 @@ export async function initializeSigningRuntime(
       await trustAnchorProvider.initialize(params.initOptions);
     }
   } catch (err) {
+    const errCode = err instanceof SigningProviderUnavailableError ? err.code : 'INIT_FAILED';
+    metrics.providerUp('TRUST_ANCHOR', trustAnchorProvider.kind, false);
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INIT_FAILED',
+      severity: 'CRITICAL',
+      role: 'TRUST_ANCHOR',
+      provider: trustAnchorProvider.kind,
+      errorCode: errCode,
+    });
     if (failFast) {
       await closeBothSafely();
       throw err;
@@ -474,7 +506,7 @@ export async function initializeSigningRuntime(
       {
         role: 'TRUST_ANCHOR',
         providerKind: trustAnchorProvider.kind,
-        errorCode: err instanceof SigningProviderUnavailableError ? err.code : 'INIT_FAILED',
+        errorCode: errCode,
       },
       'Trust anchor provider failed startup initialization (fail-closed)',
     );
@@ -493,6 +525,13 @@ export async function initializeSigningRuntime(
   enforcePeerSeparationOnProvider(trustAnchorProvider, policyKeyId, policyFp);
 
   if (keyIdCollision || fingerprintCollision) {
+    metrics.providerUp('POLICY_SIGNING', policyProvider.kind, false);
+    metrics.providerUp('TRUST_ANCHOR', trustAnchorProvider.kind, false);
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INIT_FAILED',
+      severity: 'CRITICAL',
+      errorCode: 'SIGNING_PROVIDER_KEY_POLICY_VIOLATION',
+    });
     if (failFast) {
       await closeBothSafely();
       throw new SigningProviderUnavailableError(
@@ -508,6 +547,14 @@ export async function initializeSigningRuntime(
 
   // Enforce POLICY_SIGNING_REQUIRED at startup when failFast is active
   if (params.env.POLICY_SIGNING_REQUIRED && !policyProvider.isAvailable() && failFast) {
+    metrics.providerUp('POLICY_SIGNING', policyProvider.kind, false);
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INIT_FAILED',
+      severity: 'CRITICAL',
+      role: 'POLICY_SIGNING',
+      provider: policyProvider.kind,
+      errorCode: 'SIGNING_PROVIDER_UNAVAILABLE',
+    });
     await closeBothSafely();
     throw new SigningProviderUnavailableError(
       'POLICY_SIGNING_REQUIRED=true but policy signing provider is unavailable at startup; refusing to boot.',
@@ -519,16 +566,31 @@ export async function initializeSigningRuntime(
     provider: policyProvider,
     configured: policyConfigured,
     readinessMandatory: policyReadinessMandatory,
+    revocationCoordinator: params.revocationCoordinator,
+    metrics,
+    auditEmitter: audit,
   });
   const trustBundleSigningService = new TrustBundleSigningService({
     provider: trustAnchorProvider,
     configured: trustAnchorConfigured,
     readinessMandatory: trustAnchorReadinessMandatory,
+    revocationCoordinator: params.revocationCoordinator,
+    metrics,
+    auditEmitter: audit,
   });
 
-  // Redacted startup audit logging (strictly public metadata only — zero private material or secrets)
+  // Redacted startup audit logging & initial provider availability gauges (zero private material or secrets)
   const policyMeta = policySigningService.getPublicMetadata();
+  metrics.providerUp('POLICY_SIGNING', policyProvider.kind, policyMeta.available);
   if (policyMeta.available) {
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INITIALIZED',
+      severity: 'INFO',
+      role: 'POLICY_SIGNING',
+      provider: policyProvider.kind,
+      keyId: policyMeta.keyId ?? undefined,
+      outcome: 'HEALTHY',
+    });
     params.logger?.info(
       {
         providerKind: policyProvider.kind,
@@ -539,6 +601,15 @@ export async function initializeSigningRuntime(
       'Policy signing service initialized (Ed25519 VEYONIX-POLICY-ENVELOPE-V1)',
     );
   } else {
+    if (policyReadinessMandatory) {
+      audit.emit({
+        event: 'SIGNING_PROVIDER_DEGRADED',
+        severity: 'WARNING',
+        role: 'POLICY_SIGNING',
+        provider: policyProvider.kind,
+        outcome: 'UNAVAILABLE',
+      });
+    }
     params.logger?.warn(
       {
         providerKind: policyProvider.kind,
@@ -551,7 +622,18 @@ export async function initializeSigningRuntime(
   }
 
   const trustMeta = trustBundleSigningService.getPublicMetadata();
+  const trustUp =
+    trustMeta.available || Boolean(trustBundleSigningService.isOfflineOnly() && trustMeta.keyId);
+  metrics.providerUp('TRUST_ANCHOR', trustAnchorProvider.kind, trustUp);
   if (trustMeta.available) {
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INITIALIZED',
+      severity: 'INFO',
+      role: 'TRUST_ANCHOR',
+      provider: trustAnchorProvider.kind,
+      keyId: trustMeta.keyId ?? undefined,
+      outcome: 'HEALTHY',
+    });
     params.logger?.info(
       {
         providerKind: trustAnchorProvider.kind,
@@ -562,6 +644,14 @@ export async function initializeSigningRuntime(
       'Trust bundle signing service initialized (Ed25519 VEYONIX-TRUST-BUNDLE-V1)',
     );
   } else if (trustBundleSigningService.isOfflineOnly() && trustMeta.keyId) {
+    audit.emit({
+      event: 'SIGNING_PROVIDER_INITIALIZED',
+      severity: 'INFO',
+      role: 'TRUST_ANCHOR',
+      provider: trustAnchorProvider.kind,
+      keyId: trustMeta.keyId,
+      outcome: 'OFFLINE_ONLY',
+    });
     params.logger?.info(
       {
         providerKind: trustAnchorProvider.kind,
@@ -573,6 +663,15 @@ export async function initializeSigningRuntime(
       'Trust anchor public verification metadata loaded in OFFLINE_CEREMONY mode (online signing disabled)',
     );
   } else {
+    if (trustAnchorReadinessMandatory) {
+      audit.emit({
+        event: 'SIGNING_PROVIDER_DEGRADED',
+        severity: 'WARNING',
+        role: 'TRUST_ANCHOR',
+        provider: trustAnchorProvider.kind,
+        outcome: 'UNAVAILABLE',
+      });
+    }
     params.logger?.warn(
       {
         providerKind: trustAnchorProvider.kind,
