@@ -6,7 +6,7 @@
  * for queue transport, cache invalidation, and cross-node WebSocket Pub/Sub fanout.
  */
 import * as crypto from 'node:crypto';
-import { UnrecoverableError, Worker, type Job } from 'bullmq';
+import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq';
 import Redis from 'ioredis';
 import pino from 'pino';
 import { z } from 'zod';
@@ -15,7 +15,7 @@ import { env } from '@config/index';
 import { resolveMaintenanceDatabaseUrl, resolveRuntimeDatabaseUrl } from '@config/database';
 import { loggerConfig } from '@config/logger';
 import { QueueNames } from '@config/queues';
-import { redisConfig, redisUrl } from '@config/redis';
+import { calculateRedisRetryDelay, redisConfig, redisUrl } from '@config/redis';
 import {
   assertMaintenanceDatabaseRole,
   assertRuntimeDatabaseRole,
@@ -39,12 +39,12 @@ import {
   verificationTokenMatchesHash,
 } from '@modules/identity/infrastructure/services/VerificationTokenService';
 import {
-  buildBullMqConnection,
-  cleanupQueue,
+  buildBullMqWorkerConnection,
   closeAllQueues,
   dispatchEmailVerification,
   dispatchPasswordResetEmail,
   getBullMqPrefix,
+  onQueueProducerReady,
   type AgentCommandJobData,
   type AnalyticsJobData,
   type EmailJobData,
@@ -194,6 +194,167 @@ function stableStringify(value: unknown): string {
   return canonicalJsonStringify(value);
 }
 
+export interface DurableOutboxSweepResult {
+  pendingVerifications: number;
+  pendingResets: number;
+  queued: number;
+  duplicates: number;
+  failed: number;
+  oldestPendingAgeSeconds: number;
+}
+
+/**
+ * Reconciles durable PostgreSQL `PENDING` email verification and password reset records
+ * (`email_verifications`, `password_resets`) that were committed before or during a Redis outage.
+ *
+ * Uses existing schema columns (`deliveryStatus = 'PENDING'`, `usedAt IS NULL`, `tokenNonce IS NOT NULL`)
+ * without any schema migration. Safe to call repeatedly: BullMQ deterministic `jobId`s plus
+ * worker-side `deliveryStatus === 'SENT'` checks guarantee idempotent delivery.
+ */
+export async function runDurableEmailOutboxSweep(
+  prisma: import('@/generated/prisma/client').PrismaClient,
+  options?: {
+    minAgeMs?: number;
+    batchSize?: number;
+    logger?: pino.Logger;
+  },
+): Promise<DurableOutboxSweepResult> {
+  const now = new Date();
+  const minAgeMs = Math.max(0, options?.minAgeMs ?? 5_000);
+  const batchSize = Math.max(1, Math.min(200, options?.batchSize ?? 100));
+  const staleBefore = new Date(now.getTime() - minAgeMs);
+
+  const [pendingVerifications, pendingResets] = await Promise.all([
+    prisma.emailVerification.findMany({
+      where: {
+        deliveryStatus: 'PENDING',
+        usedAt: null,
+        expiresAt: { gt: now },
+        createdAt: { lte: staleBefore },
+        tokenNonce: { not: null },
+      },
+      select: { id: true, userId: true, organizationId: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+      take: batchSize,
+    }),
+    prisma.passwordReset.findMany({
+      where: {
+        deliveryStatus: 'PENDING',
+        usedAt: null,
+        expiresAt: { gt: now },
+        createdAt: { lte: staleBefore },
+        tokenNonce: { not: null },
+      },
+      select: { id: true, userId: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+      take: batchSize,
+    }),
+  ]);
+
+  const totalPending = pendingVerifications.length + pendingResets.length;
+  let oldestTimestampMs: number | null = null;
+  for (const row of pendingVerifications) {
+    const ts = row.createdAt.getTime();
+    if (oldestTimestampMs === null || ts < oldestTimestampMs) oldestTimestampMs = ts;
+  }
+  for (const row of pendingResets) {
+    const ts = row.createdAt.getTime();
+    if (oldestTimestampMs === null || ts < oldestTimestampMs) oldestTimestampMs = ts;
+  }
+  const oldestPendingAgeSeconds =
+    oldestTimestampMs !== null ? Math.max(0, (now.getTime() - oldestTimestampMs) / 1000) : 0;
+
+  veyonixMetrics.durableDispatchPending.set({ queue: QueueNames.EMAIL }, totalPending);
+  veyonixMetrics.durableDispatchOldestAgeSeconds.set(
+    { queue: QueueNames.EMAIL },
+    oldestPendingAgeSeconds,
+  );
+
+  let queued = 0;
+  let duplicates = 0;
+  let failed = 0;
+
+  for (const rec of pendingVerifications) {
+    try {
+      const res = await dispatchEmailVerification({
+        emailVerificationId: rec.id,
+        userId: rec.userId,
+        organizationId: rec.organizationId,
+      });
+      if (res.deduplicated) {
+        duplicates += 1;
+        veyonixMetrics.durableDispatchRetriesTotal.inc({
+          queue: QueueNames.EMAIL,
+          outcome: 'duplicate',
+        });
+      } else {
+        queued += 1;
+        veyonixMetrics.durableDispatchRetriesTotal.inc({
+          queue: QueueNames.EMAIL,
+          outcome: 'queued',
+        });
+      }
+    } catch {
+      failed += 1;
+      veyonixMetrics.durableDispatchRetriesTotal.inc({
+        queue: QueueNames.EMAIL,
+        outcome: 'failed',
+      });
+    }
+  }
+
+  for (const rec of pendingResets) {
+    try {
+      const res = await dispatchPasswordResetEmail({
+        passwordResetId: rec.id,
+        userId: rec.userId,
+      });
+      if (res.deduplicated) {
+        duplicates += 1;
+        veyonixMetrics.durableDispatchRetriesTotal.inc({
+          queue: QueueNames.EMAIL,
+          outcome: 'duplicate',
+        });
+      } else {
+        queued += 1;
+        veyonixMetrics.durableDispatchRetriesTotal.inc({
+          queue: QueueNames.EMAIL,
+          outcome: 'queued',
+        });
+      }
+    } catch {
+      failed += 1;
+      veyonixMetrics.durableDispatchRetriesTotal.inc({
+        queue: QueueNames.EMAIL,
+        outcome: 'failed',
+      });
+    }
+  }
+
+  if (totalPending > 0) {
+    options?.logger?.info(
+      {
+        pendingVerifications: pendingVerifications.length,
+        pendingResets: pendingResets.length,
+        queued,
+        duplicates,
+        failed,
+        oldestPendingAgeSeconds: Number(oldestPendingAgeSeconds.toFixed(2)),
+      },
+      'Durable email outbox reconciliation sweep completed',
+    );
+  }
+
+  return {
+    pendingVerifications: pendingVerifications.length,
+    pendingResets: pendingResets.length,
+    queued,
+    duplicates,
+    failed,
+    oldestPendingAgeSeconds,
+  };
+}
+
 export interface WorkerRuntimeOptions {
   mailTransport?: IMailTransport;
   /**
@@ -202,6 +363,11 @@ export interface WorkerRuntimeOptions {
    * a worker runtime alongside an API instance in the same process (e.g., E2E tests).
    */
   closeQueues?: boolean;
+  /**
+   * Periodic durable outbox reconciliation interval in milliseconds (default: 15_000 ms).
+   * Pass `0` to disable background timer (reconnect-triggered sweeps still run).
+   */
+  outboxSweepIntervalMs?: number;
 }
 
 export async function startWorkerRuntime(
@@ -209,7 +375,7 @@ export async function startWorkerRuntime(
   options?: WorkerRuntimeOptions,
 ): Promise<WorkerRuntimeHandle> {
   const logger = customLogger ?? pino(loggerConfig);
-  const connection = buildBullMqConnection();
+  const connection = buildBullMqWorkerConnection();
   const mailTransport = options?.mailTransport ?? createMailTransportFromConfig();
 
   const runtimeDatabaseUrl = resolveRuntimeDatabaseUrl(env);
@@ -274,9 +440,14 @@ export async function startWorkerRuntime(
   }
   const maintenancePrisma = managedMaintenancePrisma?.prisma ?? null;
 
+  let closed = false;
   const redis = new Redis(redisUrl, {
     ...redisConfig,
     lazyConnect: false,
+    retryStrategy(times: number): number | null {
+      if (closed) return null;
+      return calculateRedisRetryDelay(times);
+    },
   });
   redis.on('error', (err) => {
     const safeCode =
@@ -292,6 +463,43 @@ export async function startWorkerRuntime(
 
   const workers: Worker[] = [];
   const bullPrefix = getBullMqPrefix();
+  // Worker-owned cleanup scheduler client & queue decoupled from HTTP fail-fast producer sockets (T0M.32.3).
+  // Owned explicitly by worker-runtime.ts so shutdown never hangs on QUIT during active Redis outages.
+  const workerCleanupRedis = new Redis(redisUrl, {
+    ...redisConfig,
+    lazyConnect: false,
+    enableOfflineQueue: false,
+    retryStrategy(times: number): number | null {
+      if (closed) return null;
+      return calculateRedisRetryDelay(times);
+    },
+  });
+  workerCleanupRedis.on('error', (err) => {
+    const safeCode =
+      typeof (err as NodeJS.ErrnoException).code === 'string'
+        ? (err as NodeJS.ErrnoException).code
+        : 'WORKER_CLEANUP_REDIS_ERROR';
+    logger.error(
+      { queue: QueueNames.CLEANUP, errorName: err.name, errorCode: safeCode },
+      'Worker cleanup scheduler Redis error',
+    );
+  });
+  const workerCleanupQueue = new Queue(QueueNames.CLEANUP, {
+    connection: workerCleanupRedis as unknown as import('bullmq').ConnectionOptions,
+    prefix: bullPrefix,
+    skipWaitingForReady: true,
+    skipVersionCheck: true,
+  });
+  workerCleanupQueue.on('error', (err) => {
+    const safeCode =
+      typeof (err as NodeJS.ErrnoException).code === 'string'
+        ? (err as NodeJS.ErrnoException).code
+        : 'WORKER_CLEANUP_QUEUE_ERROR';
+    logger.error(
+      { queue: QueueNames.CLEANUP, errorName: err.name, errorCode: safeCode },
+      'Worker cleanup scheduler queue Redis error',
+    );
+  });
 
   const registerWorker = <T>(
     queueName: string,
@@ -565,6 +773,10 @@ export async function startWorkerRuntime(
             };
           }
           if (command.status !== CommandStatus.PENDING) {
+            veyonixMetrics.queueDuplicateDispatchTotal.inc({
+              queue: QueueNames.AGENT,
+              layer: 'worker',
+            });
             return { action: 'skip' as const, result: { skipped: true, status: command.status } };
           }
           if (command.expiresAt.getTime() <= Date.now()) {
@@ -699,49 +911,15 @@ export async function startWorkerRuntime(
         }
       }
 
-      // T0K-REDIS-003: Outbox recovery sweep for PENDING email verifications / password resets
+      // T0K-REDIS-003 / T0M.32.3: Outbox recovery sweep for PENDING email verifications / password resets
       // that missed initial Redis enqueue during a transient outage.
       let recoveredEmails = 0;
       if (parsed.sweepOutbox) {
-        const staleBefore = new Date(now.getTime() - 60_000);
-        const pendingVerifications = await prisma.emailVerification.findMany({
-          where: {
-            deliveryStatus: 'PENDING',
-            usedAt: null,
-            expiresAt: { gt: now },
-            createdAt: { lt: staleBefore },
-            tokenNonce: { not: null },
-          },
-          select: { id: true, userId: true, organizationId: true },
-          take: 100,
+        const sweep = await runDurableEmailOutboxSweep(prisma, {
+          minAgeMs: 5_000,
+          logger,
         });
-        for (const rec of pendingVerifications) {
-          await dispatchEmailVerification({
-            emailVerificationId: rec.id,
-            userId: rec.userId,
-            organizationId: rec.organizationId,
-          }).catch(() => undefined);
-          recoveredEmails += 1;
-        }
-
-        const pendingResets = await prisma.passwordReset.findMany({
-          where: {
-            deliveryStatus: 'PENDING',
-            usedAt: null,
-            expiresAt: { gt: now },
-            createdAt: { lt: staleBefore },
-            tokenNonce: { not: null },
-          },
-          select: { id: true, userId: true },
-          take: 100,
-        });
-        for (const rec of pendingResets) {
-          await dispatchPasswordResetEmail({
-            passwordResetId: rec.id,
-            userId: rec.userId,
-          }).catch(() => undefined);
-          recoveredEmails += 1;
-        }
+        recoveredEmails = sweep.queued + sweep.duplicates;
       }
 
       logger.info(
@@ -809,6 +987,10 @@ export async function startWorkerRuntime(
         );
       }
       if (record.usedAt || record.user.isEmailVerified || record.deliveryStatus === 'SENT') {
+        veyonixMetrics.queueDuplicateDispatchTotal.inc({
+          queue: QueueNames.EMAIL,
+          layer: 'worker',
+        });
         return { skipped: true, idempotent: true, deliveryStatus: record.deliveryStatus };
       }
       if (record.expiresAt.getTime() <= Date.now()) {
@@ -943,6 +1125,10 @@ export async function startWorkerRuntime(
         throw new UnrecoverableError('T0K-REDIS-003: Password reset job user mismatch rejected.');
       }
       if (record.usedAt || record.deliveryStatus === 'SENT') {
+        veyonixMetrics.queueDuplicateDispatchTotal.inc({
+          queue: QueueNames.EMAIL,
+          layer: 'worker',
+        });
         return { skipped: true, idempotent: true, deliveryStatus: record.deliveryStatus };
       }
       if (record.expiresAt.getTime() <= Date.now()) {
@@ -1093,10 +1279,12 @@ export async function startWorkerRuntime(
     },
   );
 
-  let closed = false;
   let periodicCleanupRegistered = false;
   let periodicCleanupInFlight: Promise<void> | null = null;
   let cleanupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let outboxSweepInFlight: Promise<void> | null = null;
+  let outboxSweepTimer: ReturnType<typeof setInterval> | null = null;
+  let workerRedisHasConnected = false;
 
   const clearCleanupRetryTimer = (): void => {
     if (cleanupRetryTimer !== null) {
@@ -1105,10 +1293,27 @@ export async function startWorkerRuntime(
     }
   };
 
-  // T0K-REDIS-004 / T0M.32.2: Bounded, idempotent registration of hourly BullMQ Job Scheduler.
-  // Never hangs worker startup if Redis is unavailable; retries automatically on Redis `ready`
-  // with a bounded timer in case `cleanupQueue`'s independent ioredis client reconnects slightly
-  // after the worker's own Redis client.
+  const triggerDurableOutboxSweep = (minAgeMs: number): void => {
+    if (closed || outboxSweepInFlight || redis.status !== 'ready') return;
+    const sweepRun = runDurableEmailOutboxSweep(prisma, { minAgeMs, logger })
+      .then(() => undefined)
+      .catch((err: unknown) => {
+        logger.warn(
+          { errorName: err instanceof Error ? err.name : 'Error' },
+          'Durable email outbox sweep encountered an error; will retry on next cycle',
+        );
+      })
+      .finally(() => {
+        if (outboxSweepInFlight === sweepRun) {
+          outboxSweepInFlight = null;
+        }
+      });
+    outboxSweepInFlight = sweepRun;
+  };
+
+  // T0K-REDIS-004 / T0M.32.2 / T0M.32.3: Bounded, idempotent registration of hourly BullMQ Job Scheduler
+  // using the worker-owned `workerCleanupQueue`. Never hangs worker startup if Redis is unavailable;
+  // retries automatically on Redis `ready` with a bounded timer cleared on close.
   const registerPeriodicCleanupScheduler = async (timeoutMs: number): Promise<void> => {
     if (closed || periodicCleanupRegistered || !maintenancePrisma) return;
     if (periodicCleanupInFlight) {
@@ -1126,7 +1331,7 @@ export async function startWorkerRuntime(
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         await Promise.race([
-          cleanupQueue.upsertJobScheduler(
+          workerCleanupQueue.upsertJobScheduler(
             'veyonix-periodic-cleanup',
             { every: 3_600_000 },
             {
@@ -1184,10 +1389,32 @@ export async function startWorkerRuntime(
   };
 
   const onWorkerRedisReady = () => {
-    if (closed || periodicCleanupRegistered || !maintenancePrisma) return;
-    clearCleanupRetryTimer();
-    void registerPeriodicCleanupScheduler(3_000);
+    if (closed) return;
+    if (workerRedisHasConnected) {
+      veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'reconnected' });
+    } else {
+      workerRedisHasConnected = true;
+      veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'ready' });
+    }
+    if (maintenancePrisma && !periodicCleanupRegistered) {
+      clearCleanupRetryTimer();
+      void registerPeriodicCleanupScheduler(3_000);
+    }
+    triggerDurableOutboxSweep(0);
   };
+
+  const onWorkerRedisClose = () => {
+    if (closed) return;
+    veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'degraded' });
+  };
+
+  redis.on('ready', onWorkerRedisReady);
+  redis.on('close', onWorkerRedisClose);
+  const unsubscribeProducerReady = onQueueProducerReady(() => {
+    if (!closed) {
+      triggerDurableOutboxSweep(0);
+    }
+  });
 
   // Briefly await initial Redis handshake (resolves in ~2ms when Redis is up or on immediate ECONNREFUSED,
   // capped at 1000ms so worker startup stays bounded when Redis is unavailable or blackholed).
@@ -1209,11 +1436,24 @@ export async function startWorkerRuntime(
       redis.once('close', done);
       redis.once('error', done);
     });
+  } else {
+    workerRedisHasConnected = true;
+    veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'ready' });
   }
 
   if (maintenancePrisma) {
-    redis.on('ready', onWorkerRedisReady);
     await registerPeriodicCleanupScheduler(2_000);
+  }
+
+  const outboxSweepIntervalMs = options?.outboxSweepIntervalMs ?? 15_000;
+  if (outboxSweepIntervalMs > 0) {
+    outboxSweepTimer = setInterval(() => {
+      triggerDurableOutboxSweep(5_000);
+    }, outboxSweepIntervalMs);
+    outboxSweepTimer.unref();
+  }
+  if (redis.status === 'ready') {
+    triggerDurableOutboxSweep(5_000);
   }
 
   const checkHealth = async (): Promise<WorkerRuntimeHealth> => {
@@ -1267,7 +1507,13 @@ export async function startWorkerRuntime(
     if (closed) return;
     closed = true;
     clearCleanupRetryTimer();
+    if (outboxSweepTimer !== null) {
+      clearInterval(outboxSweepTimer);
+      outboxSweepTimer = null;
+    }
+    unsubscribeProducerReady();
     redis.off('ready', onWorkerRedisReady);
+    redis.off('close', onWorkerRedisClose);
 
     // T0M.32.2: In BullMQ v5, `Worker.close(false)` sets `this.closing` and awaits
     // `blockingConnection.close(false)` -> `this._client.quit()`, which hangs indefinitely
@@ -1315,6 +1561,26 @@ export async function startWorkerRuntime(
     );
     logger.info({ workerCount: workers.length }, 'BullMQ workers closed');
 
+    // Close worker-owned cleanup scheduler queue & dedicated client cleanly (T0M.32.3)
+    await workerCleanupQueue.close().catch(() => undefined);
+    if (workerCleanupRedis.status === 'ready' || workerCleanupRedis.status === 'connect') {
+      let quitTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          workerCleanupRedis.quit(),
+          new Promise<void>((resolve) => {
+            quitTimer = setTimeout(resolve, 1_500);
+            quitTimer.unref();
+          }),
+        ]);
+      } catch {
+        // Fallback below
+      } finally {
+        if (quitTimer !== null) clearTimeout(quitTimer);
+      }
+    }
+    workerCleanupRedis.disconnect(false);
+
     if (options?.closeQueues !== false) {
       await closeAllQueues();
       logger.info('BullMQ queues closed');
@@ -1341,7 +1607,7 @@ export async function startWorkerRuntime(
         // Fallback below
       }
     }
-    redis.disconnect();
+    redis.disconnect(false);
     logger.info('Worker Redis disconnected');
   };
 

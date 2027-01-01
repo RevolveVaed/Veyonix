@@ -4,13 +4,13 @@ import Redis from 'ioredis';
 
 import { env } from '@config/index';
 import { resolveRuntimeDatabaseUrl } from '@config/database';
-import { redisUrl, redisConfig } from '@config/redis';
+import { calculateRedisRetryDelay, redisUrl, redisConfig } from '@config/redis';
 import {
   assertRuntimeDatabaseRole,
   assertTelemetryPartitionsHardened,
   createPrismaClient,
 } from './prisma';
-import { closeAllQueues } from '@/queues';
+import { closeAllQueues, isQueueProducerReady } from '@/queues';
 
 // Shared Infrastructure
 import { LocalStorageAdapter } from '@shared/storage/local-storage.adapter';
@@ -136,9 +136,14 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   );
   app.log.info('✅ PostgreSQL connected via Prisma 7 (@prisma/adapter-pg)');
 
+  let containerRedisClosed = false;
   const redis = new Redis(redisUrl, {
     ...redisConfig,
     lazyConnect: false,
+    retryStrategy(times: number): number | null {
+      if (containerRedisClosed) return null;
+      return calculateRedisRetryDelay(times);
+    },
   });
 
   redis.on('connect', () => app.log.info('✅ Redis connected'));
@@ -316,8 +321,9 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     privacyController: asClass(PrivacyController).singleton(),
   });
 
-  // Attach container to Fastify instance for request access
+  // Attach container and producer readiness probe to Fastify instance
   app.decorate('container', container);
+  app.decorate('isQueueProducerReady', () => isQueueProducerReady());
 
   // Pre-decorate per-request DI container slot (avoids V8 hidden-class deopt)
   app.decorateRequest('container', null as unknown as ReturnType<typeof createContainer>);
@@ -381,6 +387,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
     await managedPrisma.disconnect();
     app.log.info('PostgreSQL disconnected');
 
+    containerRedisClosed = true;
     if (redis.status === 'ready' || redis.status === 'connect') {
       try {
         await Promise.race([
@@ -394,7 +401,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
         // Fallback to immediate disconnect below
       }
     }
-    redis.disconnect();
+    redis.disconnect(false);
     app.log.info('Redis disconnected');
   });
 }
@@ -409,6 +416,7 @@ export interface AuthenticatedDeviceContext {
 declare module 'fastify' {
   interface FastifyInstance {
     container: ReturnType<typeof createContainer>;
+    isQueueProducerReady?: () => boolean;
   }
   interface FastifyRequest {
     container: ReturnType<typeof createContainer>;

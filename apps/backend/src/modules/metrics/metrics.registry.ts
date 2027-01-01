@@ -123,6 +123,40 @@ export const veyonixMetrics = {
     ['transition'],
   ),
   signingRevocationSyncStalenessSeconds: getOrCreateStalenessGauge(),
+
+  // ── BullMQ Producer & Durable Dispatch Observability (T0M.32.3) ──
+  // Strictly low-cardinality closed-enum labels only (queue, outcome, reason, layer);
+  // never tenant/org/device/user IDs, payloads, credentials, or Redis URLs.
+  queueProducerEnqueueTotal: getOrCreateCounter(
+    'veyonix_queue_producer_enqueue_total',
+    'BullMQ producer enqueue outcomes by queue, outcome, and sanitized error reason',
+    ['queue', 'outcome', 'reason'],
+  ),
+  queueDuplicateDispatchTotal: getOrCreateCounter(
+    'veyonix_queue_duplicate_dispatch_total',
+    'Duplicate job dispatches detected at producer jobId dedup or worker authoritative DB idempotency layer',
+    ['queue', 'layer'],
+  ),
+  durableDispatchRetriesTotal: getOrCreateCounter(
+    'veyonix_durable_dispatch_retries_total',
+    'Durable outbox reconciliation dispatch retry attempts by queue and outcome',
+    ['queue', 'outcome'],
+  ),
+  durableDispatchPending: getOrCreateGauge(
+    'veyonix_durable_dispatch_pending',
+    'Current count of pending durable PostgreSQL intents awaiting background dispatch',
+    ['queue'],
+  ),
+  durableDispatchOldestAgeSeconds: getOrCreateGauge(
+    'veyonix_durable_dispatch_oldest_age_seconds',
+    'Age in seconds of the oldest pending durable dispatch record in PostgreSQL',
+    ['queue'],
+  ),
+  workerRedisRecoveryTotal: getOrCreateCounter(
+    'veyonix_worker_redis_recovery_total',
+    'Worker runtime Redis connectivity lifecycle transitions',
+    ['outcome'],
+  ),
 };
 
 export { register as metricsRegister };

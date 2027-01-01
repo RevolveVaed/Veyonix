@@ -8,6 +8,25 @@ export const redisUrl = env.REDIS_URL;
 export const redisKeyPrefix = env.REDIS_KEY_PREFIX;
 
 /**
+ * Redacts embedded credentials from a Redis connection URI for safe logging and exceptions.
+ * Never returns raw passwords, usernames, or unparseable credential-bearing strings.
+ */
+export function redactRedisUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username) {
+      parsed.username = '***';
+    }
+    if (parsed.password) {
+      parsed.password = '***';
+    }
+    return parsed.toString();
+  } catch {
+    return '[REDACTED_INVALID_REDIS_URL]';
+  }
+}
+
+/**
  * Bounded exponential backoff for Redis reconnection.
  * Never returns `null` so API/Worker pods recover automatically even after
  * extended Redis restarts instead of wedging permanently in HTTP 503.

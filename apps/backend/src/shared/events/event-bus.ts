@@ -15,6 +15,7 @@ import {
   notificationsQueue,
   policySyncQueue,
   agentQueue,
+  enqueueProducerJob,
 } from '@/queues';
 
 // ── Domain Event Base ─────────────────────────────────────────
@@ -218,7 +219,7 @@ export async function publishEvent<T>(
     if (!adapted) continue;
     tasks.push({
       queueName,
-      promise: queueMap[queueName].add(type, adapted, {
+      promise: enqueueProducerJob(queueMap[queueName], type, adapted, {
         jobId: buildSafeBullMqJobId(type, options.aggregateId),
       }),
     });
@@ -233,9 +234,15 @@ export async function publishEvent<T>(
     } else {
       failed += 1;
       const qName = tasks[idx]?.queueName ?? 'unknown';
-      const errMsg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      const errName = res.reason instanceof Error ? res.reason.name : 'Error';
+      const errCode =
+        res.reason &&
+        typeof res.reason === 'object' &&
+        typeof (res.reason as { code?: unknown }).code === 'string'
+          ? String((res.reason as { code?: unknown }).code)
+          : 'EVENT_BUS_ENQUEUE_ERROR';
       process.stderr.write(
-        `[event-bus] Failed to enqueue domain event '${type}' onto '${qName}': ${errMsg}\n`,
+        `[event-bus] Failed to enqueue domain event '${type}' onto '${qName}': ${errName} (${errCode})\n`,
       );
     }
   });

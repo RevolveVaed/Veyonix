@@ -332,6 +332,15 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      // Check BullMQ fail-fast producer Redis client readiness when registered (T0M.32.3)
+      if (typeof app.isQueueProducerReady === 'function') {
+        const prodOk = app.isQueueProducerReady();
+        checks['queueProducer'] = prodOk ? 'ok' : 'error';
+        if (!prodOk) {
+          isReady = false;
+        }
+      }
+
       // Check configured/mandatory Ed25519 signing providers & multi-replica revocation sync (T0M.31 / T0M.32 — redacted metadata only)
       const signingProbes = await probeSigningProviders(request);
       const signing: Record<string, RedactedSigningProbeSummary | RedactedRevocationSyncSummary> =
@@ -473,6 +482,15 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         const subOk = app.isWsSubscriberReady();
         dependencies['wsSubscriber'] = { status: subOk ? 'ok' : 'error' };
         if (!subOk) {
+          isHealthy = false;
+        }
+      }
+
+      // BullMQ fail-fast producer Redis connection status (T0M.32.3)
+      if (typeof app.isQueueProducerReady === 'function') {
+        const prodOk = app.isQueueProducerReady();
+        dependencies['queueProducer'] = { status: prodOk ? 'ok' : 'error' };
+        if (!prodOk) {
           isHealthy = false;
         }
       }
