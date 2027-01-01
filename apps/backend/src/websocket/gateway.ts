@@ -35,6 +35,14 @@ import {
   isTerminalCommandStatus,
 } from '@modules/devices/domain/command-state';
 import { sanitizeTelemetryPayload } from '@modules/privacy/domain/TelemetrySanitizer';
+import {
+  calculateSupervisedRetryDelayMs,
+  DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS,
+  DEFAULT_SUBSCRIBER_RETRY_BASE_MS,
+  DEFAULT_SUBSCRIBER_RETRY_MAX_MS,
+  type RedisSubscriberClientLike,
+  type RedisSubscriberLifecycleState,
+} from '@modules/policies/infrastructure/revocation/SigningRevocationCoordinator';
 import { RedisConnectionRegistry } from './redis-registry.adapter';
 
 export interface AgentWsFrame<T = unknown> {
@@ -165,6 +173,426 @@ export function sendAgentFrame<T>(
   }
 }
 
+export interface SupervisedWsSubscriberOptions {
+  redisUrl: string;
+  redisOptions: Partial<import('ioredis').RedisOptions>;
+  channels: readonly string[];
+  onMessage: (channel: string, rawMessage: string) => void;
+  onError?: (err: { errorName: string; errorCode: string }) => void;
+  onStateChange?: (state: RedisSubscriberLifecycleState) => void;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  attemptTimeoutMs?: number;
+  createClient?: (
+    url: string,
+    options: Partial<import('ioredis').RedisOptions>,
+  ) => RedisSubscriberClientLike;
+  random?: () => number;
+}
+
+export interface SupervisedWsSubscriberHandle {
+  start(): Promise<boolean>;
+  isReady(): boolean;
+  getState(): RedisSubscriberLifecycleState;
+  close(): Promise<void>;
+}
+
+const SAFE_WS_REDIS_CODE = /^[A-Z0-9_]{1,40}$/;
+
+function extractSafeRedisErrorMeta(err: unknown): { errorName: string; errorCode: string } {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const errorCode = SAFE_WS_REDIS_CODE.test(rawCode) ? rawCode : 'REDIS_SUBSCRIBER_ERROR';
+  const errorName =
+    err instanceof Error && /^[A-Za-z0-9_]{1,64}$/.test(err.name) ? err.name : 'Error';
+  return { errorName, errorCode };
+}
+
+/**
+ * Single-owner supervised Redis Pub/Sub subscriber for the WebSocket gateway (T0M.32.2).
+ *
+ * Ensures `createApp()` never crashes or hangs when Redis is unavailable at startup,
+ * reports readiness ONLY after all required channels are actually subscribed, recovers
+ * automatically without process restart, and shuts down within bounded deadlines.
+ */
+export function createSupervisedWsSubscriber(
+  params: SupervisedWsSubscriberOptions,
+): SupervisedWsSubscriberHandle {
+  const channels = [...params.channels];
+  const baseRetryDelayMs = Math.max(
+    1,
+    Math.floor(params.baseRetryDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_BASE_MS),
+  );
+  const maxRetryDelayMs = Math.max(
+    baseRetryDelayMs,
+    Math.floor(params.maxRetryDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_MAX_MS),
+  );
+  const configuredConnectTimeout =
+    typeof params.redisOptions.connectTimeout === 'number' && params.redisOptions.connectTimeout > 0
+      ? params.redisOptions.connectTimeout
+      : DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS;
+  const attemptTimeoutMs = Math.max(
+    50,
+    Math.floor(
+      params.attemptTimeoutMs ??
+        Math.min(configuredConnectTimeout, DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS),
+    ),
+  );
+  const clientFactory =
+    params.createClient ??
+    ((url: string, opts: Partial<import('ioredis').RedisOptions>) =>
+      new Redis(url, opts) as unknown as RedisSubscriberClientLike);
+  const random = params.random ?? Math.random;
+
+  let state: RedisSubscriberLifecycleState = 'IDLE';
+  let closed = false;
+  let activeGeneration = 0;
+  let activeClient: RedisSubscriberClientLike | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attemptTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelActiveAttempt: (() => void) | null = null;
+  let retryAttempt = 0;
+  let attemptInFlight: Promise<boolean> | null = null;
+
+  const clientListeners = new WeakMap<
+    RedisSubscriberClientLike,
+    {
+      error: (err: unknown) => void;
+      close: () => void;
+      end: () => void;
+      message: (ch: string, msg: string) => void;
+    }
+  >();
+
+  const setState = (next: RedisSubscriberLifecycleState): void => {
+    if (state !== next) {
+      state = next;
+      try {
+        params.onStateChange?.(next);
+      } catch {
+        // Ignore observer errors
+      }
+    }
+  };
+
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const clearAttemptTimer = (): void => {
+    if (attemptTimeoutTimer !== null) {
+      clearTimeout(attemptTimeoutTimer);
+      attemptTimeoutTimer = null;
+    }
+    cancelActiveAttempt = null;
+  };
+
+  const detachAndDisconnectClient = (sub: RedisSubscriberClientLike | null): void => {
+    if (!sub) return;
+    const listeners = clientListeners.get(sub);
+    if (listeners) {
+      sub.off('message', listeners.message);
+      sub.off('close', listeners.close);
+      sub.off('end', listeners.end);
+      sub.off('error', listeners.error);
+      clientListeners.delete(sub);
+    }
+    const noopError = () => undefined;
+    if (sub.status !== 'end') {
+      sub.on('error', noopError);
+      sub.once('end', () => {
+        sub.off('error', noopError);
+      });
+    }
+    try {
+      sub.disconnect(false);
+    } catch {
+      // Ignore already-closed disconnect errors
+    }
+    if (sub.status === 'end') {
+      sub.off('error', noopError);
+    }
+  };
+
+  const awaitWithTimeout = async <T>(
+    operation: Promise<T>,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<T> => {
+    clearAttemptTimer();
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const abort = (reason: Error) => {
+        clearAttemptTimer();
+        if (!settled) {
+          settled = true;
+          reject(reason);
+        }
+      };
+      cancelActiveAttempt = () => abort(new Error('WebSocket Redis subscriber closed'));
+      attemptTimeoutTimer = setTimeout(() => {
+        abort(new Error(timeoutMessage));
+      }, timeoutMs);
+      attemptTimeoutTimer.unref();
+
+      operation.then(
+        (val) => {
+          clearAttemptTimer();
+          if (!settled) {
+            settled = true;
+            resolve(val);
+          }
+        },
+        (err: unknown) => {
+          clearAttemptTimer();
+          if (!settled) {
+            settled = true;
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+      );
+    });
+  };
+
+  const scheduleNextRetry = (): void => {
+    if (closed || retryTimer !== null || attemptInFlight !== null) return;
+    retryAttempt += 1;
+    const delayMs = calculateSupervisedRetryDelayMs({
+      attempt: retryAttempt,
+      baseDelayMs: baseRetryDelayMs,
+      maxDelayMs: maxRetryDelayMs,
+      random,
+    });
+    setState('RETRY_SCHEDULED');
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (closed) return;
+      void runAttempt();
+    }, delayMs);
+    retryTimer.unref();
+  };
+
+  const runAttempt = (): Promise<boolean> => {
+    if (closed) return Promise.resolve(false);
+    if (attemptInFlight !== null) return attemptInFlight;
+
+    const task = (async (): Promise<boolean> => {
+      clearRetryTimer();
+      if (closed) return false;
+
+      if (activeClient) {
+        const previous = activeClient;
+        activeClient = null;
+        detachAndDisconnectClient(previous);
+      }
+
+      activeGeneration += 1;
+      const gen = activeGeneration;
+      setState('CONNECTING');
+
+      let closedDuringAttempt = false;
+      const clientOptions: Partial<import('ioredis').RedisOptions> = {
+        ...params.redisOptions,
+        connectTimeout: attemptTimeoutMs,
+        lazyConnect: true,
+        retryStrategy: () => null,
+        reconnectOnError: () => false,
+        autoResubscribe: false,
+        enableOfflineQueue: false,
+        maxRetriesPerRequest: 1,
+      };
+
+      let sub: RedisSubscriberClientLike;
+      try {
+        sub = clientFactory(params.redisUrl, clientOptions);
+      } catch (err) {
+        if (!closed && gen === activeGeneration) {
+          activeGeneration += 1;
+          params.onError?.(extractSafeRedisErrorMeta(err));
+          setState('RETRY_SCHEDULED');
+        }
+        return false;
+      }
+
+      activeClient = sub;
+
+      const handleClientClosed = () => {
+        if (closed || gen !== activeGeneration) return;
+        if (state === 'CONNECTING' || state === 'SUBSCRIBING') {
+          closedDuringAttempt = true;
+          return;
+        }
+        if (state === 'SUBSCRIBED') {
+          activeGeneration += 1;
+          activeClient = null;
+          detachAndDisconnectClient(sub);
+          setState('RETRY_SCHEDULED');
+          scheduleNextRetry();
+        }
+      };
+
+      const errorListener = (err: unknown) => {
+        if (closed || gen !== activeGeneration) return;
+        params.onError?.(extractSafeRedisErrorMeta(err));
+      };
+      const closeListener = () => handleClientClosed();
+      const endListener = () => handleClientClosed();
+      const messageListener = (ch: string, msg: string) => {
+        if (closed || gen !== activeGeneration || state !== 'SUBSCRIBED') return;
+        if (channels.includes(ch)) {
+          params.onMessage(ch, msg);
+        }
+      };
+
+      clientListeners.set(sub, {
+        error: errorListener,
+        close: closeListener,
+        end: endListener,
+        message: messageListener,
+      });
+      sub.on('error', errorListener);
+      sub.on('close', closeListener);
+      sub.on('end', endListener);
+      sub.on('message', messageListener);
+
+      try {
+        await awaitWithTimeout(
+          sub.connect(),
+          attemptTimeoutMs,
+          'WebSocket Redis subscriber connect timed out',
+        );
+        if (closed || gen !== activeGeneration || closedDuringAttempt || sub.status !== 'ready') {
+          throw new Error('WebSocket Redis subscriber not ready after connect');
+        }
+
+        setState('SUBSCRIBING');
+        await awaitWithTimeout(
+          sub.subscribe(...channels),
+          attemptTimeoutMs,
+          'WebSocket Redis subscriber SUBSCRIBE timed out',
+        );
+        if (closed || gen !== activeGeneration || closedDuringAttempt || sub.status !== 'ready') {
+          throw new Error('WebSocket Redis subscriber not ready after SUBSCRIBE');
+        }
+
+        retryAttempt = 0;
+        setState('SUBSCRIBED');
+        return true;
+      } catch {
+        clearAttemptTimer();
+        if (activeClient === sub) {
+          activeClient = null;
+        }
+        detachAndDisconnectClient(sub);
+        if (!closed && gen === activeGeneration) {
+          activeGeneration += 1;
+          setState('RETRY_SCHEDULED');
+        }
+        return false;
+      }
+    })();
+
+    attemptInFlight = task;
+    return task.finally(() => {
+      if (attemptInFlight === task) {
+        attemptInFlight = null;
+      }
+      if (!closed && state === 'RETRY_SCHEDULED' && retryTimer === null) {
+        scheduleNextRetry();
+      }
+    });
+  };
+
+  return {
+    async start(): Promise<boolean> {
+      if (closed) return false;
+      if (state === 'SUBSCRIBED') return true;
+      return runAttempt();
+    },
+
+    isReady(): boolean {
+      return (
+        !closed &&
+        state === 'SUBSCRIBED' &&
+        activeClient !== null &&
+        activeClient.status === 'ready'
+      );
+    },
+
+    getState(): RedisSubscriberLifecycleState {
+      return state;
+    },
+
+    async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      setState('CLOSED');
+      activeGeneration += 1;
+      clearRetryTimer();
+      const cancel = cancelActiveAttempt;
+      clearAttemptTimer();
+      cancel?.();
+
+      const sub = activeClient;
+      activeClient = null;
+      if (sub) {
+        const listeners = clientListeners.get(sub);
+        if (listeners) {
+          sub.off('message', listeners.message);
+          sub.off('close', listeners.close);
+          sub.off('end', listeners.end);
+          sub.off('error', listeners.error);
+          clientListeners.delete(sub);
+        }
+        const noopError = () => undefined;
+        if (sub.status !== 'end') {
+          sub.on('error', noopError);
+          sub.once('end', () => {
+            sub.off('error', noopError);
+          });
+        }
+        try {
+          if (sub.status === 'ready') {
+            await Promise.race([
+              sub.unsubscribe(...channels).then(() => sub.quit()),
+              new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, 1_000);
+                t.unref();
+              }),
+            ]);
+          }
+        } catch {
+          // Fallback to immediate disconnect below
+        } finally {
+          try {
+            sub.disconnect(false);
+          } catch {
+            // Ignore already-closed disconnect errors
+          }
+          if (sub.status === 'end') {
+            sub.off('error', noopError);
+          }
+        }
+      }
+
+      if (attemptInFlight) {
+        await Promise.race([
+          attemptInFlight.catch(() => false),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 1_000);
+            t.unref();
+          }),
+        ]);
+      }
+    },
+  };
+}
+
 export async function registerWebSocketGateway(app: FastifyInstance): Promise<void> {
   const localRegistry = new LocalWsRegistry();
   app.decorate('wsRegistry', localRegistry);
@@ -177,62 +605,86 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
   const connectionRegistry = new RedisConnectionRegistry({ redis });
   const nodeAddress = connectionRegistry.getNodeAddress();
 
-  // Dedicated Redis subscriber for cross-node command fanout & forced revocation disconnect
-  const subscriber = new Redis(redisUrl, {
-    ...redisConfig,
-    lazyConnect: false,
-  });
-  subscriber.on('error', (err) => {
-    app.log.error({ err }, 'WebSocket Redis Pub/Sub subscriber error');
-  });
-  // Expose subscriber readiness probe for `/health/ready` (T0K-REDIS-007)
-  app.decorate('isWsSubscriberReady', () => subscriber.status === 'ready');
-
   const nodeChannel = RedisConnectionRegistry.getNodeChannel(nodeAddress);
   const broadcastChannel = RedisConnectionRegistry.getBroadcastChannel();
 
-  await subscriber.subscribe(nodeChannel, broadcastChannel);
+  let wsSubEverSubscribed = false;
+  let wsSubDegradedLogged = false;
 
-  subscriber.on('message', (_channel, rawMessage) => {
-    try {
-      const msg = JSON.parse(rawMessage) as {
-        type: string;
-        deviceId?: string;
-        payload?: unknown;
-        policyHash?: string;
-        version?: number;
-        reason?: string;
-      };
-      if (!msg.deviceId) return;
-      const connected = localRegistry.getAgent(msg.deviceId);
-      if (!connected) return;
-
-      if (msg.type === 'session.revoke') {
-        sendAgentFrame(connected.socket, 'session.revoke', {
-          reason: msg.reason ?? 'DEVICE_REVOKED',
-        });
-        connected.socket.close(4403, 'Device revoked');
-        localRegistry.unregisterAgent(msg.deviceId, connected.socket);
-        void connectionRegistry
-          .unregisterAgentIfOwner(
-            msg.deviceId,
-            connected.organizationId,
-            nodeAddress,
-            connected.connectionId,
-          )
-          .catch(() => undefined);
-      } else if (msg.type === 'command.dispatch') {
-        sendAgentFrame(connected.socket, 'command.dispatch', msg.payload);
-      } else if (msg.type === 'policy.invalidated') {
-        sendAgentFrame(connected.socket, 'policy.invalidated', {
-          policyHash: msg.policyHash,
-          version: msg.version,
-        });
+  // Dedicated supervised Redis subscriber for cross-node command fanout & forced revocation disconnect (T0M.32.2)
+  const wsSubscriber = createSupervisedWsSubscriber({
+    redisUrl,
+    redisOptions: redisConfig,
+    channels: [nodeChannel, broadcastChannel],
+    onError: (meta) => {
+      app.log.error(meta, 'WebSocket Redis Pub/Sub subscriber error');
+    },
+    onStateChange: (nextState) => {
+      if (nextState === 'SUBSCRIBED') {
+        const wasDegraded = wsSubDegradedLogged;
+        wsSubDegradedLogged = false;
+        if (wasDegraded) {
+          app.log.info(
+            { nodeChannel, broadcastChannel },
+            'WebSocket Redis Pub/Sub subscriber recovered and re-subscribed',
+          );
+        }
+        wsSubEverSubscribed = true;
+      } else if (nextState === 'RETRY_SCHEDULED' && !wsSubDegradedLogged) {
+        wsSubDegradedLogged = true;
+        app.log.warn(
+          { hadSubscribedOnce: wsSubEverSubscribed },
+          'WebSocket Redis Pub/Sub subscriber degraded; background recovery scheduled',
+        );
       }
-    } catch (err) {
-      app.log.warn({ err }, 'Failed to process Redis Pub/Sub WS message');
-    }
+    },
+    onMessage: (_channel, rawMessage) => {
+      try {
+        const msg = JSON.parse(rawMessage) as {
+          type: string;
+          deviceId?: string;
+          payload?: unknown;
+          policyHash?: string;
+          version?: number;
+          reason?: string;
+        };
+        if (!msg.deviceId) return;
+        const connected = localRegistry.getAgent(msg.deviceId);
+        if (!connected) return;
+
+        if (msg.type === 'session.revoke') {
+          sendAgentFrame(connected.socket, 'session.revoke', {
+            reason: msg.reason ?? 'DEVICE_REVOKED',
+          });
+          connected.socket.close(4403, 'Device revoked');
+          localRegistry.unregisterAgent(msg.deviceId, connected.socket);
+          void connectionRegistry
+            .unregisterAgentIfOwner(
+              msg.deviceId,
+              connected.organizationId,
+              nodeAddress,
+              connected.connectionId,
+            )
+            .catch(() => undefined);
+        } else if (msg.type === 'command.dispatch') {
+          sendAgentFrame(connected.socket, 'command.dispatch', msg.payload);
+        } else if (msg.type === 'policy.invalidated') {
+          sendAgentFrame(connected.socket, 'policy.invalidated', {
+            policyHash: msg.policyHash,
+            version: msg.version,
+          });
+        }
+      } catch (err) {
+        app.log.warn({ err }, 'Failed to process Redis Pub/Sub WS message');
+      }
+    },
   });
+
+  // Expose subscriber readiness probe for `/health/ready` and `/health/` (T0K-REDIS-007 / T0M.32.2)
+  app.decorate('isWsSubscriberReady', () => wsSubscriber.isReady());
+
+  // Bounded initial attempt: never crashes or hangs createApp() when Redis is unavailable at startup
+  await wsSubscriber.start();
 
   // Periodic sweep: enforce JWT expiration, revocation, liveness timeout, and Redis TTL refresh
   // T0K-REDIS-007 & T0K-BE-009: Bounded-concurrency batching (50/chunk), safe post-Redis-restart
@@ -798,12 +1250,7 @@ export async function registerWebSocketGateway(app: FastifyInstance): Promise<vo
   app.addHook('onClose', async () => {
     clearInterval(livenessTimer);
     localRegistry.closeAll();
-    try {
-      await subscriber.unsubscribe(nodeChannel, broadcastChannel);
-      await subscriber.quit();
-    } catch {
-      subscriber.disconnect();
-    }
+    await wsSubscriber.close();
   });
 }
 

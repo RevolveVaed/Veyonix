@@ -15,6 +15,32 @@ import type {
 } from '@modules/policies/infrastructure/revocation/SigningRevocationCoordinator';
 
 const SIGNING_HEALTH_PROBE_TIMEOUT_MS = 2000;
+const REDIS_HEALTH_PING_TIMEOUT_MS = 1500;
+
+async function pingRedisBounded(redis: Redis): Promise<number> {
+  // Fast-fail when real ioredis client is disconnected so probes never stall waiting on offline queue
+  if (typeof redis.status === 'string' && redis.status !== 'ready') {
+    throw new Error(`Redis client not ready (status=${redis.status})`);
+  }
+  const t0 = Date.now();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      redis.ping(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Redis health ping timed out'));
+        }, REDIS_HEALTH_PING_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]);
+    return Date.now() - t0;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 interface RedactedRevocationSyncSummary {
   status: RevocationSyncStatus;
@@ -287,10 +313,10 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         isReady = false;
       }
 
-      // Check Redis
+      // Check Redis (fast-fail when disconnected, bounded ping when ready)
       try {
         const redis = request.container.resolve<Redis>('redis');
-        await redis.ping();
+        await pingRedisBounded(redis);
         checks['redis'] = 'ok';
       } catch {
         checks['redis'] = 'error';
@@ -392,10 +418,11 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // Overall health summary
+  // Overall health summary (exempt from Redis rate limiter so degraded diagnostics still return during Redis outage — T0M.32.2)
   app.get(
     '/',
     {
+      config: { rateLimit: false },
       schema: {
         tags: ['Health'],
         summary: 'Health check',
@@ -431,15 +458,23 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         isHealthy = false;
       }
 
-      // Redis latency
+      // Redis latency (bounded, fast-fail when disconnected)
       try {
         const redis = request.container.resolve<Redis>('redis');
-        const t0 = Date.now();
-        await redis.ping();
-        dependencies['redis'] = { status: 'ok', latencyMs: Date.now() - t0 };
+        const latencyMs = await pingRedisBounded(redis);
+        dependencies['redis'] = { status: 'ok', latencyMs };
       } catch {
         dependencies['redis'] = { status: 'error' };
         isHealthy = false;
+      }
+
+      // WebSocket Redis Pub/Sub subscriber status (T0K-REDIS-007 / T0M.32.2)
+      if (typeof app.isWsSubscriberReady === 'function') {
+        const subOk = app.isWsSubscriberReady();
+        dependencies['wsSubscriber'] = { status: subOk ? 'ok' : 'error' };
+        if (!subOk) {
+          isHealthy = false;
+        }
       }
 
       // Redacted signing provider status (T0M.31)

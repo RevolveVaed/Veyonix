@@ -142,7 +142,13 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   });
 
   redis.on('connect', () => app.log.info('✅ Redis connected'));
-  redis.on('error', (err: Error) => app.log.error(err, '❌ Redis error'));
+  redis.on('error', (err: Error) => {
+    const safeCode =
+      typeof (err as NodeJS.ErrnoException).code === 'string'
+        ? (err as NodeJS.ErrnoException).code
+        : 'REDIS_ERROR';
+    app.log.error({ errorName: err.name, errorCode: safeCode }, '❌ Redis error');
+  });
 
   // Multi-replica signing revocation coordinator & redacted lifecycle audit/metrics (T0M.32)
   const signingConfigured = Boolean(
