@@ -261,20 +261,30 @@ describe('VEYONIX-T0M.32.1 — Real Redis Subscriber Startup Outage, Recovery & 
       role: 'POLICY_SIGNING',
       keyId: 'policy-t0m321-v1',
       privateKeyHex: TEST_POLICY_SEED_V1,
+      allowTestKeys: true,
     });
     await providerV1.initialize();
-    const keyV1PubHex = providerV1.getPublicKeyHex()!;
-    const keyV1Fp = providerV1.getKeyFingerprint()!;
+    const keyV1PubHex = providerV1.getPublicKeyHex();
+    const keyV1Fp = providerV1.getKeyFingerprint();
+    expect(keyV1PubHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyV1Fp).toMatch(/^[0-9a-f]{64}$/);
 
     const providerV2 = new LocalEnvEd25519Provider({
       role: 'POLICY_SIGNING',
       keyId: 'policy-t0m321-v2',
       privateKeyHex: TEST_POLICY_SEED_V2,
+      allowTestKeys: true,
     });
     await providerV2.initialize();
-    const keyV2PubHex = providerV2.getPublicKeyHex()!;
-    const keyV2Fp = providerV2.getKeyFingerprint()!;
+    const keyV2PubHex = providerV2.getPublicKeyHex();
+    const keyV2Fp = providerV2.getKeyFingerprint();
+    expect(keyV2PubHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyV2Fp).toMatch(/^[0-9a-f]{64}$/);
     await providerV2.close();
+
+    if (!keyV1PubHex || !keyV1Fp || !keyV2PubHex || !keyV2Fp) {
+      throw new Error('Failed to initialize test Ed25519 signing providers');
+    }
 
     await withOrgContext(prisma, { tenantId, organizationId: orgAId }, async (tx) => {
       await tx.policyTrustKey.createMany({
