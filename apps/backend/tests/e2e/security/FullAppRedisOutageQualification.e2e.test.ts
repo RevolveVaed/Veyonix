@@ -726,7 +726,13 @@ describe('VEYONIX-T0M32.2 — Full Application Redis Outage, Recovery & Shutdown
     expect(metricsText).toContain('veyonix_signing_revocation_sync_staleness_seconds');
     expect(metricsText).toContain('veyonix_signing_revocation_subscriber_transitions_total');
     expect(metricsText).toMatch(
-      /veyonix_signing_revocation_subscriber_transitions_total\{transition="SUBSCRIBED"\}\s+[1-9]/,
+      /veyonix_signing_revocation_subscriber_transitions_total\{transition="initial_connect_failed"\}\s+[1-9]/,
+    );
+    expect(metricsText).toMatch(
+      /veyonix_signing_revocation_subscriber_transitions_total\{transition="subscription_restored"\}\s+[1-9]/,
+    );
+    expect(metricsText).toMatch(
+      /veyonix_signing_reconciliation_total\{trigger="reconnect",outcome="success"\}\s+[1-9]/,
     );
     if (env.REDIS_PASSWORD) {
       expect(metricsText).not.toContain(env.REDIS_PASSWORD);
