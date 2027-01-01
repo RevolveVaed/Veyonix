@@ -73,14 +73,19 @@ export class RequestPasswordResetUseCase {
       },
     });
 
-    // Enqueue non-secret job reference; if Redis is transiently down, cleanup outbox sweep retries PENDING rows
+    // Enqueue non-secret job reference; if Redis is transiently down, durable outbox reconciliation retries PENDING rows
     await dispatchPasswordResetEmail({
       passwordResetId,
       userId: user.id,
       correlationId: ctx.correlationId,
     }).catch((err: unknown) => {
+      const errName = err instanceof Error ? err.name : 'Error';
+      const errCode =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? String((err as { code?: unknown }).code)
+          : 'QUEUE_DISPATCH_ERROR';
       process.stderr.write(
-        `[password-reset] Failed to enqueue reset email job for ${passwordResetId}: ${err instanceof Error ? err.message : String(err)}\n`,
+        `[password-reset] Failed to enqueue reset email job for ${passwordResetId}: ${errName} (${errCode})\n`,
       );
     });
 
