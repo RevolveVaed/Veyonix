@@ -12,6 +12,7 @@
  * - All bundle publications serialize per organization via `pg_advisory_xact_lock`, sign
  *   BEFORE transaction commit, and abort with zero mutation if signing fails (HTTP 503).
  */
+import * as crypto from 'node:crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { Prisma, PrismaClient, TrustKeyRole, TrustKeyStatus } from '@/generated/prisma/client';
 import { z } from 'zod';
@@ -37,10 +38,12 @@ import {
   TrustBundleSigningUnavailableError,
   type TrustBundleSigningService,
 } from '../../infrastructure/crypto/TrustBundleSigningService';
+import { canonicalJsonStringify } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
 import {
   computePublicKeyFingerprint,
   TrustBundleError,
 } from '../../infrastructure/crypto/TrustBundleCrypto';
+import { createRequestSigningSignal } from '../../infrastructure/crypto/request-abort-signal';
 import type {
   CachedSignedTrustBundle,
   RedisTrustBundleCache,
@@ -207,68 +210,192 @@ export class TrustLifecycleController {
     return { rootAnchors, revokedRootKeyIds, policySigningKeys, revokedPolicyKeyIds };
   }
 
-  private async signAndPersistBundleInTx(
-    tx: Prisma.TransactionClient,
-    params: {
-      tenantId: string;
-      organizationId: string;
-      actorId: string;
-      validityDays: number;
-      changeSummary: string;
-    },
-  ): Promise<CachedSignedTrustBundle> {
+  private assertTrustBundleSignerReady(): void {
+    if (this.deps.trustBundleSigningService.isOfflineOnly()) {
+      throw new TrustBundleSigningUnavailableError(
+        'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited in OFFLINE_CEREMONY custody mode.',
+        'OFFLINE_SIGNING_REQUIRED',
+      );
+    }
     if (!this.deps.trustBundleSigningService.isAvailable()) {
       throw new TrustBundleSigningUnavailableError();
     }
+  }
 
-    const keys = await tx.policyTrustKey.findMany({
-      where: { organizationId: params.organizationId },
-      orderBy: [{ role: 'asc' }, { keyId: 'asc' }],
-    });
-
-    const { rootAnchors, revokedRootKeyIds, policySigningKeys, revokedPolicyKeyIds } =
-      this.mapDbKeysToBundleEntries(keys);
-
-    const activeRoots = rootAnchors.filter((r) => r.status === 'ACTIVE');
-    if (activeRoots.length === 0) {
-      throw new AppError({
-        code: 'NO_ACTIVE_TRUST_ANCHOR',
-        message: 'Cannot publish a trust bundle with zero ACTIVE trust anchors.',
-        statusCode: 400,
-      });
-    }
-
-    const latest = await tx.signedTrustBundle.findFirst({
-      where: { organizationId: params.organizationId },
-      orderBy: { bundleVersion: 'desc' },
-      select: { bundleVersion: true },
-    });
-    const nextBundleVersion = (latest?.bundleVersion ?? 0) + 1;
-
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + params.validityDays * 86_400_000);
-    const bundleId = uuidv7();
-
-    const payload: TrustBundlePayload = {
-      bundleId,
-      bundleVersion: nextBundleVersion,
-      scope: 'ORGANIZATION',
-      organizationId: params.organizationId,
-      issuedAt: now.toISOString(),
-      expiresAt: expiresAt.toISOString(),
-      rootAnchors,
-      revokedRootKeyIds,
-      policySigningKeys,
-      revokedPolicyKeyIds,
+  private computeTrustInventoryStateHash(
+    latestBundleVersion: number,
+    keys: Array<{
+      keyId: string;
+      role: TrustKeyRole;
+      publicKeyHex: string;
+      status: TrustKeyStatus;
+      notBefore: Date | null;
+      notAfter: Date | null;
+      revokedAt: Date | null;
+      revocationReason: string | null;
+    }>,
+  ): string {
+    const normalized = {
+      latestBundleVersion,
+      keys: [...keys]
+        .sort((a, b) =>
+          a.role !== b.role ? a.role.localeCompare(b.role) : a.keyId.localeCompare(b.keyId),
+        )
+        .map((k) => ({
+          keyId: k.keyId,
+          role: k.role,
+          publicKeyHex: k.publicKeyHex.toLowerCase(),
+          status: k.status,
+          notBefore: k.notBefore ? k.notBefore.toISOString() : null,
+          notAfter: k.notAfter ? k.notAfter.toISOString() : null,
+          revokedAt: k.revokedAt ? k.revokedAt.toISOString() : null,
+          revocationReason: k.revocationReason ?? null,
+        })),
     };
+    return crypto.createHash('sha256').update(canonicalJsonStringify(normalized)).digest('hex');
+  }
 
+  /**
+   * Three-stage transaction-decoupled trust bundle mutation pipeline (T0M.31):
+   *   1. Stage 1 (Short Tx 1): Acquire `trust-bundle:<orgId>` advisory lock briefly to read
+   *      the authoritative key inventory & latest bundle version, compute `baselineStateHash`,
+   *      project the mutated key inventory in memory, validate invariants, and release Tx 1 + lock.
+   *   2. Stage 2 (Outside DB Tx): Sign `VEYONIX-TRUST-BUNDLE-V1` asynchronously with caller
+   *      `AbortSignal` and provider timeout enforcement (ZERO DB tx or advisory lock held).
+   *   3. Stage 3 (Short Atomic CAS Tx 2): Re-acquire `trust-bundle:<orgId>` lock, verify
+   *      `latestBundleVersion` + `baselineStateHash` unchanged (409 `TRUST_BUNDLE_VERSION_CONFLICT`
+   *      on drift — stale signatures NEVER committed), verify issuer key non-revocation, and
+   *      persist key mutations, `SignedTrustBundle`, and `AuditLog` atomically.
+   */
+  private async executeStagedTrustBundleMutation<TExtra>(params: {
+    request: FastifyRequest;
+    reply: FastifyReply;
+    orgId: string;
+    actorId: string;
+    validityDays: number;
+    auditAction: 'TRUST_BUNDLE_PUBLISHED' | 'TRUST_KEY_ROTATED' | 'TRUST_KEY_REVOKED';
+    auditSeverity: 'INFO' | 'WARNING' | 'CRITICAL';
+    projectMutation: (ctx: {
+      existingKeys: Array<{
+        id: string;
+        keyId: string;
+        role: TrustKeyRole;
+        publicKeyHex: string;
+        keyFingerprint: string;
+        status: TrustKeyStatus;
+        notBefore: Date | null;
+        notAfter: Date | null;
+        revokedAt: Date | null;
+        revocationReason: string | null;
+      }>;
+      tenantId: string;
+      now: Date;
+    }) => {
+      projectedKeys: Array<{
+        keyId: string;
+        role: TrustKeyRole;
+        publicKeyHex: string;
+        status: TrustKeyStatus;
+        notBefore: Date | null;
+        notAfter: Date | null;
+        revokedAt: Date | null;
+        revocationReason: string | null;
+      }>;
+      changeSummary: string;
+      applyDbWrites: (tx: Prisma.TransactionClient, tenantId: string, now: Date) => Promise<void>;
+      buildAuditDetails: (bundle: CachedSignedTrustBundle) => Record<string, unknown>;
+      extra: TExtra;
+    };
+  }): Promise<{ published: CachedSignedTrustBundle; extra: TExtra }> {
+    this.assertTrustBundleSignerReady();
+
+    // ── STAGE 1: Short Read-Only Preparation Transaction (Tx 1) ──────────────
+    const staged = await withOrgContextForOrg(
+      this.deps.prisma,
+      params.orgId,
+      async (tx, rlsCtx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${params.orgId}`}, 0))`;
+
+        const existingKeys = await tx.policyTrustKey.findMany({
+          where: { organizationId: params.orgId },
+          orderBy: [{ role: 'asc' }, { keyId: 'asc' }],
+        });
+
+        const latest = await tx.signedTrustBundle.findFirst({
+          where: { organizationId: params.orgId },
+          orderBy: { bundleVersion: 'desc' },
+          select: { bundleVersion: true },
+        });
+        const expectedLatestBundleVersion = latest?.bundleVersion ?? 0;
+        const baselineStateHash = this.computeTrustInventoryStateHash(
+          expectedLatestBundleVersion,
+          existingKeys,
+        );
+
+        const now = new Date();
+        const projection = params.projectMutation({
+          existingKeys,
+          tenantId: rlsCtx.tenantId,
+          now,
+        });
+
+        const sortedProjectedKeys = [...projection.projectedKeys].sort((a, b) =>
+          a.role !== b.role ? a.role.localeCompare(b.role) : a.keyId.localeCompare(b.keyId),
+        );
+        const { rootAnchors, revokedRootKeyIds, policySigningKeys, revokedPolicyKeyIds } =
+          this.mapDbKeysToBundleEntries(sortedProjectedKeys);
+
+        const activeRoots = rootAnchors.filter((r) => r.status === 'ACTIVE');
+        if (activeRoots.length === 0) {
+          throw new AppError({
+            code: 'NO_ACTIVE_TRUST_ANCHOR',
+            message: 'Cannot publish a trust bundle with zero ACTIVE trust anchors.',
+            statusCode: 400,
+          });
+        }
+
+        const nextBundleVersion = expectedLatestBundleVersion + 1;
+        const expiresAt = new Date(now.getTime() + params.validityDays * 86_400_000);
+        const bundleId = uuidv7();
+
+        const payload: TrustBundlePayload = {
+          bundleId,
+          bundleVersion: nextBundleVersion,
+          scope: 'ORGANIZATION',
+          organizationId: params.orgId,
+          issuedAt: now.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+          rootAnchors,
+          revokedRootKeyIds,
+          policySigningKeys,
+          revokedPolicyKeyIds,
+        };
+
+        return {
+          expectedLatestBundleVersion,
+          baselineStateHash,
+          nextBundleVersion,
+          bundleId,
+          now,
+          expiresAt,
+          payload,
+          projection,
+        };
+      },
+    );
+
+    // ── STAGE 2: External Asynchronous Signing (OUTSIDE DB Tx & ZERO Locks) ──
+    const signingSignal = createRequestSigningSignal(params.request, params.reply);
     let signed: {
       envelope: SignedTrustBundleEnvelope;
       payloadSha256: string;
       issuerKeyId: string;
     };
     try {
-      signed = this.deps.trustBundleSigningService.signBundle(payload);
+      signed = await this.deps.trustBundleSigningService.signBundle(staged.payload, {
+        signal: signingSignal.signal,
+        correlationId: signingSignal.correlationId,
+      });
     } catch (err) {
       if (err instanceof TrustBundleError) {
         throw new AppError({
@@ -278,34 +405,105 @@ export class TrustLifecycleController {
         });
       }
       throw err;
+    } finally {
+      signingSignal.cleanup();
     }
 
-    const created = await tx.signedTrustBundle.create({
-      data: {
-        id: bundleId,
-        tenantId: params.tenantId,
-        organizationId: params.organizationId,
-        bundleVersion: nextBundleVersion,
-        issuerKeyId: signed.issuerKeyId,
-        payloadSha256: signed.payloadSha256,
-        envelopeJson: signed.envelope as unknown as Prisma.InputJsonValue,
-        issuedAt: now,
-        expiresAt,
-        publishedBy: params.actorId,
-        changeSummary: params.changeSummary,
-      },
-    });
+    // ── STAGE 3: Short Atomic CAS Commit Transaction (Tx 2) ──────────────────
+    const published = await withOrgContextForOrg(
+      this.deps.prisma,
+      params.orgId,
+      async (tx, rlsCtx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${params.orgId}`}, 0))`;
 
-    return {
-      id: created.id,
-      organizationId: created.organizationId,
-      bundleVersion: created.bundleVersion,
-      issuerKeyId: created.issuerKeyId,
-      payloadSha256: created.payloadSha256,
-      envelope: signed.envelope,
-      issuedAt: created.issuedAt.toISOString(),
-      expiresAt: created.expiresAt ? created.expiresAt.toISOString() : null,
-    };
+        const currentKeys = await tx.policyTrustKey.findMany({
+          where: { organizationId: params.orgId },
+          orderBy: [{ role: 'asc' }, { keyId: 'asc' }],
+        });
+        const currentLatest = await tx.signedTrustBundle.findFirst({
+          where: { organizationId: params.orgId },
+          orderBy: { bundleVersion: 'desc' },
+          select: { bundleVersion: true },
+        });
+        const currentLatestVersion = currentLatest?.bundleVersion ?? 0;
+        const currentStateHash = this.computeTrustInventoryStateHash(
+          currentLatestVersion,
+          currentKeys,
+        );
+
+        // CAS precondition: reject stale pre-signed trust bundle if any concurrent change occurred
+        if (
+          currentLatestVersion !== staged.expectedLatestBundleVersion ||
+          currentStateHash !== staged.baselineStateHash
+        ) {
+          throw new AppError({
+            code: 'TRUST_BUNDLE_VERSION_CONFLICT',
+            message:
+              'Organization trust inventory or bundle version changed concurrently while signing; stale pre-signed bundle rejected. Please retry.',
+            statusCode: 409,
+          });
+        }
+
+        // Revocation-race guard: refuse commit if the issuer anchor key was revoked while signing was in flight
+        const inMemoryRevoked = new Set(
+          this.deps.trustBundleSigningService.getPublicMetadata().revokedKeyIds,
+        );
+        const issuerRevokedInDb = currentKeys.some(
+          (k) =>
+            k.role === 'TRUST_ANCHOR' && k.keyId === signed.issuerKeyId && k.status === 'REVOKED',
+        );
+        if (inMemoryRevoked.has(signed.issuerKeyId) || issuerRevokedInDb) {
+          throw new TrustBundleSigningUnavailableError(
+            'Trust anchor issuer key was revoked while bundle signing was in flight; publication aborted.',
+          );
+        }
+
+        await staged.projection.applyDbWrites(tx, rlsCtx.tenantId, staged.now);
+
+        const created = await tx.signedTrustBundle.create({
+          data: {
+            id: staged.bundleId,
+            tenantId: rlsCtx.tenantId,
+            organizationId: params.orgId,
+            bundleVersion: staged.nextBundleVersion,
+            issuerKeyId: signed.issuerKeyId,
+            payloadSha256: signed.payloadSha256,
+            envelopeJson: signed.envelope as unknown as Prisma.InputJsonValue,
+            issuedAt: staged.now,
+            expiresAt: staged.expiresAt,
+            publishedBy: params.actorId,
+            changeSummary: staged.projection.changeSummary,
+          },
+        });
+
+        const bundleRecord: CachedSignedTrustBundle = {
+          id: created.id,
+          organizationId: created.organizationId,
+          bundleVersion: created.bundleVersion,
+          issuerKeyId: created.issuerKeyId,
+          payloadSha256: created.payloadSha256,
+          envelope: signed.envelope,
+          issuedAt: created.issuedAt.toISOString(),
+          expiresAt: created.expiresAt ? created.expiresAt.toISOString() : null,
+        };
+
+        await this.deps.auditLogger.log({
+          action: params.auditAction,
+          actorId: params.actorId,
+          targetId: bundleRecord.id,
+          organizationId: params.orgId,
+          source: 'WEB',
+          severity: params.auditSeverity,
+          correlationId: (params.request.headers['x-correlation-id'] as string) ?? null,
+          ipAddress: params.request.ip,
+          details: staged.projection.buildAuditDetails(bundleRecord),
+        });
+
+        return bundleRecord;
+      },
+    );
+
+    return { published, extra: staged.projection.extra };
   }
 
   private async publishCachePostCommit(
@@ -441,160 +639,221 @@ export class TrustLifecycleController {
     this.assertNotForgedOrg(orgId, dto.organizationId);
     await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.manage');
 
-    if (!this.deps.trustBundleSigningService.isAvailable()) {
-      throw new TrustBundleSigningUnavailableError();
-    }
+    const actorId = request.user.id;
+    const anchorMeta = this.deps.trustBundleSigningService.getPublicMetadata();
+    const policyMeta = this.deps.policySigningService.getPublicMetadata();
 
-    const published = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${orgId}`}, 0))`;
+    const { published } = await this.executeStagedTrustBundleMutation({
+      request,
+      reply,
+      orgId,
+      actorId,
+      validityDays: dto.validityDays,
+      auditAction: 'TRUST_BUNDLE_PUBLISHED',
+      auditSeverity: 'INFO',
+      projectMutation: ({ existingKeys, now }) => {
+        const existingRoots = existingKeys.filter((k) => k.role === 'TRUST_ANCHOR');
+        const rootInputs =
+          dto.rootAnchors ??
+          (existingRoots.length === 0 && anchorMeta.keyId && anchorMeta.publicKeyHex
+            ? [
+                {
+                  keyId: anchorMeta.keyId,
+                  publicKeyHex: anchorMeta.publicKeyHex,
+                  status: 'ACTIVE' as const,
+                },
+              ]
+            : []);
 
-      const anchorMeta = this.deps.trustBundleSigningService.getPublicMetadata();
-      const policyMeta = this.deps.policySigningService.getPublicMetadata();
+        const existingPolicyKeys = existingKeys.filter((k) => k.role === 'POLICY_SIGNING');
+        const policyInputs =
+          dto.policySigningKeys ??
+          (existingPolicyKeys.length === 0 && policyMeta.keyId && policyMeta.publicKeyHex
+            ? [
+                {
+                  keyId: policyMeta.keyId,
+                  publicKeyHex: policyMeta.publicKeyHex,
+                  status: 'ACTIVE' as const,
+                },
+              ]
+            : []);
 
-      // Seed active anchor key into inventory if caller omitted explicit rootAnchors and none exist yet
-      const existingRoots = await tx.policyTrustKey.findMany({
-        where: { organizationId: orgId, role: 'TRUST_ANCHOR' },
-      });
+        const projectedMap = new Map<
+          string,
+          {
+            keyId: string;
+            role: TrustKeyRole;
+            publicKeyHex: string;
+            status: TrustKeyStatus;
+            notBefore: Date | null;
+            notAfter: Date | null;
+            revokedAt: Date | null;
+            revocationReason: string | null;
+          }
+        >();
+        for (const row of existingKeys) {
+          projectedMap.set(row.keyId, {
+            keyId: row.keyId,
+            role: row.role,
+            publicKeyHex: row.publicKeyHex.toLowerCase(),
+            status: row.status,
+            notBefore: row.notBefore,
+            notAfter: row.notAfter,
+            revokedAt: row.revokedAt,
+            revocationReason: row.revocationReason,
+          });
+        }
 
-      const rootInputs =
-        dto.rootAnchors ??
-        (existingRoots.length === 0 && anchorMeta.keyId && anchorMeta.publicKeyHex
-          ? [
-              {
-                keyId: anchorMeta.keyId,
-                publicKeyHex: anchorMeta.publicKeyHex,
-                status: 'ACTIVE' as const,
-              },
-            ]
-          : []);
-
-      for (const r of rootInputs) {
-        const pubHex = r.publicKeyHex.toLowerCase();
-        const fp = computePublicKeyFingerprint(pubHex);
-        await tx.policyTrustKey.upsert({
-          where: { organizationId_keyId: { organizationId: orgId, keyId: r.keyId } },
-          update: {
-            role: 'TRUST_ANCHOR',
-            publicKeyHex: pubHex,
-            keyFingerprint: fp,
-            status: r.status,
-            notBefore: r.notBefore ? new Date(r.notBefore) : null,
-            notAfter: r.notAfter ? new Date(r.notAfter) : null,
-            revokedAt: r.status === 'REVOKED' ? new Date() : null,
-            revocationReason: r.revocationReason ?? null,
-          },
-          create: {
-            tenantId: rlsCtx.tenantId,
-            organizationId: orgId,
+        for (const r of rootInputs) {
+          const pubHex = r.publicKeyHex.toLowerCase();
+          computePublicKeyFingerprint(pubHex);
+          projectedMap.set(r.keyId, {
             keyId: r.keyId,
             role: 'TRUST_ANCHOR',
             publicKeyHex: pubHex,
-            keyFingerprint: fp,
             status: r.status,
             notBefore: r.notBefore ? new Date(r.notBefore) : null,
             notAfter: r.notAfter ? new Date(r.notAfter) : null,
-            revokedAt: r.status === 'REVOKED' ? new Date() : null,
+            revokedAt: r.status === 'REVOKED' ? now : null,
             revocationReason: r.revocationReason ?? null,
-            createdBy: request.user!.id,
-          },
-        });
-      }
+          });
+        }
 
-      const existingPolicyKeys = await tx.policyTrustKey.findMany({
-        where: { organizationId: orgId, role: 'POLICY_SIGNING' },
-      });
-      const policyInputs =
-        dto.policySigningKeys ??
-        (existingPolicyKeys.length === 0 && policyMeta.keyId && policyMeta.publicKeyHex
-          ? [
-              {
-                keyId: policyMeta.keyId,
-                publicKeyHex: policyMeta.publicKeyHex,
-                status: 'ACTIVE' as const,
-              },
-            ]
-          : []);
-
-      for (const pk of policyInputs) {
-        const pubHex = pk.publicKeyHex.toLowerCase();
-        const fp = computePublicKeyFingerprint(pubHex);
-        await tx.policyTrustKey.upsert({
-          where: { organizationId_keyId: { organizationId: orgId, keyId: pk.keyId } },
-          update: {
-            role: 'POLICY_SIGNING',
-            publicKeyHex: pubHex,
-            keyFingerprint: fp,
-            status: pk.status,
-            notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
-            notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
-            revokedAt: pk.status === 'REVOKED' ? new Date() : null,
-            revocationReason: pk.revocationReason ?? null,
-          },
-          create: {
-            tenantId: rlsCtx.tenantId,
-            organizationId: orgId,
+        for (const pk of policyInputs) {
+          const pubHex = pk.publicKeyHex.toLowerCase();
+          computePublicKeyFingerprint(pubHex);
+          projectedMap.set(pk.keyId, {
             keyId: pk.keyId,
             role: 'POLICY_SIGNING',
             publicKeyHex: pubHex,
-            keyFingerprint: fp,
             status: pk.status,
             notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
             notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
-            revokedAt: pk.status === 'REVOKED' ? new Date() : null,
+            revokedAt: pk.status === 'REVOKED' ? now : null,
             revocationReason: pk.revocationReason ?? null,
-            createdBy: request.user!.id,
+          });
+        }
+
+        if (dto.revokedRootKeyIds?.length) {
+          for (const kid of dto.revokedRootKeyIds) {
+            const entry = projectedMap.get(kid);
+            if (entry && entry.role === 'TRUST_ANCHOR') {
+              entry.status = 'REVOKED';
+              entry.revokedAt = now;
+            }
+          }
+        }
+        if (dto.revokedPolicyKeyIds?.length) {
+          for (const kid of dto.revokedPolicyKeyIds) {
+            const entry = projectedMap.get(kid);
+            if (entry && entry.role === 'POLICY_SIGNING') {
+              entry.status = 'REVOKED';
+              entry.revokedAt = now;
+            }
+          }
+        }
+
+        const changeSummary = dto.changeSummary ?? 'Trust bundle published';
+
+        return {
+          projectedKeys: Array.from(projectedMap.values()),
+          changeSummary,
+          extra: undefined,
+          applyDbWrites: async (tx, tenantId, writeNow) => {
+            for (const r of rootInputs) {
+              const pubHex = r.publicKeyHex.toLowerCase();
+              const fp = computePublicKeyFingerprint(pubHex);
+              await tx.policyTrustKey.upsert({
+                where: { organizationId_keyId: { organizationId: orgId, keyId: r.keyId } },
+                update: {
+                  role: 'TRUST_ANCHOR',
+                  publicKeyHex: pubHex,
+                  keyFingerprint: fp,
+                  status: r.status,
+                  notBefore: r.notBefore ? new Date(r.notBefore) : null,
+                  notAfter: r.notAfter ? new Date(r.notAfter) : null,
+                  revokedAt: r.status === 'REVOKED' ? writeNow : null,
+                  revocationReason: r.revocationReason ?? null,
+                },
+                create: {
+                  tenantId,
+                  organizationId: orgId,
+                  keyId: r.keyId,
+                  role: 'TRUST_ANCHOR',
+                  publicKeyHex: pubHex,
+                  keyFingerprint: fp,
+                  status: r.status,
+                  notBefore: r.notBefore ? new Date(r.notBefore) : null,
+                  notAfter: r.notAfter ? new Date(r.notAfter) : null,
+                  revokedAt: r.status === 'REVOKED' ? writeNow : null,
+                  revocationReason: r.revocationReason ?? null,
+                  createdBy: actorId,
+                },
+              });
+            }
+
+            for (const pk of policyInputs) {
+              const pubHex = pk.publicKeyHex.toLowerCase();
+              const fp = computePublicKeyFingerprint(pubHex);
+              await tx.policyTrustKey.upsert({
+                where: { organizationId_keyId: { organizationId: orgId, keyId: pk.keyId } },
+                update: {
+                  role: 'POLICY_SIGNING',
+                  publicKeyHex: pubHex,
+                  keyFingerprint: fp,
+                  status: pk.status,
+                  notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
+                  notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
+                  revokedAt: pk.status === 'REVOKED' ? writeNow : null,
+                  revocationReason: pk.revocationReason ?? null,
+                },
+                create: {
+                  tenantId,
+                  organizationId: orgId,
+                  keyId: pk.keyId,
+                  role: 'POLICY_SIGNING',
+                  publicKeyHex: pubHex,
+                  keyFingerprint: fp,
+                  status: pk.status,
+                  notBefore: pk.notBefore ? new Date(pk.notBefore) : null,
+                  notAfter: pk.notAfter ? new Date(pk.notAfter) : null,
+                  revokedAt: pk.status === 'REVOKED' ? writeNow : null,
+                  revocationReason: pk.revocationReason ?? null,
+                  createdBy: actorId,
+                },
+              });
+            }
+
+            if (dto.revokedRootKeyIds?.length) {
+              await tx.policyTrustKey.updateMany({
+                where: {
+                  organizationId: orgId,
+                  role: 'TRUST_ANCHOR',
+                  keyId: { in: dto.revokedRootKeyIds },
+                },
+                data: { status: 'REVOKED', revokedAt: writeNow },
+              });
+            }
+            if (dto.revokedPolicyKeyIds?.length) {
+              await tx.policyTrustKey.updateMany({
+                where: {
+                  organizationId: orgId,
+                  role: 'POLICY_SIGNING',
+                  keyId: { in: dto.revokedPolicyKeyIds },
+                },
+                data: { status: 'REVOKED', revokedAt: writeNow },
+              });
+            }
           },
-        });
-      }
-
-      if (dto.revokedRootKeyIds?.length) {
-        await tx.policyTrustKey.updateMany({
-          where: {
-            organizationId: orgId,
-            role: 'TRUST_ANCHOR',
-            keyId: { in: dto.revokedRootKeyIds },
-          },
-          data: { status: 'REVOKED', revokedAt: new Date() },
-        });
-      }
-      if (dto.revokedPolicyKeyIds?.length) {
-        await tx.policyTrustKey.updateMany({
-          where: {
-            organizationId: orgId,
-            role: 'POLICY_SIGNING',
-            keyId: { in: dto.revokedPolicyKeyIds },
-          },
-          data: { status: 'REVOKED', revokedAt: new Date() },
-        });
-      }
-
-      const bundle = await this.signAndPersistBundleInTx(tx, {
-        tenantId: rlsCtx.tenantId,
-        organizationId: orgId,
-        actorId: request.user!.id,
-        validityDays: dto.validityDays,
-        changeSummary: dto.changeSummary ?? 'Trust bundle published',
-      });
-
-      await this.deps.auditLogger.log({
-        action: 'TRUST_BUNDLE_PUBLISHED',
-        actorId: request.user!.id,
-        targetId: bundle.id,
-        organizationId: orgId,
-        source: 'WEB',
-        severity: 'INFO',
-        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-        ipAddress: request.ip,
-        details: {
-          bundleId: bundle.id,
-          bundleVersion: bundle.bundleVersion,
-          issuerKeyId: bundle.issuerKeyId,
-          payloadSha256: bundle.payloadSha256,
-          changeSummary: dto.changeSummary ?? 'Trust bundle published',
-        },
-      });
-
-      return bundle;
+          buildAuditDetails: (bundle) => ({
+            bundleId: bundle.id,
+            bundleVersion: bundle.bundleVersion,
+            issuerKeyId: bundle.issuerKeyId,
+            payloadSha256: bundle.payloadSha256,
+            changeSummary,
+          }),
+        };
+      },
     });
 
     await this.publishCachePostCommit(orgId, published);
@@ -618,114 +877,140 @@ export class TrustLifecycleController {
     this.assertNotForgedOrg(orgId, dto.organizationId);
     await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.manage');
 
-    if (!this.deps.trustBundleSigningService.isAvailable()) {
-      throw new TrustBundleSigningUnavailableError();
-    }
+    const actorId = request.user.id;
+    const pubHex = dto.newPublicKeyHex.toLowerCase();
+    const fp = computePublicKeyFingerprint(pubHex);
 
-    const published = await withOrgContextForOrg(this.deps.prisma, orgId, async (tx, rlsCtx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${orgId}`}, 0))`;
+    const { published } = await this.executeStagedTrustBundleMutation({
+      request,
+      reply,
+      orgId,
+      actorId,
+      validityDays: dto.validityDays,
+      auditAction: 'TRUST_KEY_ROTATED',
+      auditSeverity: 'WARNING',
+      projectMutation: ({ existingKeys }) => {
+        const existingConflict = existingKeys.find((k) => k.keyId === dto.newKeyId);
+        if (existingConflict && existingConflict.status === 'REVOKED') {
+          throw new AppError({
+            code: 'REVOKED_KEY_REUSE_PROHIBITED',
+            message: `Cannot reactivate revoked key '${dto.newKeyId}'.`,
+            statusCode: 409,
+          });
+        }
+        if (existingConflict && existingConflict.role !== dto.role) {
+          throw new AppError({
+            code: 'KEY_ROLE_SEPARATION_VIOLATION',
+            message: `Key '${dto.newKeyId}' is already registered under role '${existingConflict.role}'.`,
+            statusCode: 409,
+          });
+        }
 
-      const existingConflict = await tx.policyTrustKey.findUnique({
-        where: { organizationId_keyId: { organizationId: orgId, keyId: dto.newKeyId } },
-      });
-      if (existingConflict && existingConflict.status === 'REVOKED') {
-        throw new AppError({
-          code: 'REVOKED_KEY_REUSE_PROHIBITED',
-          message: `Cannot reactivate revoked key '${dto.newKeyId}'.`,
-          statusCode: 409,
-        });
-      }
-      if (existingConflict && existingConflict.role !== dto.role) {
-        throw new AppError({
-          code: 'KEY_ROLE_SEPARATION_VIOLATION',
-          message: `Key '${dto.newKeyId}' is already registered under role '${existingConflict.role}'.`,
-          statusCode: 409,
-        });
-      }
+        const pubReuse = existingKeys.find(
+          (k) => k.publicKeyHex.toLowerCase() === pubHex && k.role !== dto.role,
+        );
+        if (pubReuse) {
+          throw new AppError({
+            code: 'KEY_ROLE_SEPARATION_VIOLATION',
+            message:
+              'Public key material cannot be shared between TRUST_ANCHOR and POLICY_SIGNING roles.',
+            statusCode: 409,
+          });
+        }
 
-      const pubHex = dto.newPublicKeyHex.toLowerCase();
-      const pubReuse = await tx.policyTrustKey.findFirst({
-        where: {
-          organizationId: orgId,
-          publicKeyHex: pubHex,
-          role: { not: dto.role },
-        },
-      });
-      if (pubReuse) {
-        throw new AppError({
-          code: 'KEY_ROLE_SEPARATION_VIOLATION',
-          message:
-            'Public key material cannot be shared between TRUST_ANCHOR and POLICY_SIGNING roles.',
-          statusCode: 409,
-        });
-      }
+        const retireSet = new Set(dto.retireKeyIds);
+        const projectedMap = new Map<
+          string,
+          {
+            keyId: string;
+            role: TrustKeyRole;
+            publicKeyHex: string;
+            status: TrustKeyStatus;
+            notBefore: Date | null;
+            notAfter: Date | null;
+            revokedAt: Date | null;
+            revocationReason: string | null;
+          }
+        >();
 
-      const fp = computePublicKeyFingerprint(pubHex);
-      await tx.policyTrustKey.upsert({
-        where: { organizationId_keyId: { organizationId: orgId, keyId: dto.newKeyId } },
-        update: {
-          publicKeyHex: pubHex,
-          keyFingerprint: fp,
-          status: dto.newStatus,
-          notBefore: dto.notBefore ? new Date(dto.notBefore) : null,
-          notAfter: dto.notAfter ? new Date(dto.notAfter) : null,
-        },
-        create: {
-          tenantId: rlsCtx.tenantId,
-          organizationId: orgId,
+        for (const row of existingKeys) {
+          const shouldRetire =
+            row.role === dto.role && retireSet.has(row.keyId) && row.status !== 'REVOKED';
+          projectedMap.set(row.keyId, {
+            keyId: row.keyId,
+            role: row.role,
+            publicKeyHex: row.publicKeyHex.toLowerCase(),
+            status: shouldRetire ? 'RETIRED' : row.status,
+            notBefore: row.notBefore,
+            notAfter: row.notAfter,
+            revokedAt: row.revokedAt,
+            revocationReason: row.revocationReason,
+          });
+        }
+
+        projectedMap.set(dto.newKeyId, {
           keyId: dto.newKeyId,
           role: dto.role,
           publicKeyHex: pubHex,
-          keyFingerprint: fp,
           status: dto.newStatus,
           notBefore: dto.notBefore ? new Date(dto.notBefore) : null,
           notAfter: dto.notAfter ? new Date(dto.notAfter) : null,
-          createdBy: request.user!.id,
-        },
-      });
-
-      if (dto.retireKeyIds.length > 0) {
-        await tx.policyTrustKey.updateMany({
-          where: {
-            organizationId: orgId,
-            role: dto.role,
-            keyId: { in: dto.retireKeyIds },
-            status: { not: 'REVOKED' },
-          },
-          data: { status: 'RETIRED' },
+          revokedAt: null,
+          revocationReason: null,
         });
-      }
 
-      const bundle = await this.signAndPersistBundleInTx(tx, {
-        tenantId: rlsCtx.tenantId,
-        organizationId: orgId,
-        actorId: request.user!.id,
-        validityDays: dto.validityDays,
-        changeSummary: `Key rotation (${dto.role}): +${dto.newKeyId} (${dto.reason})`,
-      });
+        return {
+          projectedKeys: Array.from(projectedMap.values()),
+          changeSummary: `Key rotation (${dto.role}): +${dto.newKeyId} (${dto.reason})`,
+          extra: undefined,
+          applyDbWrites: async (tx, tenantId) => {
+            await tx.policyTrustKey.upsert({
+              where: { organizationId_keyId: { organizationId: orgId, keyId: dto.newKeyId } },
+              update: {
+                publicKeyHex: pubHex,
+                keyFingerprint: fp,
+                status: dto.newStatus,
+                notBefore: dto.notBefore ? new Date(dto.notBefore) : null,
+                notAfter: dto.notAfter ? new Date(dto.notAfter) : null,
+              },
+              create: {
+                tenantId,
+                organizationId: orgId,
+                keyId: dto.newKeyId,
+                role: dto.role,
+                publicKeyHex: pubHex,
+                keyFingerprint: fp,
+                status: dto.newStatus,
+                notBefore: dto.notBefore ? new Date(dto.notBefore) : null,
+                notAfter: dto.notAfter ? new Date(dto.notAfter) : null,
+                createdBy: actorId,
+              },
+            });
 
-      await this.deps.auditLogger.log({
-        action: 'TRUST_KEY_ROTATED',
-        actorId: request.user!.id,
-        targetId: bundle.id,
-        organizationId: orgId,
-        source: 'WEB',
-        severity: 'WARNING',
-        correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-        ipAddress: request.ip,
-        details: {
-          role: dto.role,
-          newKeyId: dto.newKeyId,
-          newKeyFingerprint: fp,
-          newStatus: dto.newStatus,
-          retiredKeyIds: dto.retireKeyIds,
-          bundleVersion: bundle.bundleVersion,
-          issuerKeyId: bundle.issuerKeyId,
-          reason: dto.reason,
-        },
-      });
-
-      return bundle;
+            if (dto.retireKeyIds.length > 0) {
+              await tx.policyTrustKey.updateMany({
+                where: {
+                  organizationId: orgId,
+                  role: dto.role,
+                  keyId: { in: dto.retireKeyIds },
+                  status: { not: 'REVOKED' },
+                },
+                data: { status: 'RETIRED' },
+              });
+            }
+          },
+          buildAuditDetails: (bundle) => ({
+            role: dto.role,
+            newKeyId: dto.newKeyId,
+            newKeyFingerprint: fp,
+            newStatus: dto.newStatus,
+            retiredKeyIds: dto.retireKeyIds,
+            bundleVersion: bundle.bundleVersion,
+            issuerKeyId: bundle.issuerKeyId,
+            reason: dto.reason,
+          }),
+        };
+      },
     });
 
     await this.publishCachePostCommit(orgId, published);
@@ -750,71 +1035,79 @@ export class TrustLifecycleController {
     this.assertNotForgedOrg(orgId, dto.organizationId);
     await this.assertOrgScopedTrustAdmin(request.user.id, orgId, 'policies.manage');
 
-    if (!this.deps.trustBundleSigningService.isAvailable()) {
-      throw new TrustBundleSigningUnavailableError();
-    }
+    const actorId = request.user.id;
 
-    const { published, revokedRole } = await withOrgContextForOrg(
-      this.deps.prisma,
-      orgId,
-      async (tx, rlsCtx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${orgId}`}, 0))`;
+    const { published, extra: revokedRole } =
+      await this.executeStagedTrustBundleMutation<TrustKeyRole>({
+        request,
+        reply,
+        orgId,
+        actorId,
+        validityDays: dto.validityDays,
+        auditAction: 'TRUST_KEY_REVOKED',
+        auditSeverity: 'CRITICAL',
+        projectMutation: ({ existingKeys, now }) => {
+          const keyRecord = existingKeys.find((k) => k.keyId === keyId);
+          if (!keyRecord) {
+            throw new AppError({
+              code: 'TRUST_KEY_NOT_FOUND',
+              message: `Trust key '${keyId}' was not found in this organization.`,
+              statusCode: 404,
+            });
+          }
 
-        const keyRecord = await tx.policyTrustKey.findUnique({
-          where: { organizationId_keyId: { organizationId: orgId, keyId } },
-        });
-        if (!keyRecord) {
-          throw new AppError({
-            code: 'TRUST_KEY_NOT_FOUND',
-            message: `Trust key '${keyId}' was not found in this organization.`,
-            statusCode: 404,
-          });
-        }
+          const projectedKeys = existingKeys.map((row) =>
+            row.id === keyRecord.id
+              ? {
+                  keyId: row.keyId,
+                  role: row.role,
+                  publicKeyHex: row.publicKeyHex.toLowerCase(),
+                  status: 'REVOKED' as TrustKeyStatus,
+                  notBefore: row.notBefore,
+                  notAfter: row.notAfter,
+                  revokedAt: now,
+                  revocationReason: dto.reason,
+                }
+              : {
+                  keyId: row.keyId,
+                  role: row.role,
+                  publicKeyHex: row.publicKeyHex.toLowerCase(),
+                  status: row.status,
+                  notBefore: row.notBefore,
+                  notAfter: row.notAfter,
+                  revokedAt: row.revokedAt,
+                  revocationReason: row.revocationReason,
+                },
+          );
 
-        await tx.policyTrustKey.update({
-          where: { id: keyRecord.id },
-          data: {
-            status: 'REVOKED',
-            revokedAt: new Date(),
-            revocationReason: dto.reason,
-          },
-        });
-
-        // signAndPersistBundleInTx enforces >= 1 ACTIVE non-revoked trust anchor —
-        // revoking the sole active trust anchor rolls back automatically with 400!
-        const bundle = await this.signAndPersistBundleInTx(tx, {
-          tenantId: rlsCtx.tenantId,
-          organizationId: orgId,
-          actorId: request.user!.id,
-          validityDays: dto.validityDays,
-          changeSummary: `Key revoked (${keyRecord.role}): ${keyId} (${dto.reason})`,
-        });
-
-        await this.deps.auditLogger.log({
-          action: 'TRUST_KEY_REVOKED',
-          actorId: request.user!.id,
-          targetId: bundle.id,
-          organizationId: orgId,
-          source: 'WEB',
-          severity: 'CRITICAL',
-          correlationId: (request.headers['x-correlation-id'] as string) ?? null,
-          ipAddress: request.ip,
-          details: {
-            revokedKeyId: keyId,
-            role: keyRecord.role,
-            keyFingerprint: keyRecord.keyFingerprint,
-            bundleVersion: bundle.bundleVersion,
-            issuerKeyId: bundle.issuerKeyId,
-            reason: dto.reason,
-          },
-        });
-
-        return { published: bundle, revokedRole: keyRecord.role };
-      },
-    );
+          return {
+            projectedKeys,
+            changeSummary: `Key revoked (${keyRecord.role}): ${keyId} (${dto.reason})`,
+            extra: keyRecord.role,
+            applyDbWrites: async (tx, _tenantId, writeNow) => {
+              await tx.policyTrustKey.update({
+                where: { id: keyRecord.id },
+                data: {
+                  status: 'REVOKED',
+                  revokedAt: writeNow,
+                  revocationReason: dto.reason,
+                },
+              });
+            },
+            buildAuditDetails: (bundle) => ({
+              revokedKeyId: keyId,
+              role: keyRecord.role,
+              keyFingerprint: keyRecord.keyFingerprint,
+              bundleVersion: bundle.bundleVersion,
+              issuerKeyId: bundle.issuerKeyId,
+              reason: dto.reason,
+            }),
+          };
+        },
+      });
 
     // If the revoked operational key matches this node's active PolicySigningService key,
-    // fail closed immediately in memory as well.
+    // fail closed immediately in memory as well (cross-replica fan-out deferred post-T0M.31).
     if (revokedRole === 'POLICY_SIGNING') {
       const activePolicyMeta = this.deps.policySigningService.getPublicMetadata();
       if (activePolicyMeta.keyId === keyId) {

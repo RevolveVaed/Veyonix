@@ -9,6 +9,7 @@ import {
   type PolicySigningService,
 } from '../../infrastructure/crypto/PolicySigningService';
 import { computePolicyConfigurationHash } from '../../infrastructure/crypto/PolicyEnvelopeCrypto';
+import { createRequestSigningSignal } from '../../infrastructure/crypto/request-abort-signal';
 import type {
   CompiledPolicyRollbackMetadata,
   PolicyRollbackAuthorization,
@@ -129,16 +130,31 @@ export class AgentPolicyController {
     const effectivePolicyVersion = policy.effectivePolicyVersion ?? policy.version;
     const rollbackAuth = extractWireRollbackAuthorization(policy.rollbackMetadata);
 
-    const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
-      policyId: policy.id,
-      policyVersion: effectivePolicyVersion,
-      sequence: policy.version,
-      organizationId: device.organizationId,
-      deviceId,
-      configuration,
-      compiledAt: compiledAtIso,
-      ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
-    });
+    const signingSignal = createRequestSigningSignal(request, reply);
+    let envelope: Awaited<ReturnType<PolicySigningService['signDevicePolicy']>>['envelope'];
+    let policyHash: string;
+    try {
+      const signed = await this.deps.policySigningService.signDevicePolicy(
+        {
+          policyId: policy.id,
+          policyVersion: effectivePolicyVersion,
+          sequence: policy.version,
+          organizationId: device.organizationId,
+          deviceId,
+          configuration,
+          compiledAt: compiledAtIso,
+          ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
+        },
+        {
+          signal: signingSignal.signal,
+          correlationId: signingSignal.correlationId,
+        },
+      );
+      envelope = signed.envelope;
+      policyHash = signed.policyHash;
+    } finally {
+      signingSignal.cleanup();
+    }
 
     await reply.status(200).send({
       success: true,

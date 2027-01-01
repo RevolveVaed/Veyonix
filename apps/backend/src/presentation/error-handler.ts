@@ -22,6 +22,12 @@ function getSafePublicSigningMessage(code: string): string {
   switch (code) {
     case 'OFFLINE_SIGNING_REQUIRED':
       return 'Trust Anchor signing requires an offline air-gapped ceremony; online signing is prohibited.';
+    case 'SIGNING_PROVIDER_TIMEOUT':
+      return 'Signing provider operation timed out; refusing unsigned operation and local fallback.';
+    case 'SIGNING_PROVIDER_CANCELLED':
+      return 'Signing operation cancelled by caller.';
+    case 'SIGNING_PROVIDER_CLOSED':
+      return 'Signing provider is shutting down; refusing unsigned operation.';
     case 'SIGNING_PROVIDER_SELF_VERIFICATION_FAILED':
       return 'External signing service failed cryptographic verification; refusing unsigned delivery.';
     case 'SIGNING_PROVIDER_KEY_REVOKED':

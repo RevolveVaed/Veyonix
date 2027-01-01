@@ -781,9 +781,11 @@ describe('VEYONIX-T0M.30 Phase B — Production Custody, Dev-Key, Cross-Role & O
       ],
       revokedPolicyKeyIds: [],
     };
-    expect(() => offlineSvc.signBundle(samplePayload)).toThrow(TrustBundleSigningUnavailableError);
+    await expect(offlineSvc.signBundle(samplePayload)).rejects.toThrow(
+      TrustBundleSigningUnavailableError,
+    );
     try {
-      offlineSvc.signBundle(samplePayload);
+      await offlineSvc.signBundle(samplePayload);
     } catch (err) {
       expect(err).toBeInstanceOf(TrustBundleSigningUnavailableError);
       expect((err as TrustBundleSigningUnavailableError).code).toBe('OFFLINE_SIGNING_REQUIRED');

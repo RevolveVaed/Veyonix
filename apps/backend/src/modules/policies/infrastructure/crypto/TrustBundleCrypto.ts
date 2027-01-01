@@ -473,10 +473,22 @@ export interface SignTrustBundleInput {
   payload: TrustBundlePayload;
 }
 
-export function signTrustBundleEnvelope(input: SignTrustBundleInput): {
-  envelope: SignedTrustBundleEnvelope;
+export interface PreparedTrustBundleSigningData {
+  issuerKeyId: string;
+  canonicalPayload: string;
   payloadSha256: string;
-} {
+  signingMessage: Buffer;
+}
+
+/**
+ * Validates and deterministically canonicalizes a `TrustBundlePayload`, returning
+ * the exact `VEYONIX-TRUST-BUNDLE-V1` transcript without requiring private key material
+ * (T0M.31 async provider boundary).
+ */
+export function prepareTrustBundleForSigning(input: {
+  issuerKeyId: string;
+  payload: TrustBundlePayload;
+}): PreparedTrustBundleSigningData {
   validateKeyIdStrict(input.issuerKeyId, 'issuerKeyId');
   const normalizedPayload = validateAndNormalizePayload(input.payload);
   const canonicalPayload = canonicalJsonStringify(normalizedPayload);
@@ -488,19 +500,48 @@ export function signTrustBundleEnvelope(input: SignTrustBundleInput): {
     input.issuerKeyId,
     payloadBuf,
   );
+
+  return {
+    issuerKeyId: input.issuerKeyId,
+    canonicalPayload,
+    payloadSha256,
+    signingMessage,
+  };
+}
+
+export function assembleSignedTrustBundleEnvelope(params: {
+  issuerKeyId: string;
+  canonicalPayload: string;
+  signatureHex: string;
+}): SignedTrustBundleEnvelope {
+  return {
+    formatVersion: TRUST_BUNDLE_FORMAT_V1,
+    signingDomain: TRUST_BUNDLE_DOMAIN_V1,
+    issuerKeyId: params.issuerKeyId,
+    payload: params.canonicalPayload,
+    signature: params.signatureHex,
+  };
+}
+
+export function signTrustBundleEnvelope(input: SignTrustBundleInput): {
+  envelope: SignedTrustBundleEnvelope;
+  payloadSha256: string;
+} {
+  const prepared = prepareTrustBundleForSigning({
+    issuerKeyId: input.issuerKeyId,
+    payload: input.payload,
+  });
   const signatureHex = crypto
-    .sign(null, signingMessage, input.signingKey.privateKeyObject)
+    .sign(null, prepared.signingMessage, input.signingKey.privateKeyObject)
     .toString('hex');
 
   return {
-    envelope: {
-      formatVersion: TRUST_BUNDLE_FORMAT_V1,
-      signingDomain: TRUST_BUNDLE_DOMAIN_V1,
-      issuerKeyId: input.issuerKeyId,
-      payload: canonicalPayload,
-      signature: signatureHex,
-    },
-    payloadSha256,
+    envelope: assembleSignedTrustBundleEnvelope({
+      issuerKeyId: prepared.issuerKeyId,
+      canonicalPayload: prepared.canonicalPayload,
+      signatureHex,
+    }),
+    payloadSha256: prepared.payloadSha256,
   };
 }
 

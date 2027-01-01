@@ -33,6 +33,7 @@ import {
   type PolicySigningService,
 } from '../../../policies/infrastructure/crypto/PolicySigningService';
 import { computePolicyConfigurationHash } from '../../../policies/infrastructure/crypto/PolicyEnvelopeCrypto';
+import { createRequestSigningSignal } from '../../../policies/infrastructure/crypto/request-abort-signal';
 import type {
   CachedSignedTrustBundle,
   RedisTrustBundleCache,
@@ -675,16 +676,31 @@ export class AgentApiController {
       }
     }
 
-    const { envelope, policyHash } = this.deps.policySigningService.signDevicePolicy({
-      policyId,
-      policyVersion: effectivePolicyVersion,
-      sequence,
-      organizationId: device.organizationId,
-      deviceId,
-      configuration,
-      compiledAt: compiledAtIso,
-      ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
-    });
+    const signingSignal = createRequestSigningSignal(request, reply);
+    let envelope: Awaited<ReturnType<PolicySigningService['signDevicePolicy']>>['envelope'];
+    let policyHash: string;
+    try {
+      const signed = await this.deps.policySigningService.signDevicePolicy(
+        {
+          policyId,
+          policyVersion: effectivePolicyVersion,
+          sequence,
+          organizationId: device.organizationId,
+          deviceId,
+          configuration,
+          compiledAt: compiledAtIso,
+          ...(rollbackAuth ? { rollback: rollbackAuth } : {}),
+        },
+        {
+          signal: signingSignal.signal,
+          correlationId: signingSignal.correlationId,
+        },
+      );
+      envelope = signed.envelope;
+      policyHash = signed.policyHash;
+    } finally {
+      signingSignal.cleanup();
+    }
 
     void reply.header('ETag', `"${policyHash}"`);
     await reply.status(200).send({

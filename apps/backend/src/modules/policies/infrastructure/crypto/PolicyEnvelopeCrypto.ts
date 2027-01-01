@@ -477,10 +477,23 @@ export interface SignPolicyEnvelopeInput {
   rollback?: PolicyRollbackAuthorization;
 }
 
+export type PreparePolicyEnvelopeInput = Omit<SignPolicyEnvelopeInput, 'signingKey'>;
+
+export interface PreparedPolicyEnvelopeSigningData {
+  keyId: string;
+  policyHash: string;
+  payloadCanonical: string;
+  signingMessage: Buffer;
+}
+
 /**
- * Signs a canonical `PolicyEnvelopePayload` into a `VEYONIX-POLICY-ENVELOPE-V1` envelope.
+ * Validates and deterministically canonicalizes a `PolicyEnvelopePayload`, returning
+ * the exact length-prefixed `VEYONIX-POLICY-ENVELOPE-V1` signing transcript bytes
+ * without requiring private key material (T0M.31 async provider boundary).
  */
-export function signPolicyEnvelope(input: SignPolicyEnvelopeInput): SignedPolicyEnvelope {
+export function preparePolicyEnvelopeForSigning(
+  input: PreparePolicyEnvelopeInput,
+): PreparedPolicyEnvelopeSigningData {
   validatePolicyKeyId(input.keyId);
 
   if (input.scope === 'DEVICE' && (!input.deviceId || !input.deviceId.trim())) {
@@ -535,17 +548,43 @@ export function signPolicyEnvelope(input: SignPolicyEnvelopeInput): SignedPolicy
     input.keyId,
     Buffer.from(payloadCanonical, 'utf8'),
   );
-  const signatureHex = crypto
-    .sign(null, signingMessage, input.signingKey.privateKeyObject)
-    .toString('hex');
 
+  return {
+    keyId: input.keyId,
+    policyHash,
+    payloadCanonical,
+    signingMessage,
+  };
+}
+
+export function assembleSignedPolicyEnvelope(params: {
+  keyId: string;
+  payloadCanonical: string;
+  signatureHex: string;
+}): SignedPolicyEnvelope {
   return {
     formatVersion: POLICY_ENVELOPE_FORMAT_V1,
     signingDomain: POLICY_ENVELOPE_DOMAIN_V1,
-    keyId: input.keyId,
-    payload: payloadCanonical,
-    signature: signatureHex,
+    keyId: params.keyId,
+    payload: params.payloadCanonical,
+    signature: params.signatureHex,
   };
+}
+
+/**
+ * Signs a canonical `PolicyEnvelopePayload` into a `VEYONIX-POLICY-ENVELOPE-V1` envelope.
+ */
+export function signPolicyEnvelope(input: SignPolicyEnvelopeInput): SignedPolicyEnvelope {
+  const prepared = preparePolicyEnvelopeForSigning(input);
+  const signatureHex = crypto
+    .sign(null, prepared.signingMessage, input.signingKey.privateKeyObject)
+    .toString('hex');
+
+  return assembleSignedPolicyEnvelope({
+    keyId: prepared.keyId,
+    payloadCanonical: prepared.payloadCanonical,
+    signatureHex,
+  });
 }
 
 function verifyEd25519RawHex(publicKeyHex: string, message: Buffer, signatureHex: string): boolean {

@@ -1,17 +1,188 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PrismaClient } from '@/generated/prisma/client';
 import Redis from 'ioredis';
 import { env } from '@config/index';
+import type { PolicySigningService } from '@modules/policies/infrastructure/crypto/PolicySigningService';
+import type { TrustBundleSigningService } from '@modules/policies/infrastructure/crypto/TrustBundleSigningService';
+import type {
+  SigningProviderHealth,
+  SigningProviderKind,
+  SigningProviderStatus,
+} from '@modules/policies/infrastructure/crypto/SigningProvider';
+
+const SIGNING_HEALTH_PROBE_TIMEOUT_MS = 2000;
+
+interface RedactedSigningProbeSummary {
+  providerKind: SigningProviderKind;
+  hardwareBacked: boolean;
+  status: SigningProviderStatus;
+  available: boolean;
+  keyId: string | null;
+  keyFingerprint: string | null;
+  mandatory: boolean;
+  latencyMs: number;
+}
+
+function redactSigningHealth(
+  health: SigningProviderHealth,
+  mandatory: boolean,
+  latencyMs: number,
+): RedactedSigningProbeSummary {
+  return {
+    providerKind: health.providerKind,
+    hardwareBacked: health.hardwareBacked,
+    status: health.status,
+    available: health.available,
+    keyId: health.keyId,
+    keyFingerprint: health.keyFingerprint,
+    mandatory,
+    latencyMs,
+  };
+}
+
+function resolveOptional<T>(request: FastifyRequest, key: string): T | null {
+  try {
+    if (
+      request.container &&
+      typeof request.container.hasRegistration === 'function' &&
+      !request.container.hasRegistration(key)
+    ) {
+      return null;
+    }
+    return request.container.resolve<T>(key);
+  } catch {
+    return null;
+  }
+}
+
+async function probeSigningProviders(request: FastifyRequest): Promise<{
+  policySigning: {
+    check: 'ok' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedSigningProbeSummary;
+  } | null;
+  trustAnchor: {
+    check: 'ok' | 'offline-only' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedSigningProbeSummary;
+  } | null;
+}> {
+  const policySvc = resolveOptional<PolicySigningService>(request, 'policySigningService');
+  const trustSvc = resolveOptional<TrustBundleSigningService>(request, 'trustBundleSigningService');
+
+  let policySigning: {
+    check: 'ok' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedSigningProbeSummary;
+  } | null = null;
+
+  if (policySvc) {
+    const mandatory = policySvc.isReadinessMandatory();
+    const t0 = Date.now();
+    try {
+      const health = await policySvc.getProviderHealth({
+        timeoutMs: SIGNING_HEALTH_PROBE_TIMEOUT_MS,
+      });
+      const latencyMs = Date.now() - t0;
+      const summary = redactSigningHealth(health, mandatory, latencyMs);
+      if (health.status === 'HEALTHY') {
+        policySigning = { check: 'ok', ready: true, started: true, summary };
+      } else if (!mandatory) {
+        policySigning = { check: 'unconfigured', ready: true, started: true, summary };
+      } else {
+        policySigning = {
+          check: 'error',
+          ready: false,
+          started: health.status !== 'UNINITIALIZED',
+          summary,
+        };
+      }
+    } catch {
+      const latencyMs = Date.now() - t0;
+      policySigning = {
+        check: mandatory ? 'error' : 'unconfigured',
+        ready: !mandatory,
+        started: !mandatory,
+        summary: {
+          providerKind: policySvc.getProviderKind(),
+          hardwareBacked: false,
+          status: 'UNAVAILABLE',
+          available: false,
+          keyId: null,
+          keyFingerprint: null,
+          mandatory,
+          latencyMs,
+        },
+      };
+    }
+  }
+
+  let trustAnchor: {
+    check: 'ok' | 'offline-only' | 'unconfigured' | 'error';
+    ready: boolean;
+    started: boolean;
+    summary: RedactedSigningProbeSummary;
+  } | null = null;
+
+  if (trustSvc) {
+    const mandatory = trustSvc.isReadinessMandatory();
+    const t0 = Date.now();
+    try {
+      const health = await trustSvc.getProviderHealth({
+        timeoutMs: SIGNING_HEALTH_PROBE_TIMEOUT_MS,
+      });
+      const latencyMs = Date.now() - t0;
+      const summary = redactSigningHealth(health, mandatory, latencyMs);
+      if (health.status === 'HEALTHY') {
+        trustAnchor = { check: 'ok', ready: true, started: true, summary };
+      } else if (health.status === 'OFFLINE_ONLY') {
+        trustAnchor = { check: 'offline-only', ready: true, started: true, summary };
+      } else if (!mandatory) {
+        trustAnchor = { check: 'unconfigured', ready: true, started: true, summary };
+      } else {
+        trustAnchor = {
+          check: 'error',
+          ready: false,
+          started: health.status !== 'UNINITIALIZED',
+          summary,
+        };
+      }
+    } catch {
+      const latencyMs = Date.now() - t0;
+      trustAnchor = {
+        check: mandatory ? 'error' : 'unconfigured',
+        ready: !mandatory,
+        started: !mandatory,
+        summary: {
+          providerKind: trustSvc.getProviderKind(),
+          hardwareBacked: false,
+          status: 'UNAVAILABLE',
+          available: false,
+          keyId: null,
+          keyFingerprint: null,
+          mandatory,
+          latencyMs,
+        },
+      };
+    }
+  }
+
+  return { policySigning, trustAnchor };
+}
 
 /**
  * Health Check Routes
  *
- * GET /health         — Overall health summary
- * GET /health/ready   — Kubernetes readiness probe
- * GET /health/live    — Kubernetes liveness probe
+ * GET /health         — Overall health summary (DB, Redis, signing providers)
+ * GET /health/ready   — Kubernetes readiness probe (fails closed when mandatory signing provider is unhealthy)
+ * GET /health/startup — Kubernetes startup probe (DB + mandatory signing provider initialization)
+ * GET /health/live    — Kubernetes liveness probe (dependency-free process liveness)
  */
 export async function healthRoutes(app: FastifyInstance): Promise<void> {
-  // Liveness — is the process alive? (Exempt from Redis rate limiter so Redis outage never causes K8s CrashLoopBackOff — T0K-BE-013)
+  // Liveness — is the process alive? (Exempt from Redis rate limiter and dependency checks so external outages never cause K8s CrashLoopBackOff — T0K-BE-013 / T0M.31)
   app.get(
     '/live',
     {
@@ -36,7 +207,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // Readiness — are all dependencies ready? (Exempt from Redis rate limiter so probe always returns accurate dependency status)
+  // Readiness — are all required dependencies ready? (Exempt from Redis rate limiter)
   app.get(
     '/ready',
     {
@@ -44,11 +215,12 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         tags: ['Health'],
         summary: 'Readiness probe',
-        description: 'Checks DB and Redis connectivity. Used by Kubernetes.',
+        description:
+          'Checks DB, Redis, WebSocket subscriber, and configured signing provider readiness. Used by Kubernetes.',
       },
     },
     async (request, reply) => {
-      const checks: Record<string, 'ok' | 'error'> = {};
+      const checks: Record<string, 'ok' | 'error' | 'offline-only' | 'unconfigured'> = {};
       let isReady = true;
 
       // Check PostgreSQL
@@ -80,16 +252,35 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      // Check configured/mandatory Ed25519 signing providers (T0M.31 — redacted metadata only)
+      const signingProbes = await probeSigningProviders(request);
+      const signing: Record<string, RedactedSigningProbeSummary> = {};
+      if (signingProbes.policySigning) {
+        checks['policySigning'] = signingProbes.policySigning.check;
+        signing['policySigning'] = signingProbes.policySigning.summary;
+        if (!signingProbes.policySigning.ready) {
+          isReady = false;
+        }
+      }
+      if (signingProbes.trustAnchor) {
+        checks['trustAnchor'] = signingProbes.trustAnchor.check;
+        signing['trustAnchor'] = signingProbes.trustAnchor.summary;
+        if (!signingProbes.trustAnchor.ready) {
+          isReady = false;
+        }
+      }
+
       const statusCode = isReady ? 200 : 503;
       await reply.status(statusCode).send({
         status: isReady ? 'ready' : 'not-ready',
         checks,
+        ...(Object.keys(signing).length > 0 ? { signing } : {}),
         timestamp: new Date().toISOString(),
       });
     },
   );
 
-  // Startup — is the app fully initialized?
+  // Startup — is the app fully initialized (including mandatory signing providers)?
   app.get(
     '/startup',
     {
@@ -97,7 +288,8 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         tags: ['Health'],
         summary: 'Startup probe',
-        description: 'Verifies DB and Cache connection initialization on startup.',
+        description:
+          'Verifies DB connection and mandatory signing provider initialization on startup.',
         response: {
           200: {
             type: 'object',
@@ -120,6 +312,16 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       try {
         const prisma = request.container.resolve<PrismaClient>('prisma');
         await prisma.$queryRaw`SELECT 1`;
+
+        const signingProbes = await probeSigningProviders(request);
+        if (
+          (signingProbes.policySigning && !signingProbes.policySigning.started) ||
+          (signingProbes.trustAnchor && !signingProbes.trustAnchor.started)
+        ) {
+          await reply.status(503).send({ status: 'starting', timestamp: new Date().toISOString() });
+          return;
+        }
+
         await reply.send({ status: 'started', timestamp: new Date().toISOString() });
       } catch {
         await reply.status(503).send({ status: 'starting', timestamp: new Date().toISOString() });
@@ -134,12 +336,22 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         tags: ['Health'],
         summary: 'Health check',
-        description: 'Returns overall system health with dependency status.',
+        description: 'Returns overall system health with redacted dependency status.',
       },
     },
     async (request, reply) => {
       const start = Date.now();
-      const dependencies: Record<string, { status: string; latencyMs?: number }> = {};
+      const dependencies: Record<
+        string,
+        {
+          status: string;
+          latencyMs?: number;
+          providerKind?: SigningProviderKind;
+          hardwareBacked?: boolean;
+          providerStatus?: SigningProviderStatus;
+          keyId?: string | null;
+        }
+      > = {};
 
       let isHealthy = true;
 
@@ -163,6 +375,35 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       } catch {
         dependencies['redis'] = { status: 'error' };
         isHealthy = false;
+      }
+
+      // Redacted signing provider status (T0M.31)
+      const signingProbes = await probeSigningProviders(request);
+      if (signingProbes.policySigning) {
+        dependencies['policySigning'] = {
+          status: signingProbes.policySigning.check,
+          latencyMs: signingProbes.policySigning.summary.latencyMs,
+          providerKind: signingProbes.policySigning.summary.providerKind,
+          hardwareBacked: signingProbes.policySigning.summary.hardwareBacked,
+          providerStatus: signingProbes.policySigning.summary.status,
+          keyId: signingProbes.policySigning.summary.keyId,
+        };
+        if (!signingProbes.policySigning.ready) {
+          isHealthy = false;
+        }
+      }
+      if (signingProbes.trustAnchor) {
+        dependencies['trustAnchor'] = {
+          status: signingProbes.trustAnchor.check,
+          latencyMs: signingProbes.trustAnchor.summary.latencyMs,
+          providerKind: signingProbes.trustAnchor.summary.providerKind,
+          hardwareBacked: signingProbes.trustAnchor.summary.hardwareBacked,
+          providerStatus: signingProbes.trustAnchor.summary.status,
+          keyId: signingProbes.trustAnchor.summary.keyId,
+        };
+        if (!signingProbes.trustAnchor.ready) {
+          isHealthy = false;
+        }
       }
 
       await reply.status(isHealthy ? 200 : 503).send({
