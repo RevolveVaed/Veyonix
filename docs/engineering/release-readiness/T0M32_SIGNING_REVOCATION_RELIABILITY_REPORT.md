@@ -144,14 +144,15 @@ Veyonix explicitly implements **two** clearly bounded consistency tiers and **do
 
 Integrated into `apps/backend/src/modules/metrics/metrics.registry.ts` and exposed exclusively on the existing `createOpsAuthMiddleware`-protected `GET /metrics` route (`401` unauthenticated, `403` non-`SUPER_ADMIN` without `X-Metrics-Token`):
 
-| Metric                                              | Type      | Closed-Enum Labels                                                                                                                                                                                                             |
-| --------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `veyonix_signing_operations_total`                  | Counter   | `role`, `provider`, `outcome`, `error_code` (whitelisted closed set with `other` fallback)                                                                                                                                     |
-| `veyonix_signing_duration_seconds`                  | Histogram | `role`, `provider`                                                                                                                                                                                                             |
-| `veyonix_signing_provider_up`                       | Gauge     | `role`, `provider` (`1` = healthy or intentional offline-only, `0` = unavailable)                                                                                                                                              |
-| `veyonix_signing_revocation_events_total`           | Counter   | `outcome` (`published`, `publish_failed`, `applied`, `duplicate`, `already_revoked`, `not_revoked_in_db`, `fingerprint_mismatch`, `unknown_org`, `malformed`, `unsupported_version`, `oversized`, `db_error`, `handler_error`) |
-| `veyonix_signing_reconciliation_total`              | Counter   | `trigger` (`startup`, `reconnect`, `staleness`, `event`), `outcome` (`ok`, `revoked`, `error`)                                                                                                                                 |
-| `veyonix_signing_revocation_sync_staleness_seconds` | Gauge     | _(none)_                                                                                                                                                                                                                       |
+| Metric                                                    | Type      | Closed-Enum Labels                                                                                                                                                                                                             |
+| --------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `veyonix_signing_operations_total`                        | Counter   | `role`, `provider`, `outcome`, `error_code` (whitelisted closed set with `other` fallback)                                                                                                                                     |
+| `veyonix_signing_duration_seconds`                        | Histogram | `role`, `provider`                                                                                                                                                                                                             |
+| `veyonix_signing_provider_up`                             | Gauge     | `role`, `provider` (`1` = healthy or intentional offline-only, `0` = unavailable)                                                                                                                                              |
+| `veyonix_signing_revocation_events_total`                 | Counter   | `outcome` (`published`, `publish_failed`, `applied`, `duplicate`, `already_revoked`, `not_revoked_in_db`, `fingerprint_mismatch`, `unknown_org`, `malformed`, `unsupported_version`, `oversized`, `db_error`, `handler_error`) |
+| `veyonix_signing_reconciliation_total`                    | Counter   | `trigger` (`startup`, `reconnect`, `staleness`, `event`), `outcome` (`success`, `revoked_found`, `failure`)                                                                                                                    |
+| `veyonix_signing_revocation_subscriber_transitions_total` | Counter   | `transition` (`initial_connect_attempt`, `initial_connect_failed`, `subscribed`, `reconnect_attempt`, `reconnect_failed`, `subscribe_failed`, `disconnected`, `subscription_restored`, `shutdown_cancelled`)                   |
+| `veyonix_signing_revocation_sync_staleness_seconds`       | Gauge     | _(none)_                                                                                                                                                                                                                       |
 
 Never placed in any metric label: `organizationId`, `deviceId`, `userId`, `correlationId`, `keyId`, `keyFingerprint`, signatures, or raw vendor error strings.
 
@@ -231,3 +232,26 @@ _Local environment note:_ PostgreSQL is not installed on the local workstation, 
    - `RG-13 = PENDING` (Production Authenticode & offline trust-anchor release ceremony not yet performed)
    - `RG-18 = BLOCKED` (Dependent on external production trust & qualification gates)
    - **Release Classification:** `NOT FOR PRODUCTION DEPLOYMENT`
+
+---
+
+## 11. T0M.32.1 Addendum — Redis Subscriber Startup Recovery & Supervised Reconnection
+
+- **Mission ID:** `VEYONIX-T0M32.1-REDIS-STARTUP-RECOVERY`
+- **Base `main` SHA:** `37cec966ee2cf71921932cb233c6c617abd85df7e064c860091e9be1735f2f8f` (PR #18 merge commit)
+- **Branch:** `fix/t0m32-redis-subscriber-startup-recovery`
+- **Spend:** **USD 0.00** · **Release Classification:** `NOT FOR PRODUCTION DEPLOYMENT` (all release gates `RG-09/11/13/18` unchanged)
+
+### 11.1 Root Cause & Fix Summary
+
+1. **Defect confirmed in `ioredis@5.11.1`:** When Redis was unavailable at startup, `sub.connect()` rejected before `sub.subscribe(channel)` and `hadConnectedOnce = true` ran. Subsequent `ioredis` reconnection fired `ready` with `hadConnectedOnce === false`, which only toggled the flag without subscribing or invoking `onReconnect()`, wedging the replica permanently in `DEGRADED` (`/health/ready = 503`). Additionally, terminal `end` status or post-connect `SUBSCRIBE` errors lacked client recreation, and `isSubscriberReady()` checked TCP `status === 'ready'` rather than active channel subscription state.
+2. **Remediation (`SigningRevocationCoordinator.ts`, `container.ts`, `metrics.registry.ts`, `signing-metrics.ts`):**
+   - Replaced the ad-hoc `readyListener` with a single-owner application-managed supervisor (`IDLE -> CONNECTING -> SUBSCRIBING -> SUBSCRIBED / RETRY_SCHEDULED -> CLOSED`) that recreates a fresh `ioredis` client per attempt with `retryStrategy: () => null`, `reconnectOnError: () => false`, `autoResubscribe: false`, and `enableOfflineQueue: false`.
+   - Enforced bounded exponential backoff with 25% jitter (`250 ms` base, `15 000 ms` max), monotonic generation fencing, single-flight attempt execution, bounded attempt timeouts, credential-free error sanitization, and strict readiness (`state === 'SUBSCRIBED' && activeClient.status === 'ready'`).
+   - Added closed-enum Prometheus counter `veyonix_signing_revocation_subscriber_transitions_total{transition}` and idempotent shutdown cancellation preserving the shared `publisher` client.
+
+### 11.2 Real-Redis & Unit Verification Evidence
+
+- **Unit tests (`T0M321RedisSubscriberSupervisor.test.ts` — 4 tests):** Backoff/jitter bounds, single retry owner enforcement, duplicate `ready`/`close`/`end`, `SUBSCRIBE` failure teardown & recovery, terminal `end` recovery, concurrent `subscribe()`, spurious `onReconnect()` guard, secret/URL redaction, and shutdown during active retry & hung connect.
+- **Local real `redis-server` v8.0.6 + real `ioredis@5.11.1` live verification:** Verified bounded startup (`6 ms`, `DEGRADED`) with stopped `redis-server` → live launch of `redis-server` v8.0.6 → automatic recovery without restart (`PUBSUB NUMSUB = 1`, epoch bump, real revocation delivery) → live `SIGTERM` kill & restart of `redis-server` → degrade, automatic re-subscribe (`PUBSUB NUMSUB = 1`), and second revocation delivery.
+- **Hosted CI real PostgreSQL RLS + real Redis 7 & Redis 8 E2E (`SigningRevocationRedisRecovery.e2e.test.ts`):** Verifies Tests 1, 2, 3, 4, and 6 across both `PostgreSQL 17 + Redis 7` and `PostgreSQL 18 + Redis 8` using live `ioredis@5.11.1`, real PostgreSQL `withOrgContextForOrg` RLS, real Redis `PUBSUB NUMSUB`, and live Fastify `/health/live` + `/health/ready` routes (results recorded on the PR against the exact PR head SHA).

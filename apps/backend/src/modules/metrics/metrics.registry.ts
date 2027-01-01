@@ -117,6 +117,11 @@ export const veyonixMetrics = {
     'Authoritative revocation-state reconciliation outcomes by trigger',
     ['trigger', 'outcome'],
   ),
+  signingRevocationSubscriberTransitionsTotal: getOrCreateCounter(
+    'veyonix_signing_revocation_subscriber_transitions_total',
+    'Signing revocation Redis subscriber supervisor lifecycle transitions',
+    ['transition'],
+  ),
   signingRevocationSyncStalenessSeconds: getOrCreateStalenessGauge(),
 };
 

@@ -55,6 +55,29 @@ const REVOCATION_EVENT_OUTCOMES = new Set([
 const RECONCILE_TRIGGERS = new Set(['startup', 'reconnect', 'event', 'staleness']);
 const RECONCILE_OUTCOMES = new Set(['success', 'revoked_found', 'failure']);
 
+export type RevocationSubscriberTransition =
+  | 'initial_connect_attempt'
+  | 'initial_connect_failed'
+  | 'subscribed'
+  | 'reconnect_attempt'
+  | 'reconnect_failed'
+  | 'subscribe_failed'
+  | 'disconnected'
+  | 'subscription_restored'
+  | 'shutdown_cancelled';
+
+const SUBSCRIBER_TRANSITIONS = new Set<string>([
+  'initial_connect_attempt',
+  'initial_connect_failed',
+  'subscribed',
+  'reconnect_attempt',
+  'reconnect_failed',
+  'subscribe_failed',
+  'disconnected',
+  'subscription_restored',
+  'shutdown_cancelled',
+]);
+
 export function boundedErrorCode(code: string | undefined): string {
   if (!code) return 'none';
   return ERROR_CODES.has(code) ? code : 'other';
@@ -75,6 +98,7 @@ export interface SigningMetricsRecorder {
   providerUp(role: SigningMetricRole, provider: string, up: boolean): void;
   revocationEvent(outcome: string): void;
   reconciliation(trigger: string, outcome: string): void;
+  subscriberTransition?(transition: RevocationSubscriberTransition): void;
 }
 
 export const prometheusSigningMetrics: SigningMetricsRecorder = {
@@ -102,6 +126,11 @@ export const prometheusSigningMetrics: SigningMetricsRecorder = {
       outcome: RECONCILE_OUTCOMES.has(outcome) ? outcome : 'other',
     });
   },
+  subscriberTransition(transition) {
+    veyonixMetrics.signingRevocationSubscriberTransitionsTotal.inc({
+      transition: SUBSCRIBER_TRANSITIONS.has(transition) ? transition : 'other',
+    });
+  },
 };
 
 export const NOOP_SIGNING_METRICS: SigningMetricsRecorder = {
@@ -109,4 +138,5 @@ export const NOOP_SIGNING_METRICS: SigningMetricsRecorder = {
   providerUp: () => undefined,
   revocationEvent: () => undefined,
   reconciliation: () => undefined,
+  subscriberTransition: () => undefined,
 };

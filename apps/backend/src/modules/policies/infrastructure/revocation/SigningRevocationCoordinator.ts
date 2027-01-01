@@ -17,6 +17,7 @@
  *   If PostgreSQL cannot be queried when freshness is expired, signing FAILS CLOSED
  *   (`SIGNING_REVOCATION_STATE_UNVERIFIED`, HTTP 503).
  */
+import type { EventEmitter } from 'node:events';
 import { uuidv7 } from 'uuidv7';
 import Redis from 'ioredis';
 import type { PrismaClient, TrustKeyRole, TrustKeyStatus } from '@/generated/prisma/client';
@@ -33,15 +34,23 @@ import {
 import { NOOP_SIGNING_AUDIT, type SigningAuditEmitter } from './SigningAuditEmitter';
 import {
   NOOP_SIGNING_METRICS,
+  type RevocationSubscriberTransition,
   type SigningMetricsRecorder,
 } from '@modules/metrics/signing-metrics';
 
 export const DEFAULT_REVOCATION_MAX_STALENESS_MS = 15_000;
+export const DEFAULT_SUBSCRIBER_RETRY_BASE_MS = 250;
+export const DEFAULT_SUBSCRIBER_RETRY_MAX_MS = 15_000;
+export const DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS = 5_000;
 const MAX_SEEN_EVENT_IDS = 4_096;
 const MAX_FRESHNESS_ENTRIES = 8_192;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 2_000;
+const SUBSCRIBER_CLOSE_QUIT_TIMEOUT_MS = 1_000;
 
 export type RevocationSyncStatus = 'DISABLED' | 'INITIALIZING' | 'HEALTHY' | 'DEGRADED';
+
+export type RedisSubscriberLifecycleState =
+  'IDLE' | 'CONNECTING' | 'SUBSCRIBING' | 'SUBSCRIBED' | 'RETRY_SCHEDULED' | 'CLOSED';
 
 export type RevocationPropagationOutcome = 'PUBLISHED' | 'LOCAL_ONLY_RECONCILIATION_PENDING';
 
@@ -83,7 +92,37 @@ export interface RevocationPubSubAdapter {
     },
   ): Promise<void>;
   isSubscriberReady(): boolean;
+  getSupervisorState?(): RedisSubscriberLifecycleState;
   close(): Promise<void>;
+}
+
+/**
+ * Minimal ioredis-compatible subscriber surface used by the supervised Redis adapter
+ * (allows deterministic unit testing without weakening production ioredis behaviour).
+ */
+export interface RedisSubscriberClientLike extends Pick<EventEmitter, 'on' | 'off' | 'once'> {
+  readonly status: string;
+  connect(): Promise<unknown>;
+  subscribe(...channels: string[]): Promise<unknown>;
+  unsubscribe(...channels: string[]): Promise<unknown>;
+  quit(): Promise<unknown>;
+  disconnect(reconnect?: boolean): void;
+}
+
+export interface RedisRevocationPubSubOptions {
+  publisher: Redis;
+  redisUrl: string;
+  redisOptions: Partial<import('ioredis').RedisOptions>;
+  onSubscriberError?: (err: Error) => void;
+  onLifecycleTransition?: (transition: RevocationSubscriberTransition) => void;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  attemptTimeoutMs?: number;
+  createClient?: (
+    url: string,
+    options: Partial<import('ioredis').RedisOptions>,
+  ) => RedisSubscriberClientLike;
+  random?: () => number;
 }
 
 export interface RevocationSyncHealthSnapshot {
@@ -168,30 +207,399 @@ export function createPrismaRevocationStore(prisma: PrismaClient): RevocationAut
   };
 }
 
-export function createRedisRevocationPubSub(params: {
-  publisher: Redis;
-  redisUrl: string;
-  redisOptions: Partial<import('ioredis').RedisOptions>;
-  onSubscriberError?: (err: Error) => void;
-}): RevocationPubSubAdapter {
-  let subscriber: Redis | null = null;
-  let subscribedChannel: string | null = null;
-  let messageListener: ((ch: string, msg: string) => void) | null = null;
-  let readyListener: (() => void) | null = null;
-  let closeListener: (() => void) | null = null;
-  let errorListener: ((err: Error) => void) | null = null;
-  let hadConnectedOnce = false;
-  let closed = false;
+const SAFE_ERRNO_CODE = /^[A-Z0-9_]{1,40}$/;
 
-  const detachListeners = (sub: Redis) => {
-    if (messageListener) sub.off('message', messageListener);
-    if (readyListener) sub.off('ready', readyListener);
-    if (closeListener) sub.off('close', closeListener);
-    if (errorListener) sub.off('error', errorListener);
-    messageListener = null;
-    readyListener = null;
-    closeListener = null;
-    errorListener = null;
+function sanitizeSubscriberError(err: unknown): Error {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const safeCode = SAFE_ERRNO_CODE.test(rawCode) ? rawCode : 'REDIS_SUBSCRIBER_ERROR';
+  const safeName =
+    err instanceof Error && /^[A-Za-z0-9_]{1,64}$/.test(err.name) ? err.name : 'Error';
+  const sanitized = new Error(`Redis subscriber error (${safeCode})`) as NodeJS.ErrnoException;
+  sanitized.name = safeName;
+  sanitized.code = safeCode;
+  return sanitized;
+}
+
+/**
+ * Bounded exponential backoff with 25% jitter for supervised Redis subscriber recovery.
+ * Exponent is clamped to avoid overflow across multi-day outages.
+ */
+export function calculateSupervisedRetryDelayMs(params: {
+  attempt: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  random?: () => number;
+}): number {
+  const safeAttempt = Math.max(1, Math.floor(params.attempt));
+  const safeBase = Math.max(1, Math.floor(params.baseDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_BASE_MS));
+  const safeMax = Math.max(
+    safeBase,
+    Math.floor(params.maxDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_MAX_MS),
+  );
+  const exponent = Math.min(30, safeAttempt - 1);
+  const exponential = Math.min(safeMax, safeBase * Math.pow(2, exponent));
+  const rawRng = (params.random ?? Math.random)();
+  const rng = Number.isFinite(rawRng) ? Math.min(1, Math.max(0, rawRng)) : 0.5;
+  const jittered = Math.round(exponential * (0.75 + 0.25 * rng));
+  return Math.min(safeMax, Math.max(1, jittered));
+}
+
+/**
+ * Supervised Redis Pub/Sub adapter (VEYONIX-T0M.32.1).
+ *
+ * Retry ownership model:
+ * - This supervisor is the SINGLE authoritative retry owner for the dedicated subscriber.
+ * - Each dedicated ioredis client is configured with `lazyConnect: true`, `retryStrategy: () => null`,
+ *   `reconnectOnError: () => false`, `autoResubscribe: false`, and `enableOfflineQueue: false` so
+ *   ioredis internal reconnect timers and implicit resubscribe can never race with supervisor state
+ *   or wedge a failed client in terminal `end` or unsubscribed `ready` status.
+ * - Every connection/reconnection attempt creates at most one fresh client bound to a monotonic
+ *   `activeGeneration` token, awaits `connect()` AND explicit `SUBSCRIBE <channel>` within a bounded
+ *   timeout, and reports `isSubscriberReady() === true` ONLY while `state === 'SUBSCRIBED'` and the
+ *   active socket is `ready`.
+ * - Shared `params.publisher` is NEVER closed by this adapter.
+ */
+export function createRedisRevocationPubSub(
+  params: RedisRevocationPubSubOptions,
+): RevocationPubSubAdapter {
+  const baseRetryDelayMs = Math.max(
+    1,
+    Math.floor(params.baseRetryDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_BASE_MS),
+  );
+  const maxRetryDelayMs = Math.max(
+    baseRetryDelayMs,
+    Math.floor(params.maxRetryDelayMs ?? DEFAULT_SUBSCRIBER_RETRY_MAX_MS),
+  );
+  const configuredConnectTimeout =
+    typeof params.redisOptions.connectTimeout === 'number' && params.redisOptions.connectTimeout > 0
+      ? params.redisOptions.connectTimeout
+      : DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS;
+  const attemptTimeoutMs = Math.max(
+    50,
+    Math.floor(
+      params.attemptTimeoutMs ??
+        Math.min(configuredConnectTimeout, DEFAULT_SUBSCRIBER_ATTEMPT_TIMEOUT_MS),
+    ),
+  );
+  const clientFactory =
+    params.createClient ??
+    ((url: string, opts: Partial<import('ioredis').RedisOptions>) =>
+      new Redis(url, opts) as unknown as RedisSubscriberClientLike);
+  const random = params.random ?? Math.random;
+
+  let state: RedisSubscriberLifecycleState = 'IDLE';
+  let closed = false;
+  let activeGeneration = 0;
+  let activeClient: RedisSubscriberClientLike | null = null;
+  let subscribedChannel: string | null = null;
+  let activeHandlers: {
+    onMessage: (rawPayload: string) => void;
+    onDisconnect: () => void;
+    onReconnect: () => void;
+  } | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attemptTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelActiveAttempt: (() => void) | null = null;
+  let retryAttempt = 0;
+  let attemptInFlight: Promise<boolean> | null = null;
+  let disconnectedNotified = false;
+
+  const clientListeners = new WeakMap<
+    RedisSubscriberClientLike,
+    {
+      error: (err: unknown) => void;
+      close: () => void;
+      end: () => void;
+      message: (ch: string, msg: string) => void;
+    }
+  >();
+
+  const emitTransition = (transition: RevocationSubscriberTransition): void => {
+    try {
+      params.onLifecycleTransition?.(transition);
+    } catch {
+      // Observability callback failures must never interrupt subscriber recovery.
+    }
+  };
+
+  const clearRetryTimer = (): boolean => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      return true;
+    }
+    return false;
+  };
+
+  const clearAttemptTimer = (): void => {
+    if (attemptTimeoutTimer !== null) {
+      clearTimeout(attemptTimeoutTimer);
+      attemptTimeoutTimer = null;
+    }
+    cancelActiveAttempt = null;
+  };
+
+  const detachAndDisconnectClient = (sub: RedisSubscriberClientLike | null): void => {
+    if (!sub) return;
+    const listeners = clientListeners.get(sub);
+    if (listeners) {
+      sub.off('message', listeners.message);
+      sub.off('close', listeners.close);
+      sub.off('end', listeners.end);
+      sub.off('error', listeners.error);
+      clientListeners.delete(sub);
+    }
+
+    // Absorb any late socket errors emitted during disconnect without leaking listeners
+    const noopError = () => undefined;
+    if (sub.status !== 'end') {
+      sub.on('error', noopError);
+      sub.once('end', () => {
+        sub.off('error', noopError);
+      });
+    }
+    try {
+      sub.disconnect(false);
+    } catch {
+      // Ignore already-closed disconnect errors
+    }
+    if (sub.status === 'end') {
+      sub.off('error', noopError);
+    }
+  };
+
+  const awaitWithBoundedTimeout = async <T>(
+    operation: Promise<T>,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<T> => {
+    clearAttemptTimer();
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const abort = (reason: Error) => {
+        clearAttemptTimer();
+        if (!settled) {
+          settled = true;
+          reject(reason);
+        }
+      };
+      cancelActiveAttempt = () => abort(new Error('Redis subscriber closed during active attempt'));
+      attemptTimeoutTimer = setTimeout(() => {
+        abort(new Error(timeoutMessage));
+      }, timeoutMs);
+      attemptTimeoutTimer.unref();
+
+      operation.then(
+        (value) => {
+          clearAttemptTimer();
+          if (!settled) {
+            settled = true;
+            resolve(value);
+          }
+        },
+        (err: unknown) => {
+          clearAttemptTimer();
+          if (!settled) {
+            settled = true;
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+      );
+    });
+  };
+
+  const scheduleNextRetry = (): void => {
+    if (closed || retryTimer !== null || attemptInFlight !== null || !subscribedChannel) {
+      return;
+    }
+    retryAttempt += 1;
+    const delayMs = calculateSupervisedRetryDelayMs({
+      attempt: retryAttempt,
+      baseDelayMs: baseRetryDelayMs,
+      maxDelayMs: maxRetryDelayMs,
+      random,
+    });
+    state = 'RETRY_SCHEDULED';
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (closed) return;
+      void runAttempt(false);
+    }, delayMs);
+    retryTimer.unref();
+  };
+
+  const runAttempt = (isInitial: boolean): Promise<boolean> => {
+    if (closed || !subscribedChannel || !activeHandlers) {
+      return Promise.resolve(false);
+    }
+    if (attemptInFlight !== null) {
+      return attemptInFlight;
+    }
+
+    const channel = subscribedChannel;
+    const handlers = activeHandlers;
+
+    const task = (async (): Promise<boolean> => {
+      clearRetryTimer();
+      if (closed) return false;
+
+      // Ensure any prior client is completely torn down before creating a fresh one
+      if (activeClient) {
+        const previous = activeClient;
+        activeClient = null;
+        detachAndDisconnectClient(previous);
+      }
+
+      activeGeneration += 1;
+      const gen = activeGeneration;
+      state = 'CONNECTING';
+      emitTransition(isInitial ? 'initial_connect_attempt' : 'reconnect_attempt');
+
+      let closedDuringAttempt = false;
+      let reachedSubscribing = false;
+
+      const clientOptions: Partial<import('ioredis').RedisOptions> = {
+        ...params.redisOptions,
+        connectTimeout: attemptTimeoutMs,
+        lazyConnect: true,
+        retryStrategy: () => null,
+        reconnectOnError: () => false,
+        autoResubscribe: false,
+        enableOfflineQueue: false,
+        maxRetriesPerRequest: 1,
+      };
+
+      let sub: RedisSubscriberClientLike;
+      try {
+        sub = clientFactory(params.redisUrl, clientOptions);
+      } catch (err) {
+        if (!closed && gen === activeGeneration) {
+          activeGeneration += 1;
+          params.onSubscriberError?.(sanitizeSubscriberError(err));
+          emitTransition(isInitial ? 'initial_connect_failed' : 'reconnect_failed');
+          state = 'RETRY_SCHEDULED';
+        }
+        return false;
+      }
+
+      activeClient = sub;
+
+      const handleClientClosed = () => {
+        if (closed || gen !== activeGeneration) return;
+        if (state === 'CONNECTING' || state === 'SUBSCRIBING') {
+          closedDuringAttempt = true;
+          return;
+        }
+        if (state === 'SUBSCRIBED') {
+          activeGeneration += 1;
+          activeClient = null;
+          detachAndDisconnectClient(sub);
+          state = 'RETRY_SCHEDULED';
+          emitTransition('disconnected');
+          if (!disconnectedNotified) {
+            disconnectedNotified = true;
+            handlers.onDisconnect();
+          }
+          scheduleNextRetry();
+        }
+      };
+
+      const errorListener = (err: unknown) => {
+        if (closed || gen !== activeGeneration) return;
+        params.onSubscriberError?.(sanitizeSubscriberError(err));
+      };
+      const closeListener = () => {
+        handleClientClosed();
+      };
+      const endListener = () => {
+        handleClientClosed();
+      };
+      const messageListener = (ch: string, msg: string) => {
+        if (closed || gen !== activeGeneration || state !== 'SUBSCRIBED') return;
+        if (ch === channel) {
+          handlers.onMessage(msg);
+        }
+      };
+
+      clientListeners.set(sub, {
+        error: errorListener,
+        close: closeListener,
+        end: endListener,
+        message: messageListener,
+      });
+      sub.on('error', errorListener);
+      sub.on('close', closeListener);
+      sub.on('end', endListener);
+      sub.on('message', messageListener);
+
+      try {
+        await awaitWithBoundedTimeout(
+          sub.connect(),
+          attemptTimeoutMs,
+          'Redis subscriber connect timed out',
+        );
+
+        if (closed || gen !== activeGeneration || closedDuringAttempt || sub.status !== 'ready') {
+          throw new Error('Redis subscriber did not remain ready after connect');
+        }
+
+        reachedSubscribing = true;
+        state = 'SUBSCRIBING';
+
+        await awaitWithBoundedTimeout(
+          sub.subscribe(channel),
+          attemptTimeoutMs,
+          'Redis subscriber channel SUBSCRIBE timed out',
+        );
+
+        if (closed || gen !== activeGeneration || closedDuringAttempt || sub.status !== 'ready') {
+          throw new Error('Redis subscriber did not remain ready after SUBSCRIBE');
+        }
+
+        state = 'SUBSCRIBED';
+        retryAttempt = 0;
+        disconnectedNotified = false;
+
+        if (isInitial) {
+          emitTransition('subscribed');
+        } else {
+          emitTransition('subscription_restored');
+          handlers.onReconnect();
+        }
+        return true;
+      } catch {
+        clearAttemptTimer();
+        if (activeClient === sub) {
+          activeClient = null;
+        }
+        detachAndDisconnectClient(sub);
+
+        if (!closed && gen === activeGeneration) {
+          activeGeneration += 1;
+          const failureTransition: RevocationSubscriberTransition = reachedSubscribing
+            ? 'subscribe_failed'
+            : isInitial
+              ? 'initial_connect_failed'
+              : 'reconnect_failed';
+          emitTransition(failureTransition);
+          state = 'RETRY_SCHEDULED';
+        }
+        return false;
+      }
+    })();
+
+    attemptInFlight = task;
+    return task.finally(() => {
+      if (attemptInFlight === task) {
+        attemptInFlight = null;
+      }
+      if (!closed && state === 'RETRY_SCHEDULED' && retryTimer === null) {
+        scheduleNextRetry();
+      }
+    });
   };
 
   return {
@@ -201,78 +609,118 @@ export function createRedisRevocationPubSub(params: {
 
     async subscribe(channel, handlers): Promise<void> {
       if (closed) return;
+
+      // Idempotent guard: repeated calls for the active channel never spawn duplicate clients
+      if (subscribedChannel !== null) {
+        if (state === 'SUBSCRIBED') return;
+        if (attemptInFlight !== null) {
+          const ok = await attemptInFlight;
+          if (!ok && !closed) {
+            throw new Error(
+              'Signing revocation Redis subscriber connection failed; supervisor retrying.',
+            );
+          }
+          return;
+        }
+        return;
+      }
+
       subscribedChannel = channel;
-      const sub = new Redis(params.redisUrl, {
-        ...params.redisOptions,
-        lazyConnect: true,
-      });
-      subscriber = sub;
+      activeHandlers = handlers;
 
-      errorListener = (err: Error) => {
-        params.onSubscriberError?.(err);
-      };
-      closeListener = () => {
-        if (!closed) {
-          handlers.onDisconnect();
-        }
-      };
-      readyListener = () => {
-        if (closed) return;
-        if (hadConnectedOnce) {
-          // Re-subscribe after reconnect (ioredis auto-resubscribes, but explicit re-entry is safe)
-          void sub
-            .subscribe(channel)
-            .then(() => {
-              if (!closed) handlers.onReconnect();
-            })
-            .catch(() => {
-              if (!closed) handlers.onDisconnect();
-            });
-        } else {
-          hadConnectedOnce = true;
-        }
-      };
-      messageListener = (ch: string, msg: string) => {
-        if (!closed && ch === channel) {
-          handlers.onMessage(msg);
-        }
-      };
-
-      sub.on('error', errorListener);
-      sub.on('close', closeListener);
-      sub.on('ready', readyListener);
-      sub.on('message', messageListener);
-
-      await sub.connect();
-      await sub.subscribe(channel);
-      hadConnectedOnce = true;
+      const ok = await runAttempt(true);
+      if (!ok && !closed) {
+        throw new Error(
+          'Signing revocation Redis subscriber initial connection/subscription failed; supervisor retrying.',
+        );
+      }
     },
 
     isSubscriberReady(): boolean {
-      return !closed && subscriber !== null && subscriber.status === 'ready';
+      return (
+        !closed &&
+        state === 'SUBSCRIBED' &&
+        activeClient !== null &&
+        activeClient.status === 'ready'
+      );
+    },
+
+    getSupervisorState(): RedisSubscriberLifecycleState {
+      return state;
     },
 
     async close(): Promise<void> {
       if (closed) return;
+      const hadActiveRecoveryOrAttempt =
+        retryTimer !== null ||
+        state === 'CONNECTING' ||
+        state === 'SUBSCRIBING' ||
+        state === 'RETRY_SCHEDULED';
+
       closed = true;
-      const sub = subscriber;
-      subscriber = null;
-      if (!sub) return;
-      detachListeners(sub);
-      try {
-        if (subscribedChannel && (sub.status === 'ready' || sub.status === 'connect')) {
-          await Promise.race([
-            sub.unsubscribe(subscribedChannel).then(() => sub.quit()),
-            new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, 1_500);
-              t.unref();
-            }),
-          ]);
+      state = 'CLOSED';
+      activeGeneration += 1;
+      clearRetryTimer();
+      const cancelAttempt = cancelActiveAttempt;
+      clearAttemptTimer();
+      cancelAttempt?.();
+
+      if (hadActiveRecoveryOrAttempt) {
+        emitTransition('shutdown_cancelled');
+      }
+
+      const sub = activeClient;
+      activeClient = null;
+      if (sub) {
+        const listeners = clientListeners.get(sub);
+        if (listeners) {
+          sub.off('message', listeners.message);
+          sub.off('close', listeners.close);
+          sub.off('end', listeners.end);
+          sub.off('error', listeners.error);
+          clientListeners.delete(sub);
         }
-      } catch {
-        // Fallback to immediate disconnect below
-      } finally {
-        sub.disconnect();
+
+        const noopError = () => undefined;
+        if (sub.status !== 'end') {
+          sub.on('error', noopError);
+          sub.once('end', () => {
+            sub.off('error', noopError);
+          });
+        }
+
+        try {
+          if (subscribedChannel && sub.status === 'ready') {
+            await Promise.race([
+              sub.unsubscribe(subscribedChannel).then(() => sub.quit()),
+              new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, SUBSCRIBER_CLOSE_QUIT_TIMEOUT_MS);
+                t.unref();
+              }),
+            ]);
+          }
+        } catch {
+          // Fallback to immediate disconnect below
+        } finally {
+          try {
+            sub.disconnect(false);
+          } catch {
+            // Ignore already-closed disconnect errors
+          }
+          if (sub.status === 'end') {
+            sub.off('error', noopError);
+          }
+        }
+      }
+
+      if (attemptInFlight) {
+        await Promise.race([
+          attemptInFlight.catch(() => false),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, SUBSCRIBER_CLOSE_QUIT_TIMEOUT_MS);
+            t.unref();
+          }),
+        ]);
       }
     },
   };
@@ -396,6 +844,17 @@ export class SigningRevocationCoordinator {
           this.handleSubscriberReconnect();
         },
       });
+      if (this.closed) {
+        this.subscriberConnected = false;
+        return;
+      }
+      if (!this.pubSub.isSubscriberReady()) {
+        // Never report healthy unless the adapter confirms an active channel subscription
+        this.subscriberConnected = false;
+        this.bumpFreshnessEpoch();
+        this.emitDegradedTransition('REDIS_SUBSCRIBER_NOT_SUBSCRIBED');
+        return;
+      }
       this.subscriberConnected = true;
       this.lastReportedDegraded = false;
       this.audit.emit({
@@ -404,6 +863,10 @@ export class SigningRevocationCoordinator {
         outcome: 'subscribed',
       });
     } catch {
+      if (this.closed) {
+        this.subscriberConnected = false;
+        return;
+      }
       this.subscriberConnected = false;
       this.bumpFreshnessEpoch();
       this.emitDegradedTransition('REDIS_UNAVAILABLE');
@@ -443,14 +906,28 @@ export class SigningRevocationCoordinator {
 
   private handleSubscriberDisconnect(): void {
     if (this.closed) return;
+    const wasConnected = this.subscriberConnected;
     this.subscriberConnected = false;
-    // Any missed Pub/Sub events while disconnected MUST force fresh DB checks
-    this.bumpFreshnessEpoch();
-    this.emitDegradedTransition('REDIS_SUBSCRIBER_DISCONNECTED');
+    // Deduplicate repeated disconnect callbacks while preserving epoch invalidation
+    if (wasConnected || !this.lastReportedDegraded) {
+      // Any missed Pub/Sub events while disconnected MUST force fresh DB checks
+      this.bumpFreshnessEpoch();
+      this.emitDegradedTransition('REDIS_SUBSCRIBER_DISCONNECTED');
+    }
   }
 
   private handleSubscriberReconnect(): void {
     if (this.closed) return;
+    // Never mark connected or emit recovery unless the dedicated subscriber confirms an active subscription
+    if (!this.pubSub.isSubscriberReady()) {
+      this.subscriberConnected = false;
+      this.emitDegradedTransition('REDIS_SUBSCRIBER_NOT_SUBSCRIBED');
+      return;
+    }
+    // Idempotently ignore duplicate recovery callbacks when already connected & subscribed
+    if (this.subscriberConnected) {
+      return;
+    }
     this.subscriberConnected = true;
     // Bump epoch again on reconnect so every org re-verifies from PostgreSQL before next sign
     this.bumpFreshnessEpoch();
