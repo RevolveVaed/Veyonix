@@ -72,6 +72,14 @@ import { PrismaCompiledPolicyRepository } from '@modules/policies/infrastructure
 import { RedisPolicyCache } from '@modules/policies/infrastructure/redis/RedisPolicyCache';
 import { RedisTrustBundleCache } from '@modules/policies/infrastructure/redis/RedisTrustBundleCache';
 import { initializeSigningRuntime } from '@modules/policies/infrastructure/crypto/SigningProviderFactory';
+import {
+  SigningRevocationCoordinator,
+  createPrismaRevocationStore,
+  createRedisRevocationPubSub,
+} from '@modules/policies/infrastructure/revocation/SigningRevocationCoordinator';
+import { LogSigningAuditEmitter } from '@modules/policies/infrastructure/revocation/SigningAuditEmitter';
+import { setSigningStalenessProvider } from '@modules/metrics/metrics.registry';
+import { prometheusSigningMetrics } from '@modules/metrics/signing-metrics';
 import { AdminPolicyController } from '@modules/policies/presentation/controllers/AdminPolicyController';
 import { AgentPolicyController } from '@modules/policies/presentation/controllers/AgentPolicyController';
 import { TrustLifecycleController } from '@modules/policies/presentation/controllers/TrustLifecycleController';
@@ -136,11 +144,56 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
   redis.on('connect', () => app.log.info('✅ Redis connected'));
   redis.on('error', (err: Error) => app.log.error(err, '❌ Redis error'));
 
-  // Eagerly construct, initialize, and cross-validate Ed25519 signing providers before serving traffic (T0M.31)
-  const signingRuntime = await initializeSigningRuntime({
-    env,
-    logger: app.log,
+  // Multi-replica signing revocation coordinator & redacted lifecycle audit/metrics (T0M.32)
+  const signingConfigured = Boolean(
+    env.POLICY_SIGNING_PROVIDER ||
+    env.POLICY_SIGNING_KEY_ID ||
+    env.POLICY_SIGNING_PRIVATE_KEY_HEX ||
+    env.POLICY_SIGNING_PRIVATE_KEY_PEM ||
+    env.POLICY_SIGNING_PRIVATE_KEY_FILE ||
+    env.POLICY_SIGNING_REQUIRED ||
+    env.TRUST_ANCHOR_PROVIDER ||
+    env.TRUST_ANCHOR_KEY_ID ||
+    env.TRUST_ANCHOR_PUBLIC_KEY_HEX ||
+    env.TRUST_ANCHOR_PRIVATE_KEY_HEX ||
+    env.TRUST_ANCHOR_PRIVATE_KEY_PEM ||
+    env.TRUST_ANCHOR_PRIVATE_KEY_FILE,
+  );
+  const signingAuditEmitter = new LogSigningAuditEmitter(app.log);
+  const signingRevocationCoordinator = new SigningRevocationCoordinator({
+    enabled: signingConfigured,
+    channel: SigningRevocationCoordinator.getChannelName(env.REDIS_KEY_PREFIX),
+    store: createPrismaRevocationStore(prisma),
+    pubSub: createRedisRevocationPubSub({
+      publisher: redis,
+      redisUrl,
+      redisOptions: redisConfig,
+      onSubscriberError: (err) => {
+        app.log.error({ err }, 'Signing revocation Redis Pub/Sub subscriber error');
+      },
+    }),
+    maxStalenessMs: env.SIGNING_REVOCATION_MAX_STALENESS_MS,
+    auditEmitter: signingAuditEmitter,
+    metrics: prometheusSigningMetrics,
   });
+  await signingRevocationCoordinator.start();
+  setSigningStalenessProvider(() => signingRevocationCoordinator.getStalenessSeconds());
+
+  // Eagerly construct, initialize, and cross-validate Ed25519 signing providers before serving traffic (T0M.31 / T0M.32)
+  let signingRuntime: Awaited<ReturnType<typeof initializeSigningRuntime>>;
+  try {
+    signingRuntime = await initializeSigningRuntime({
+      env,
+      logger: app.log,
+      revocationCoordinator: signingRevocationCoordinator,
+      metrics: prometheusSigningMetrics,
+      auditEmitter: signingAuditEmitter,
+    });
+  } catch (err) {
+    setSigningStalenessProvider(null);
+    await signingRevocationCoordinator.close().catch(() => undefined);
+    throw err;
+  }
 
   container.register({
     // Core Infrastructure
@@ -222,6 +275,7 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
 
     // ── Policies: Compiler, Signer, Repositories, Cache & Controllers ──
     policyCompilerService: asClass(PolicyCompilerService).singleton(),
+    signingRevocationCoordinator: asValue(signingRevocationCoordinator),
     policySigningProvider: asValue(signingRuntime.policyProvider),
     trustAnchorProvider: asValue(signingRuntime.trustAnchorProvider),
     policySigningService: asValue(signingRuntime.policySigningService),
@@ -291,6 +345,14 @@ export async function registerContainer(app: FastifyInstance): Promise<void> {
       );
     } else if (!queueReport.alreadyClosed) {
       app.log.info({ closedCount: queueReport.closedCount }, 'BullMQ queues closed');
+    }
+
+    try {
+      setSigningStalenessProvider(null);
+      await signingRevocationCoordinator.close();
+      app.log.info('Signing revocation coordinator closed');
+    } catch (err) {
+      app.log.error({ err }, 'Error closing signing revocation coordinator during shutdown');
     }
 
     try {

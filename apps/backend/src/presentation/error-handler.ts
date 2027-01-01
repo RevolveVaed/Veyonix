@@ -7,6 +7,7 @@ import { redactSensitiveValue, scrubSecretString } from '@shared/security/secret
 
 const SENSITIVE_SIGNING_ERROR_PREFIXES = [
   'SIGNING_PROVIDER_',
+  'SIGNING_REVOCATION_',
   'POLICY_SIGNING_',
   'TRUST_BUNDLE_SIGNING_',
 ];
@@ -32,6 +33,8 @@ function getSafePublicSigningMessage(code: string): string {
       return 'External signing service failed cryptographic verification; refusing unsigned delivery.';
     case 'SIGNING_PROVIDER_KEY_REVOKED':
       return 'Signing key is revoked; refusing unsigned operation.';
+    case 'SIGNING_REVOCATION_STATE_UNVERIFIED':
+      return 'Unable to verify authoritative signing-key revocation state; refusing signing operation.';
     case 'SIGNING_PROVIDER_KEY_MISMATCH':
     case 'SIGNING_PROVIDER_KEY_POLICY_VIOLATION':
       return 'Signing provider key validation failed; refusing unsigned operation.';

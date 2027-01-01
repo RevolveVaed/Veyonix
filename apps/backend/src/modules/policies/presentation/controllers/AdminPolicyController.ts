@@ -1498,7 +1498,11 @@ export class AdminPolicyController {
               }
             }
 
-            // Revocation-race guard: refuse commit if any signing key used in Stage 2 was revoked mid-flight
+            // Revocation-race guard (G1 linearizability — T0M.32 F6):
+            // Acquire the same per-organization `trust-bundle:<orgId>` advisory lock used by
+            // `TrustLifecycleController` (lock DAG: policy-version -> device-policy -> trust-bundle,
+            // strictly acyclic) so rollback commit is linearizable against concurrent key revocation.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`trust-bundle:${orgId}`}, 0))`;
             const inMemoryRevoked = new Set(signingService.getPublicMetadata().revokedKeyIds);
             for (const kid of usedKeyIds) {
               if (inMemoryRevoked.has(kid)) {
