@@ -12,7 +12,7 @@
  * 4. `/health/ready` and `/health` `queueProducer` integration.
  */
 import Fastify from 'fastify';
-import type { Queue } from 'bullmq';
+import type { Queue, Worker } from 'bullmq';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { redactRedisUrl } from '@config/redis';
 import {
@@ -27,7 +27,7 @@ import {
 } from '@/queues';
 import { healthRoutes } from '@modules/health/presentation/routes';
 import { metricsRegister } from '@modules/metrics/metrics.registry';
-import { runDurableEmailOutboxSweep } from '@/workers/worker-runtime';
+import { forceCloseBullMqWorker, runDurableEmailOutboxSweep } from '@/workers/worker-runtime';
 import type { PrismaClient } from '@/generated/prisma/client';
 
 describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch (Unit)', () => {
@@ -294,5 +294,42 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch (Un
     } finally {
       await app.close();
     }
+  });
+
+  it('forceCloseBullMqWorker closes stalledCheckStopper, lockManager, blockingConnection(true), and connection(true) within deadline (prevents BullMQ v5 retryIfFailed spin)', async () => {
+    const stalledCheckStopper = vi.fn();
+    const lockClose = vi.fn(async () => undefined);
+    const blockingClose = vi.fn(async (_force?: boolean) => undefined);
+    const connClose = vi.fn(async (_force?: boolean) => undefined);
+    const fallbackDisconnect = vi.fn(async () => undefined);
+
+    const mockWorker = {
+      stalledCheckStopper,
+      lockManager: { close: lockClose },
+      blockingConnection: { close: blockingClose },
+      connection: { close: connClose },
+      disconnect: fallbackDisconnect,
+    } as unknown as Worker;
+
+    await forceCloseBullMqWorker(mockWorker, 500);
+    expect(stalledCheckStopper).toHaveBeenCalledTimes(1);
+    expect(lockClose).toHaveBeenCalledTimes(1);
+    expect(blockingClose).toHaveBeenCalledWith(true);
+    expect(connClose).toHaveBeenCalledWith(true);
+    expect(fallbackDisconnect).not.toHaveBeenCalled();
+
+    // Bounded completion even if an underlying socket close hangs
+    const hangingWorker = {
+      connection: { close: vi.fn(() => new Promise<void>(() => undefined)) },
+      blockingConnection: { close: vi.fn(() => new Promise<void>(() => undefined)) },
+    } as unknown as Worker;
+    const t0 = Date.now();
+    await forceCloseBullMqWorker(hangingWorker, 80);
+    expect(Date.now() - t0).toBeLessThan(400);
+
+    // Fallback to disconnect() if BullMQ internal connection properties are absent
+    const minimalDisconnect = vi.fn(async () => undefined);
+    await forceCloseBullMqWorker({ disconnect: minimalDisconnect } as unknown as Worker, 200);
+    expect(minimalDisconnect).toHaveBeenCalledTimes(1);
   });
 });
