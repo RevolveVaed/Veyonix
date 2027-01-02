@@ -162,7 +162,18 @@ class ControllableRedisTcpProxy {
     if (this.server) {
       const srv = this.server;
       this.server = null;
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 2_000);
+        timer.unref();
+        srv.close(finish);
+      });
     }
   }
 
@@ -178,11 +189,16 @@ interface CapturedSmtpEmail {
 
 class LoopbackSmtpCaptureServer {
   private server: net.Server | null = null;
+  private readonly activeSockets = new Set<net.Socket>();
   public port = 0;
   public readonly received: CapturedSmtpEmail[] = [];
 
   public async start(): Promise<number> {
     const srv = net.createServer((socket) => {
+      this.activeSockets.add(socket);
+      socket.once('close', () => {
+        this.activeSockets.delete(socket);
+      });
       let inData = false;
       let lineBuf = '';
       let dataBuf = '';
@@ -258,11 +274,34 @@ class LoopbackSmtpCaptureServer {
     return this.port;
   }
 
-  public async close(): Promise<void> {
-    if (!this.server) return;
+  public async close(timeoutMs = 3_000): Promise<void> {
+    if (!this.server && this.activeSockets.size === 0) return;
     const srv = this.server;
     this.server = null;
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    for (const sock of Array.from(this.activeSockets)) {
+      if (!sock.destroyed) {
+        sock.destroy();
+      }
+    }
+    this.activeSockets.clear();
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        process.stderr.write(
+          `[t0m323-e2e] LoopbackSmtpCaptureServer.close() exceeded ${timeoutMs}ms (remainingSockets=${this.activeSockets.size})\n`,
+        );
+        finish();
+      }, timeoutMs);
+      timer.unref();
+      srv.close(finish);
+    });
   }
 }
 
@@ -290,20 +329,144 @@ async function waitForCondition(
   }
 }
 
+const EXPECTED_CLEANUP_SCHEDULER_ID = 'veyonix-periodic-cleanup';
+
+function redactSecret(text: string): string {
+  if (!env.REDIS_PASSWORD) return text;
+  return text.split(env.REDIS_PASSWORD).join('[REDACTED_REDIS_PASSWORD]');
+}
+
+async function runBoundedCleanupStep(
+  label: string,
+  fn: () => Promise<unknown>,
+  timeoutMs: number,
+  fallback?: () => Promise<unknown> | unknown,
+): Promise<{ label: string; ok: boolean; timedOut: boolean; error?: string }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  try {
+    await Promise.race([
+      fn(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    return { label, ok: true, timedOut: false };
+  } catch (err) {
+    if (fallback) {
+      try {
+        await fallback();
+      } catch {
+        // Fallback errors are reported via the primary diagnostic
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return { label, ok: false, timedOut, error: redactSecret(msg) };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function terminateChildProcessCleanly(
+  proc: ChildProcess | null,
+  name: string,
+  gracefulTimeoutMs = 4_000,
+  killTimeoutMs = 3_000,
+): Promise<{
+  pid?: number;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  escalated: boolean;
+}> {
+  if (!proc) return { code: 0, signal: null, escalated: false };
+  const pid = proc.pid;
+  const destroyStreams = () => {
+    proc.stdout?.removeAllListeners();
+    proc.stderr?.removeAllListeners();
+    proc.stdout?.destroy();
+    proc.stderr?.destroy();
+  };
+
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    destroyStreams();
+    return { pid, code: proc.exitCode, signal: proc.signalCode, escalated: false };
+  }
+
+  const waitForExit = (ms: number): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = (exited: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.off('exit', onExit);
+        proc.off('close', onExit);
+        resolve(exited);
+      };
+      const onExit = () => done(true);
+      const timer = setTimeout(() => done(false), ms);
+      timer.unref();
+      proc.once('exit', onExit);
+      proc.once('close', onExit);
+    });
+
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // Process may already have exited
+  }
+  const exitedGracefully = await waitForExit(gracefulTimeoutMs);
+  let escalated = false;
+  if (!exitedGracefully && proc.exitCode === null && proc.signalCode === null) {
+    escalated = true;
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // Process may already have exited
+    }
+    const exitedAfterKill = await waitForExit(killTimeoutMs);
+    if (!exitedAfterKill) {
+      process.stderr.write(
+        `[t0m323-e2e] Cleanup warning: child process '${name}' (pid=${String(pid)}) did not report exit within ${killTimeoutMs}ms after SIGKILL\n`,
+      );
+    }
+  }
+  destroyStreams();
+  return { pid, code: proc.exitCode, signal: proc.signalCode, escalated };
+}
+
 async function stopProcessGracefully(
   proc: ChildProcess | null,
   timeoutMs = 9_000,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   if (!proc) return { code: 0, signal: null };
-  if (proc.exitCode !== null) return { code: proc.exitCode, signal: proc.signalCode };
+  if (proc.exitCode !== null) {
+    proc.stdout?.destroy();
+    proc.stderr?.destroy();
+    return { code: proc.exitCode, signal: proc.signalCode };
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      proc.kill('SIGKILL');
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
       reject(new Error(`Process ${proc.pid} did not exit within ${timeoutMs}ms after SIGTERM`));
     }, timeoutMs);
     timer.unref();
     proc.once('exit', (code, signal) => {
       clearTimeout(timer);
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
       resolve({ code, signal });
     });
     proc.kill('SIGTERM');
@@ -318,6 +481,7 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
   let apiProc: ChildProcess | null = null;
   let workerProc: ChildProcess | null = null;
   let proxyProducerRedis: Redis | null = null;
+  let producerTestClosed = false;
   let proxyEmailQueue: Queue | null = null;
   let proxyAgentQueue: Queue | null = null;
   let proxyPolicyQueue: Queue | null = null;
@@ -419,25 +583,78 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
   });
 
   afterAll(async () => {
-    await Promise.allSettled([
-      proxyEmailQueue ? proxyEmailQueue.close() : Promise.resolve(),
-      proxyAgentQueue ? proxyAgentQueue.close() : Promise.resolve(),
-      proxyPolicyQueue ? proxyPolicyQueue.close() : Promise.resolve(),
-      cleanupInspectQueue ? cleanupInspectQueue.close() : Promise.resolve(),
-    ]);
+    producerTestClosed = true;
+    const cleanupResults: Array<{ label: string; ok: boolean; timedOut: boolean; error?: string }> =
+      [];
+
+    // 1. Bounded close of BullMQ queues (with force-disconnect fallback)
+    const queuesToClose: Array<[string, Queue | null]> = [
+      ['proxyEmailQueue', proxyEmailQueue],
+      ['proxyAgentQueue', proxyAgentQueue],
+      ['proxyPolicyQueue', proxyPolicyQueue],
+      ['cleanupInspectQueue', cleanupInspectQueue],
+    ];
+    for (const [name, q] of queuesToClose) {
+      if (!q) continue;
+      cleanupResults.push(
+        await runBoundedCleanupStep(
+          `${name}.close()`,
+          () => q.close(),
+          2_500,
+          () => q.disconnect(),
+        ),
+      );
+    }
+    proxyEmailQueue = null;
+    proxyAgentQueue = null;
+    proxyPolicyQueue = null;
+    cleanupInspectQueue = null;
+
     if (proxyProducerRedis) {
       proxyProducerRedis.disconnect(false);
+      proxyProducerRedis = null;
     }
-    for (const proc of [apiProc, workerProc]) {
-      if (proc && proc.exitCode === null && !proc.killed) {
-        proc.kill('SIGKILL');
+
+    // 2. Deterministic bounded termination & exit-await for any surviving child processes
+    for (const [name, proc] of [
+      ['apiProc', apiProc],
+      ['workerProc', workerProc],
+    ] as const) {
+      if (proc) {
+        await terminateChildProcessCleanly(proc, name);
       }
     }
-    await smtpServer?.close();
-    await proxy?.close();
+    apiProc = null;
+    workerProc = null;
+
+    // 3. Close loopback SMTP server & Redis TCP proxy with tracked socket destruction
+    if (smtpServer) {
+      cleanupResults.push(
+        await runBoundedCleanupStep('smtpServer.close()', () => smtpServer.close(3_000), 3_500),
+      );
+    }
+    if (proxy) {
+      cleanupResults.push(await runBoundedCleanupStep('proxy.close()', () => proxy.close(), 3_000));
+    }
+
+    // 4. Bounded realRedis shutdown with disconnect fallback
     if (realRedis) {
-      await realRedis.quit().catch(() => undefined);
+      cleanupResults.push(
+        await runBoundedCleanupStep(
+          'realRedis.quit()',
+          () => realRedis.quit(),
+          2_000,
+          () => realRedis.disconnect(false),
+        ),
+      );
       realRedis.disconnect(false);
+    }
+
+    const failedSteps = cleanupResults.filter((r) => !r.ok);
+    if (failedSteps.length > 0) {
+      process.stderr.write(
+        `[t0m323-e2e] Bounded teardown diagnostics: ${JSON.stringify(failedSteps)}\n`,
+      );
     }
   });
 
@@ -476,7 +693,7 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
 
     // Instantiate a REAL fail-fast BullMQ producer client against the CLOSED proxy port
     // using the exact production `buildBullMqProducerConnectionOptions()` factory!
-    let producerTestClosed = false;
+    producerTestClosed = false;
     proxyProducerRedis = new Redis(
       buildBullMqProducerConnectionOptions(proxyRedisUrl, () => producerTestClosed),
     );
@@ -588,6 +805,18 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
       checks: Record<string, string>;
     };
     expect(readyUpJson.checks['queueProducer']).toBe('ok');
+
+    // Verify initial startup recovery registers strictly 1 periodic cleanup scheduler
+    const bootSchedulerReady = await waitForCondition(async () => {
+      const schedulers = await cleanupInspectQueue!.getJobSchedulers();
+      return (
+        schedulers.length === 1 &&
+        schedulers.some(
+          (s) => s.key === EXPECTED_CLEANUP_SCHEDULER_ID || s.id === EXPECTED_CLEANUP_SCHEDULER_ID,
+        )
+      );
+    }, 10_000);
+    expect(bootSchedulerReady).toBe(true);
 
     // Enroll & authenticate a real device against the startup-recovered API
     const rawEnrollToken = crypto.randomBytes(24).toString('hex');
@@ -789,9 +1018,53 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
     ).data.commands;
     expect(pendingCmds.some((c) => c.commandId === durableCommand.id)).toBe(true);
 
-    // Scenario D: Zero duplicate BullMQ schedulers & recovered worker compiles policy-sync job
-    const schedulers = await cleanupInspectQueue!.getJobSchedulers();
-    expect(schedulers.length).toBe(1);
+    // Scenario D: Zero duplicate BullMQ schedulers & recovered worker compiles policy-sync job.
+    // Scheduler registration runs asynchronously once the worker's dedicated `workerCleanupRedis`
+    // client becomes ready; poll with a bounded deadline, verify exact scheduler identity, and
+    // fail explicitly on missing or duplicate registrations with redacted diagnostics.
+    const schedulerWaitStart = Date.now();
+    const schedulerTimeoutMs = 12_000;
+    let observedSchedulers: Awaited<ReturnType<Queue['getJobSchedulers']>> = [];
+    const schedulerReady = await waitForCondition(
+      async () => {
+        observedSchedulers = await cleanupInspectQueue!.getJobSchedulers();
+        const matching = observedSchedulers.filter(
+          (s) => s.key === EXPECTED_CLEANUP_SCHEDULER_ID || s.id === EXPECTED_CLEANUP_SCHEDULER_ID,
+        );
+        // Stop waiting immediately if duplicate schedulers are ever detected so the assertion fails loudly
+        if (observedSchedulers.length > 1 || matching.length > 1) {
+          return true;
+        }
+        return observedSchedulers.length === 1 && matching.length === 1;
+      },
+      schedulerTimeoutMs,
+      100,
+    );
+    const schedulerElapsedMs = Date.now() - schedulerWaitStart;
+    const matchingSchedulers = observedSchedulers.filter(
+      (s) => s.key === EXPECTED_CLEANUP_SCHEDULER_ID || s.id === EXPECTED_CLEANUP_SCHEDULER_ID,
+    );
+    if (!schedulerReady || observedSchedulers.length !== 1 || matchingSchedulers.length !== 1) {
+      let workerHealthDiag = 'unavailable';
+      try {
+        const healthRes = await fetch(`${workerBaseUrl}/health/ready`);
+        workerHealthDiag = `HTTP ${healthRes.status}: ${await healthRes.text()}`;
+      } catch (err) {
+        workerHealthDiag = `fetch error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const recentWorkerLogs = redactSecret(workerLogs.join('').slice(-2_000));
+      throw new Error(
+        `Periodic cleanup BullMQ scheduler verification failed after ${schedulerElapsedMs}ms ` +
+          `(expected exactly 1 scheduler with id/key="${EXPECTED_CLEANUP_SCHEDULER_ID}"). ` +
+          `observedCount=${observedSchedulers.length}, matchingCount=${matchingSchedulers.length}, ` +
+          `actualSchedulers=${JSON.stringify(observedSchedulers)}, ` +
+          `redisStatus={proxyProducer:${String(proxyProducerRedis?.status)}, realRedis:${realRedis.status}}, ` +
+          `workerHealth=${workerHealthDiag}, ` +
+          `recentWorkerLogs=${JSON.stringify(recentWorkerLogs)}`,
+      );
+    }
+    expect(observedSchedulers).toHaveLength(1);
+    expect(matchingSchedulers).toHaveLength(1);
     const psRes = await enqueueProducerJob(
       proxyPolicyQueue,
       'sync-policy',
@@ -865,7 +1138,26 @@ describe('VEYONIX-T0M32.3 — BullMQ Producer Reliability & Durable Dispatch Fai
 
     // Close our test producer client too so only child processes could ever reconnect
     producerTestClosed = true;
-    await Promise.all([proxyEmailQueue.close(), proxyAgentQueue.close(), proxyPolicyQueue.close()]);
+    await Promise.all([
+      runBoundedCleanupStep(
+        'proxyEmailQueue.close()',
+        () => proxyEmailQueue!.close(),
+        2_000,
+        () => proxyEmailQueue!.disconnect(),
+      ),
+      runBoundedCleanupStep(
+        'proxyAgentQueue.close()',
+        () => proxyAgentQueue!.close(),
+        2_000,
+        () => proxyAgentQueue!.disconnect(),
+      ),
+      runBoundedCleanupStep(
+        'proxyPolicyQueue.close()',
+        () => proxyPolicyQueue!.close(),
+        2_000,
+        () => proxyPolicyQueue!.disconnect(),
+      ),
+    ]);
     proxyEmailQueue = null;
     proxyAgentQueue = null;
     proxyPolicyQueue = null;

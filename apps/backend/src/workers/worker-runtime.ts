@@ -355,6 +355,68 @@ export async function runDurableEmailOutboxSweep(
   };
 }
 
+/**
+ * Force-closes a BullMQ v5 `Worker` after graceful `close(false)` times out.
+ *
+ * Background (VEYONIX-CI-STABILIZATION-T0M32.4.1):
+ * In BullMQ v5.79.3, once `worker.close(false)` starts it sets `this.closing`
+ * while `this.connection.closing` remains `false` until all active jobs finish.
+ * Calling bare `worker.disconnect()` puts ioredis into `status = 'end'` WITHOUT
+ * setting `this.connection.closing = true`. When the still-running job then
+ * finishes/fails, `handleCompleted`/`handleFailed` sees `!this.connection.closing`
+ * and enters `retryIfFailed` (`maxRetries = Infinity`, delay skipped because
+ * `this.closing` is truthy) — spinning Node.js at 100% CPU forever and starving
+ * timers/teardown.
+ *
+ * Closing `stalledCheckStopper`, `lockManager`, `blockingConnection.close(true)`,
+ * and `connection.close(true)` marks `connection.closing = true`, terminates both
+ * Redis sockets, and guarantees natural process exit with zero leaked handles.
+ */
+export async function forceCloseBullMqWorker(worker: Worker, timeoutMs = 1_000): Promise<void> {
+  interface BullMqWorkerInternals {
+    stalledCheckStopper?: () => void;
+    lockManager?: { close?: () => Promise<void> | void };
+    blockingConnection?: { close?: (force?: boolean) => Promise<void> };
+    connection?: { close?: (force?: boolean) => Promise<void> };
+  }
+
+  const internals = worker as unknown as BullMqWorkerInternals;
+  try {
+    internals.stalledCheckStopper?.();
+  } catch {
+    // Best-effort stopper invocation
+  }
+
+  const hasInternalConnections =
+    typeof internals.connection?.close === 'function' ||
+    typeof internals.blockingConnection?.close === 'function';
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const cleanupPromise = hasInternalConnections
+      ? Promise.allSettled([
+          Promise.resolve().then(() => internals.lockManager?.close?.()),
+          Promise.resolve().then(() => internals.blockingConnection?.close?.(true)),
+          Promise.resolve().then(() => internals.connection?.close?.(true)),
+        ]).then(() => undefined)
+      : worker.disconnect();
+
+    await Promise.race([
+      cleanupPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } catch {
+    // Best-effort force close during shutdown timeout
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface WorkerRuntimeOptions {
   mailTransport?: IMailTransport;
   /**
@@ -876,6 +938,10 @@ export async function startWorkerRuntime(
         throw new ForbiddenError('DATABASE_MAINTENANCE_URL is not configured for cleanup worker.');
       }
 
+      if (closed) {
+        return { skipped: true, reason: 'SHUTTING_DOWN' };
+      }
+
       const { expiredCommands, prunedDedup } = await runCleanupExpiredRecords(
         maintenancePrisma,
         cutoff,
@@ -884,12 +950,14 @@ export async function startWorkerRuntime(
 
       // T0K-DB-007: Proactively ensure current + next 2 months telemetry partitions exist & are hardened
       const ensuredPartitions: string[] = [];
-      if (parsed.ensurePartitions) {
+      if (parsed.ensurePartitions && !closed) {
         for (let offset = 0; offset <= 2; offset += 1) {
+          if (closed) break;
           const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
           const year = target.getUTCFullYear();
           const month = target.getUTCMonth() + 1;
           for (const parent of ['telemetry_host_metrics', 'telemetry_activity_events'] as const) {
+            if (closed) break;
             try {
               const pName = await runEnsureTelemetryPartition(
                 maintenancePrisma,
@@ -902,6 +970,7 @@ export async function startWorkerRuntime(
               );
               if (pName) ensuredPartitions.push(pName);
             } catch (err) {
+              if (closed) break;
               logger.warn(
                 { err, parent, year, month },
                 'Telemetry partition pre-provisioning warning',
@@ -914,7 +983,7 @@ export async function startWorkerRuntime(
       // T0K-REDIS-003 / T0M.32.3: Outbox recovery sweep for PENDING email verifications / password resets
       // that missed initial Redis enqueue during a transient outage.
       let recoveredEmails = 0;
-      if (parsed.sweepOutbox) {
+      if (parsed.sweepOutbox && !closed) {
         const sweep = await runDurableEmailOutboxSweep(prisma, {
           minAgeMs: 5_000,
           logger,
@@ -1322,10 +1391,12 @@ export async function startWorkerRuntime(
     }
 
     const attempt = (async () => {
-      if (redis.status !== 'ready') {
-        logger.warn(
-          'Redis unavailable during worker startup; deferring periodic cleanup BullMQ job scheduler registration until Redis ready',
-        );
+      if (redis.status !== 'ready' || workerCleanupRedis.status !== 'ready') {
+        if (redis.status !== 'ready') {
+          logger.warn(
+            'Redis unavailable during worker startup; deferring periodic cleanup BullMQ job scheduler registration until Redis ready',
+          );
+        }
         return;
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1361,11 +1432,17 @@ export async function startWorkerRuntime(
           !closed &&
           !periodicCleanupRegistered &&
           redis.status === 'ready' &&
+          workerCleanupRedis.status === 'ready' &&
           !cleanupRetryTimer
         ) {
           cleanupRetryTimer = setTimeout(() => {
             cleanupRetryTimer = null;
-            if (!closed && !periodicCleanupRegistered && redis.status === 'ready') {
+            if (
+              !closed &&
+              !periodicCleanupRegistered &&
+              redis.status === 'ready' &&
+              workerCleanupRedis.status === 'ready'
+            ) {
               void registerPeriodicCleanupScheduler(3_000);
             }
           }, 500);
@@ -1396,11 +1473,22 @@ export async function startWorkerRuntime(
       workerRedisHasConnected = true;
       veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'ready' });
     }
-    if (maintenancePrisma && !periodicCleanupRegistered) {
+    if (maintenancePrisma && !periodicCleanupRegistered && workerCleanupRedis.status === 'ready') {
       clearCleanupRetryTimer();
       void registerPeriodicCleanupScheduler(3_000);
     }
     triggerDurableOutboxSweep(0);
+  };
+
+  // Trigger scheduler registration immediately when the dedicated `workerCleanupRedis`
+  // client finishes its own handshake/reconnect (avoids racing `redis.on('ready')`
+  // while `workerCleanupRedis` still has `enableOfflineQueue: false`).
+  const onWorkerCleanupRedisReady = () => {
+    if (closed) return;
+    if (maintenancePrisma && !periodicCleanupRegistered && redis.status === 'ready') {
+      clearCleanupRetryTimer();
+      void registerPeriodicCleanupScheduler(3_000);
+    }
   };
 
   const onWorkerRedisClose = () => {
@@ -1410,35 +1498,50 @@ export async function startWorkerRuntime(
 
   redis.on('ready', onWorkerRedisReady);
   redis.on('close', onWorkerRedisClose);
+  workerCleanupRedis.on('ready', onWorkerCleanupRedisReady);
   const unsubscribeProducerReady = onQueueProducerReady(() => {
     if (!closed) {
       triggerDurableOutboxSweep(0);
     }
   });
 
-  // Briefly await initial Redis handshake (resolves in ~2ms when Redis is up or on immediate ECONNREFUSED,
-  // capped at 1000ms so worker startup stays bounded when Redis is unavailable or blackholed).
-  if (redis.status !== 'ready') {
-    await new Promise<void>((resolve) => {
+  const waitForInitialRedisAttempt = (client: Redis, maxWaitMs: number): Promise<void> => {
+    if (client.status === 'ready' || maxWaitMs <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        redis.off('ready', done);
-        redis.off('close', done);
-        redis.off('error', done);
+        client.off('ready', done);
+        client.off('close', done);
+        client.off('error', done);
         resolve();
       };
-      const timer = setTimeout(done, 1_000);
+      const timer = setTimeout(done, maxWaitMs);
       timer.unref();
-      redis.once('ready', done);
-      redis.once('close', done);
-      redis.once('error', done);
+      client.once('ready', done);
+      client.once('close', done);
+      client.once('error', done);
     });
+  };
+
+  // Briefly await initial Redis handshakes (resolves in ~2ms when Redis is up or on immediate
+  // ECONNREFUSED, capped at 1000ms total so worker startup stays bounded during Redis outage).
+  const initialHandshakeDeadline = Date.now() + 1_000;
+  if (redis.status !== 'ready') {
+    await waitForInitialRedisAttempt(redis, Math.max(0, initialHandshakeDeadline - Date.now()));
   } else {
     workerRedisHasConnected = true;
     veyonixMetrics.workerRedisRecoveryTotal.inc({ outcome: 'ready' });
+  }
+  if (maintenancePrisma && redis.status === 'ready' && workerCleanupRedis.status !== 'ready') {
+    await waitForInitialRedisAttempt(
+      workerCleanupRedis,
+      Math.max(0, initialHandshakeDeadline - Date.now()),
+    );
   }
 
   if (maintenancePrisma) {
@@ -1514,15 +1617,15 @@ export async function startWorkerRuntime(
     unsubscribeProducerReady();
     redis.off('ready', onWorkerRedisReady);
     redis.off('close', onWorkerRedisClose);
+    workerCleanupRedis.off('ready', onWorkerCleanupRedisReady);
 
-    // T0M.32.2: In BullMQ v5, `Worker.close(false)` sets `this.closing` and awaits
-    // `blockingConnection.close(false)` -> `this._client.quit()`, which hangs indefinitely
-    // if Redis dropped after initial connect (`maxRetriesPerRequest: null`), and a subsequent
-    // `w.close(true)` returns the same hung `this.closing` promise. Pass `force = true`
-    // immediately when Redis is already unavailable so both normal and blocking clients
-    // disconnect cleanly without waiting for QUIT replies.
+    // T0M.32.2 / T0M32.4.1: In BullMQ v5, `Worker.close(false)` sets `this.closing` and awaits
+    // active jobs + `blockingConnection.close(false)` -> `this._client.quit()`. Pass `force = true`
+    // immediately when Redis is unavailable. When `close(false)` times out under load or mid-outage,
+    // use `forceCloseBullMqWorker()` (never bare `w.disconnect()`) so `connection.closing = true`
+    // is set and BullMQ's `retryIfFailed` cannot enter an infinite zero-delay CPU spin loop.
     const forceCloseWorkers = redis.status !== 'ready';
-    const WORKER_CLOSE_TIMEOUT_MS = 3_000;
+    const WORKER_CLOSE_TIMEOUT_MS = forceCloseWorkers ? 2_000 : 5_000;
     await Promise.allSettled(
       workers.map(async (w) => {
         let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1537,23 +1640,7 @@ export async function startWorkerRuntime(
             }),
           ]);
         } catch {
-          // Bounded fallback if Redis dropped mid-shutdown while graceful close was in flight
-          let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
-          try {
-            await Promise.race([
-              w.disconnect(),
-              new Promise<void>((resolve) => {
-                disconnectTimer = setTimeout(resolve, 1_000);
-                disconnectTimer.unref();
-              }),
-            ]);
-          } catch {
-            // Best-effort force disconnect during Redis outage
-          } finally {
-            if (disconnectTimer !== null) {
-              clearTimeout(disconnectTimer);
-            }
-          }
+          await forceCloseBullMqWorker(w, 1_000);
         } finally {
           if (timer !== null) clearTimeout(timer);
         }
@@ -1561,8 +1648,38 @@ export async function startWorkerRuntime(
     );
     logger.info({ workerCount: workers.length }, 'BullMQ workers closed');
 
-    // Close worker-owned cleanup scheduler queue & dedicated client cleanly (T0M.32.3)
-    await workerCleanupQueue.close().catch(() => undefined);
+    // Await any in-flight background scheduler/outbox tasks (bounded) before disconnecting Prisma
+    for (const inflight of [periodicCleanupInFlight, outboxSweepInFlight]) {
+      if (!inflight) continue;
+      let inflightTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          inflight.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            inflightTimer = setTimeout(resolve, 1_500);
+            inflightTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (inflightTimer !== null) clearTimeout(inflightTimer);
+      }
+    }
+
+    // Close worker-owned cleanup scheduler queue & dedicated client cleanly (bounded — T0M.32.3 / T0M32.4.1)
+    {
+      let cleanupQueueTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          workerCleanupQueue.close().catch(() => undefined),
+          new Promise<void>((resolve) => {
+            cleanupQueueTimer = setTimeout(resolve, 1_500);
+            cleanupQueueTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (cleanupQueueTimer !== null) clearTimeout(cleanupQueueTimer);
+      }
+    }
     if (workerCleanupRedis.status === 'ready' || workerCleanupRedis.status === 'connect') {
       let quitTimer: ReturnType<typeof setTimeout> | null = null;
       try {
@@ -1595,16 +1712,19 @@ export async function startWorkerRuntime(
     logger.info('Worker PostgreSQL disconnected');
 
     if (redis.status === 'ready' || redis.status === 'connect') {
+      let redisQuitTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         await Promise.race([
           redis.quit(),
           new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 2000);
-            t.unref();
+            redisQuitTimer = setTimeout(resolve, 2_000);
+            redisQuitTimer.unref();
           }),
         ]);
       } catch {
         // Fallback below
+      } finally {
+        if (redisQuitTimer !== null) clearTimeout(redisQuitTimer);
       }
     }
     redis.disconnect(false);

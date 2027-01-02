@@ -38,7 +38,13 @@ async function startMockSmtpServer(): Promise<{
   close: () => Promise<void>;
 }> {
   const messages: CapturedEmail[] = [];
+  const activeSockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    activeSockets.add(socket);
+    socket.once('close', () => {
+      activeSockets.delete(socket);
+    });
+    socket.on('error', () => undefined);
     let inData = false;
     let buffer = '';
     let emailBody = '';
@@ -87,7 +93,25 @@ async function startMockSmtpServer(): Promise<{
   return {
     port: addr.port,
     messages,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const sock of Array.from(activeSockets)) {
+          if (!sock.destroyed) {
+            sock.destroy();
+          }
+        }
+        activeSockets.clear();
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 3_000);
+        timer.unref();
+        server.close(finish);
+      }),
   };
 }
 
@@ -117,7 +141,21 @@ describe('Tier 0C Security Remediation E2E (DEF-018 & DEF-020)', () => {
   });
 
   afterAll(async () => {
-    await redis.quit().catch(() => redis.disconnect());
+    let quitTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        redis.quit(),
+        new Promise<void>((resolve) => {
+          quitTimer = setTimeout(resolve, 2_000);
+          quitTimer.unref();
+        }),
+      ]);
+    } catch {
+      // fallback below
+    } finally {
+      if (quitTimer !== null) clearTimeout(quitTimer);
+    }
+    redis.disconnect(false);
     await app.close();
   });
 
